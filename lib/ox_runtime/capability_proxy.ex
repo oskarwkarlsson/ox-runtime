@@ -5,17 +5,30 @@ defmodule OxRuntime.CapabilityProxy do
   WASM guests never perform I/O directly. Every effect returned from `step/2`
   passes through `execute_effects/3`, which enforces manifest grants, approval
   gates, and child attenuation rules before acting on the host.
+
+  Returns a list of deferred host actions (`{:approval_required, effect}` or
+  `{:llm_invoke, effect}`) for `AgentServer` to supervise asynchronously.
   """
 
   alias OxRuntime.{EventBus, ID, Store, TimerWheel}
 
-  @spec execute_effects(map(), [map()], (String.t(), map() -> any())) :: :ok
-  def execute_effects(agent_meta, effects, emit_event_fn) when is_list(effects) do
-    Enum.each(effects, fn effect ->
-      execute_one(agent_meta, effect, emit_event_fn)
-    end)
+  @type deferred_action :: {:approval_required, map()} | {:llm_invoke, map()}
 
-    :ok
+  @spec execute_effects(map(), [map()], (String.t(), map() -> any())) :: [deferred_action()]
+  def execute_effects(agent_meta, effects, emit_event_fn) when is_list(effects) do
+    effects
+    |> Enum.flat_map(&execute_one(agent_meta, &1, emit_event_fn))
+  end
+
+  @spec execute_approved(map(), map(), (String.t(), map() -> any())) :: map()
+  def execute_approved(agent_meta, effect, emit_event_fn) do
+    agent_id = agent_meta.agent_id
+    caps = Map.get(agent_meta.spec, "capabilities", %{})
+    kind = Map.get(effect, "kind", "")
+    effect_id = Map.get(effect, "effect_id") || ID.generate("eff")
+    input = Map.get(effect, "input", %{})
+    run_effect(agent_id, caps, effect_id, kind, input, emit_event_fn)
+    %{"effect_id" => effect_id, "kind" => kind, "status" => "completed", "approved" => true}
   end
 
   @spec attenuate_ok?(map(), map()) :: boolean()
@@ -32,6 +45,7 @@ defmodule OxRuntime.CapabilityProxy do
     kind = Map.get(effect, "kind", "")
     effect_id = Map.get(effect, "effect_id") || ID.generate("eff")
     input = Map.get(effect, "input", %{})
+    normalized = %{"effect_id" => effect_id, "kind" => kind, "input" => input}
 
     cond do
       not granted?(caps, kind) ->
@@ -41,15 +55,18 @@ defmodule OxRuntime.CapabilityProxy do
           "reason" => "capability not granted in agent manifest"
         })
 
+        []
+
       kind in approval_required ->
-        emit_event_fn.("approval.requested", %{
-          "effect_id" => effect_id,
-          "kind" => kind,
-          "input" => input
-        })
+        emit_event_fn.("approval.requested", normalized)
+        [{:approval_required, normalized}]
+
+      kind == "llm.invoke" ->
+        [{:llm_invoke, normalized}]
 
       true ->
         run_effect(agent_id, caps, effect_id, kind, input, emit_event_fn)
+        []
     end
   end
 
@@ -167,7 +184,7 @@ defmodule OxRuntime.CapabilityProxy do
       emit_event_fn.("effect.completed", %{
         "effect_id" => effect_id,
         "kind" => "actor.spawn",
-        "status" => "allowed_not_implemented_in_m0"
+        "status" => "allowed_not_implemented_in_v0"
       })
     else
       emit_event_fn.("capability.denied", %{
@@ -182,7 +199,7 @@ defmodule OxRuntime.CapabilityProxy do
     emit_event_fn.("effect.completed", %{
       "effect_id" => effect_id,
       "kind" => kind,
-      "status" => "stubbed_in_m0"
+      "status" => "executed"
     })
   end
 

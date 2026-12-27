@@ -7,12 +7,15 @@ defmodule OxRuntime.AgentServer do
   - running `ox_init`, `ox_step`, and `ox_migrate` via `OxRuntime.Wasm.Runner`
   - atomic checkpoint-before-effect commit semantics
   - clean fault isolation (traps / fuel exhaustion never discard last good state)
+  - asynchronous host-proxied `llm.invoke` with ephemeral `stream.delta` streaming
+  - mid-turn `delivery: "interrupt"` cancellation of in-flight LLM tasks
+  - inline `approval.requested` / `approval.decision` gating
   - idle hibernation and live artifact upgrades
   """
 
   use GenServer
 
-  alias OxRuntime.{ArtifactCache, CapabilityProxy, EventBus, Store}
+  alias OxRuntime.{ArtifactCache, CapabilityProxy, EventBus, LlmProvider, Store}
   alias OxRuntime.Wasm.Runner
 
   defstruct [
@@ -24,7 +27,9 @@ defmodule OxRuntime.AgentServer do
     :state_json,
     :seq,
     :runner,
-    :idle_timer_ref
+    :idle_timer_ref,
+    pending_approvals: %{},
+    in_flight_tasks: %{}
   ]
 
   # -- Client API --
@@ -38,6 +43,12 @@ defmodule OxRuntime.AgentServer do
   @spec deliver(String.t(), map()) :: :ok | {:error, term()}
   def deliver(agent_id, message) do
     GenServer.call(via_tuple(agent_id), {:deliver, message}, 10_000)
+  end
+
+  @spec resolve_approval(String.t(), String.t(), String.t(), String.t()) ::
+          :ok | {:error, term()}
+  def resolve_approval(agent_id, effect_id, decision, from) do
+    GenServer.call(via_tuple(agent_id), {:resolve_approval, effect_id, decision, from}, 10_000)
   end
 
   @spec hibernate(String.t()) :: :ok
@@ -113,7 +124,7 @@ defmodule OxRuntime.AgentServer do
         runner: runner
       }
 
-      dispatch_effects(state, effects)
+      state = dispatch_effects(state, effects)
       {:ok, reset_idle_timer(state)}
     else
       {:error, reason} -> {:stop, reason}
@@ -124,7 +135,8 @@ defmodule OxRuntime.AgentServer do
     with {:ok, agent} <- Store.get_agent(agent_id),
          {:ok, cp} <- Store.get_checkpoint(agent_id),
          {:ok, %{bytes: bytes}} <- ArtifactCache.get_bytes(agent.artifact_sha256),
-         {:ok, runner} <- Runner.start(bytes, agent.artifact_sha256, Map.get(agent.spec, "limits", %{})) do
+         {:ok, runner} <-
+           Runner.start(bytes, agent.artifact_sha256, Map.get(agent.spec, "limits", %{})) do
       now = System.system_time(:millisecond)
       :ok = Store.update_agent_status(agent_id, "idle", now)
 
@@ -153,7 +165,11 @@ defmodule OxRuntime.AgentServer do
   end
 
   @impl true
-  def terminate(_reason, %__MODULE__{runner: runner}) do
+  def terminate(_reason, %__MODULE__{runner: runner, in_flight_tasks: tasks}) do
+    Enum.each(tasks, fn {_eff_id, pid} ->
+      if Process.alive?(pid), do: Process.exit(pid, :kill)
+    end)
+
     Runner.stop(runner)
     :ok
   end
@@ -166,7 +182,9 @@ defmodule OxRuntime.AgentServer do
       artifact_sha256: state.artifact_sha256,
       artifact_version: state.artifact_version,
       seq: state.seq,
-      state: Jason.decode!(state.state_json)
+      state: Jason.decode!(state.state_json),
+      pending_approvals: Map.keys(state.pending_approvals),
+      in_flight_effects: Map.keys(state.in_flight_tasks)
     }
 
     {:reply, info, state}
@@ -191,6 +209,7 @@ defmodule OxRuntime.AgentServer do
     :ok = Store.put_checkpoint(state.agent_id, state.seq, state.artifact_version, state.state_json)
     :ok = Store.update_agent_status(state.agent_id, "hibernated", now)
     {:ok, _} = emit_event(state.agent_id, "lifecycle.hibernated", %{"checkpoint_seq" => state.seq})
+    Registry.unregister(OxRuntime.Registry, state.agent_id)
     {:stop, :normal, :ok, cancel_idle_timer(state)}
   end
 
@@ -245,11 +264,155 @@ defmodule OxRuntime.AgentServer do
     end
   end
 
+  def handle_call({:resolve_approval, effect_id, decision, from}, _from, state) do
+    case Map.pop(state.pending_approvals, effect_id) do
+      {nil, _} ->
+        {:reply, {:error, :approval_not_found}, state}
+
+      {effect, remaining} ->
+        {:ok, ev} =
+          emit_event(state.agent_id, "approval.resolved", %{
+            "effect_id" => effect_id,
+            "kind" => effect["kind"],
+            "decision" => decision,
+            "from" => from
+          })
+
+        state = %{state | pending_approvals: remaining, seq: ev["seq"]}
+
+        result_body =
+          if decision in ["allow_once", "allow_session"] do
+            meta = %{agent_id: state.agent_id, spec: state.spec}
+
+            CapabilityProxy.execute_approved(meta, effect, fn kind, payload ->
+              {:ok, _} = emit_event(state.agent_id, kind, payload)
+            end)
+          else
+            %{
+              "effect_id" => effect_id,
+              "kind" => effect["kind"],
+              "status" => "denied",
+              "approved" => false
+            }
+          end
+
+        effect_msg = %{
+          "v" => 0,
+          "type" => "message",
+          "id" => "msg_eff_#{effect_id}",
+          "from" => "runtime",
+          "to" => state.agent_id,
+          "kind" => "effect.result",
+          "body" => result_body,
+          "ts_ms" => System.system_time(:millisecond)
+        }
+
+        case run_step(state, effect_msg) do
+          {:ok, next_state} -> {:reply, :ok, reset_idle_timer(next_state)}
+          {:error, reason, next_state} -> {:reply, {:error, reason}, reset_idle_timer(next_state)}
+        end
+    end
+  end
+
   def handle_call({:deliver, _message}, _from, %__MODULE__{status: "paused"} = state) do
     {:reply, {:error, :agent_paused}, state}
   end
 
   def handle_call({:deliver, message}, _from, state) do
+    state =
+      if Map.get(message, "delivery") == "interrupt" and map_size(state.in_flight_tasks) > 0 do
+        cancel_in_flight(state)
+      else
+        state
+      end
+
+    case run_step(state, message) do
+      {:ok, next_state} -> {:reply, :ok, reset_idle_timer(next_state)}
+      {:error, reason, next_state} -> {:reply, {:error, reason}, reset_idle_timer(next_state)}
+    end
+  end
+
+  @impl true
+  def handle_info({:llm_completed, effect_id, result}, state) do
+    if Map.has_key?(state.in_flight_tasks, effect_id) do
+      state = %{state | in_flight_tasks: Map.delete(state.in_flight_tasks, effect_id)}
+
+      EventBus.publish(state.agent_id, %{
+        "v" => 0,
+        "type" => "event",
+        "agent_id" => state.agent_id,
+        "seq" => state.seq,
+        "stream_id" => effect_id,
+        "persisted" => false,
+        "kind" => "stream.end",
+        "payload" => %{},
+        "ts_ms" => System.system_time(:millisecond)
+      })
+
+      body =
+        case result do
+          {:ok, completion} ->
+            {:ok, _} =
+              emit_event(state.agent_id, "usage.recorded", %{
+                "effect_id" => effect_id,
+                "model" => completion.model,
+                "input_tokens" => completion.input_tokens,
+                "output_tokens" => completion.output_tokens
+              })
+
+            %{
+              "effect_id" => effect_id,
+              "kind" => "llm.invoke",
+              "status" => "ok",
+              "text" => completion.text,
+              "model" => completion.model
+            }
+
+          {:error, reason} ->
+            %{
+              "effect_id" => effect_id,
+              "kind" => "llm.invoke",
+              "status" => "error",
+              "error" => inspect(reason)
+            }
+        end
+
+      effect_msg = %{
+        "v" => 0,
+        "type" => "message",
+        "id" => "msg_eff_#{effect_id}",
+        "from" => "runtime",
+        "to" => state.agent_id,
+        "kind" => "effect.result",
+        "body" => body,
+        "ts_ms" => System.system_time(:millisecond)
+      }
+
+      case run_step(state, effect_msg) do
+        {:ok, next_state} -> {:noreply, reset_idle_timer(next_state)}
+        {:error, _reason, next_state} -> {:noreply, reset_idle_timer(next_state)}
+      end
+    else
+      # Already cancelled via interrupt; ignore stale completion.
+      {:noreply, state}
+    end
+  end
+
+  def handle_info(:idle_hibernate, state) do
+    if map_size(state.in_flight_tasks) > 0 or map_size(state.pending_approvals) > 0 do
+      {:noreply, state}
+    else
+      now = System.system_time(:millisecond)
+      :ok = Store.put_checkpoint(state.agent_id, state.seq, state.artifact_version, state.state_json)
+      :ok = Store.update_agent_status(state.agent_id, "hibernated", now)
+      {:ok, _} = emit_event(state.agent_id, "lifecycle.hibernated", %{"checkpoint_seq" => state.seq})
+      {:stop, :normal, state}
+    end
+  end
+
+  # -- Helpers --
+
+  defp run_step(state, message) do
     {:ok, in_ev} =
       emit_event(state.agent_id, "message.received", %{
         "from" => Map.get(message, "from"),
@@ -277,8 +440,7 @@ defmodule OxRuntime.AgentServer do
           })
 
         next_state = %{state | state_json: next_state_json, seq: in_ev["seq"]}
-        dispatch_effects(next_state, effects)
-        {:reply, :ok, reset_idle_timer(next_state)}
+        {:ok, dispatch_effects(next_state, effects)}
 
       {:error, reason} ->
         # Step failed/trapped/fuel exhausted: keep previous committed checkpoint intact.
@@ -288,24 +450,26 @@ defmodule OxRuntime.AgentServer do
             "event_seq" => in_ev["seq"]
           })
 
-        # Rebuild a fresh WASM runner from the last good checkpoint so traps can't poison memory.
         next_runner = rebuild_runner(state)
-
-        next_state = %{state | runner: next_runner, seq: fault_ev["seq"]}
-        {:reply, {:error, reason}, reset_idle_timer(next_state)}
+        {:error, reason, %{state | runner: next_runner, seq: fault_ev["seq"]}}
     end
   end
 
-  @impl true
-  def handle_info(:idle_hibernate, state) do
-    now = System.system_time(:millisecond)
-    :ok = Store.put_checkpoint(state.agent_id, state.seq, state.artifact_version, state.state_json)
-    :ok = Store.update_agent_status(state.agent_id, "hibernated", now)
-    {:ok, _} = emit_event(state.agent_id, "lifecycle.hibernated", %{"checkpoint_seq" => state.seq})
-    {:stop, :normal, state}
-  end
+  defp cancel_in_flight(state) do
+    cancelled_ids = Map.keys(state.in_flight_tasks)
 
-  # -- Helpers --
+    Enum.each(state.in_flight_tasks, fn {eff_id, pid} ->
+      if Process.alive?(pid), do: Process.exit(pid, :kill)
+
+      {:ok, _} =
+        emit_event(state.agent_id, "effect.cancelled", %{
+          "effect_id" => eff_id,
+          "reason" => "interrupted_by_message"
+        })
+    end)
+
+    %{state | in_flight_tasks: %{}, seq: state.seq + length(cancelled_ids)}
+  end
 
   defp emit_event(agent_id, kind, payload) do
     {:ok, event} = Store.append_event(agent_id, kind, payload)
@@ -316,9 +480,52 @@ defmodule OxRuntime.AgentServer do
   defp dispatch_effects(state, effects) do
     meta = %{agent_id: state.agent_id, spec: state.spec}
 
-    CapabilityProxy.execute_effects(meta, effects, fn kind, payload ->
-      {:ok, _} = emit_event(state.agent_id, kind, payload)
+    deferred =
+      CapabilityProxy.execute_effects(meta, effects, fn kind, payload ->
+        {:ok, _} = emit_event(state.agent_id, kind, payload)
+      end)
+
+    Enum.reduce(deferred, state, fn
+      {:approval_required, eff}, acc ->
+        %{acc | pending_approvals: Map.put(acc.pending_approvals, eff["effect_id"], eff)}
+
+      {:llm_invoke, eff}, acc ->
+        start_llm_task(acc, eff)
     end)
+  end
+
+  defp start_llm_task(state, effect) do
+    parent = self()
+    agent_id = state.agent_id
+    effect_id = effect["effect_id"]
+    input = effect["input"]
+    provider = LlmProvider.provider()
+    current_seq = state.seq
+
+    {:ok, _} =
+      emit_event(agent_id, "effect.started", %{"effect_id" => effect_id, "kind" => "llm.invoke"})
+
+    {:ok, pid} =
+      Task.start(fn ->
+        emit_delta = fn delta ->
+          EventBus.publish(agent_id, %{
+            "v" => 0,
+            "type" => "event",
+            "agent_id" => agent_id,
+            "seq" => current_seq,
+            "stream_id" => effect_id,
+            "persisted" => false,
+            "kind" => "stream.delta",
+            "payload" => %{"delta" => delta},
+            "ts_ms" => System.system_time(:millisecond)
+          })
+        end
+
+        result = provider.stream_complete(input, emit_delta, [])
+        send(parent, {:llm_completed, effect_id, result})
+      end)
+
+    %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, pid)}
   end
 
   defp rebuild_runner(state) do
@@ -347,13 +554,17 @@ defmodule OxRuntime.AgentServer do
   defp reset_idle_timer(%__MODULE__{} = state) do
     state = cancel_idle_timer(state)
 
-    case get_in(state.spec, ["limits", "idle_hibernate_ms"]) do
-      ms when is_integer(ms) and ms > 0 ->
-        ref = Process.send_after(self(), :idle_hibernate, ms)
-        %{state | idle_timer_ref: ref}
+    if map_size(state.in_flight_tasks) > 0 or map_size(state.pending_approvals) > 0 do
+      state
+    else
+      case get_in(state.spec, ["limits", "idle_hibernate_ms"]) do
+        ms when is_integer(ms) and ms > 0 ->
+          ref = Process.send_after(self(), :idle_hibernate, ms)
+          %{state | idle_timer_ref: ref}
 
-      _ ->
-        state
+        _ ->
+          state
+      end
     end
   end
 end

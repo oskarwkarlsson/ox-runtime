@@ -55,8 +55,22 @@ defmodule OxRuntime do
   @spec hibernate_agent(String.t()) :: :ok | {:error, term()}
   def hibernate_agent(agent_id) do
     case Registry.lookup(OxRuntime.Registry, agent_id) do
-      [{_pid, _}] -> AgentServer.hibernate(agent_id)
-      [] -> :ok
+      [{pid, _}] ->
+        ref = Process.monitor(pid)
+        res = AgentServer.hibernate(agent_id)
+
+        receive do
+          {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+        after
+          2_000 ->
+            Process.demonitor(ref, [:flush])
+            :ok
+        end
+
+        res
+
+      [] ->
+        :ok
     end
   end
 
@@ -78,6 +92,14 @@ defmodule OxRuntime do
   def upgrade_agent(agent_id, new_sha256, new_version) do
     with {:ok, _pid} <- ensure_running(agent_id) do
       AgentServer.upgrade(agent_id, new_sha256, new_version)
+    end
+  end
+
+  @spec resolve_approval(String.t(), String.t(), String.t(), String.t()) ::
+          :ok | {:error, term()}
+  def resolve_approval(agent_id, effect_id, decision, from \\ "operator:local") do
+    with {:ok, _pid} <- ensure_running(agent_id) do
+      AgentServer.resolve_approval(agent_id, effect_id, decision, from)
     end
   end
 

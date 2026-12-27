@@ -13,7 +13,7 @@ defmodule OxRuntime.MixProject do
 
   def application do
     [
-      extra_applications: [:logger, :crypto],
+      extra_applications: [:logger, :crypto, :inets, :ssl],
       mod: {OxRuntime.Application, []}
     ]
   end

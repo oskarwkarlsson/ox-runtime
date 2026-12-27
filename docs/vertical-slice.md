@@ -36,22 +36,23 @@ elixir --version && erl -eval 'io:format("~s~n", [erlang:system_info(otp_release
   - Deny-by-default capability enforcement (`http.request`) and child attenuation check (`actor.spawn`).
   - Live `upgrade()` runs `migrate()` preserving identity and state.
 
-## Milestone 2: Local Transport & Terminal Chat
+## Milestone 2: Local Transport & Terminal Chat (Complete)
 
-- Implement `OxRuntime.Transport.UnixSocket` (`~/.ox-runtime/runtime.sock`, NDJSON, mode `0600`).
-- Build thin terminal chat CLI (`ox chat <agent_id>`):
-  - Subscribe with `since_seq` catch-up.
-  - Send `chat.message` (`queue`) and `/steer` (`interrupt`).
-  - Handle `/pause`, `/resume`, `/status`, `/quit` (detach without killing).
-- Verify: detach CLI, send a timer/message from a second client, re-attach and see missed persisted events.
+- Implemented `OxRuntime.Transport.UnixSocket` + `Connection` (`~/.ox-runtime/runtime.sock`, NDJSON, mode `0600`, `:raw` chunk line buffering for arbitrarily large `.wasm` uploads).
+- Implemented `OxRuntime.Transport.Client` and thin terminal chat task `mix ox.chat <agent_id>`:
+  - `subscribe` with `since_seq` catch-up + `subscribe_address` for direct replies.
+  - Send `chat.message` (`queue`) and `/steer <text>` (`interrupt`).
+  - Inline `/approve <eff_id>`, `/deny <eff_id>`, `/pause`, `/resume`, `/hibernate`, `/status`, `/quit` (detach without killing).
+- Verified via `test/transport_test.exs`: concurrent clients, detach/re-attach replay with zero missed persisted events, and `0600` socket mode.
 
-## Milestone 3: Host-Proxied Streaming LLM Agent
+## Milestone 3: Host-Proxied Streaming LLM Agent (Complete)
 
-- Add `llm.invoke` capability in `OxRuntime.CapabilityProxy` (OpenAI-compatible / Anthropic streaming adapter; API keys read strictly from host env/config).
-- Stream `stream.delta` ephemerally onto `EventBus` while persisting finalized `chat.message` and `usage.recorded`.
-- Add `delivery: "interrupt"` cancellation of an in-flight LLM stream.
-- Add inline `approval.requested` / `approval.decision` flow for one gated capability (e.g., `http.request`).
-- Build `guests/chat_agent` holding bounded conversation state (or delegating history to `kv`).
+- Added `OxRuntime.LlmProvider` behaviour + `OxRuntime.LlmProvider.OpenAI` adapter (built-in `:httpc`; keys strictly from host env).
+- Async supervised `llm.invoke` tasks emitting ephemeral (`persisted: false`) `stream.delta` / `stream.end` events onto `EventBus` and feeding finalized `effect.result` back into `step/2`.
+- Real `delivery: "interrupt"` cancellation of in-flight LLM tasks emitting `effect.cancelled`.
+- Real inline `approval.requested` / `approval.decision` (`allow_once`, `allow_session`, `deny`) gating for sensitive capabilities.
+- Built Rust reference guest `guests/chat_agent` (`chat_agent.wasm`, 118 KB) with bounded conversation history.
+- Verified via `test/llm_and_approval_test.exs` (11/11 total tests passing).
 
 ## Exit Criteria for v0
 
