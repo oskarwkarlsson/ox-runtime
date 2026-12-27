@@ -2,7 +2,7 @@
 
 A minimal, machine-agnostic runtime for **long-lived, sandboxed LLM agents**, built on **Elixir/OTP (BEAM)** for lifecycle, messaging, and fault tolerance, with **WebAssembly (Wasmtime via Wasmex)** as the security and execution boundary.
 
-> **Status:** v0 design & specification. No application code yet—the docs below lock down the runtime boundary before scaffolding the OTP app.
+> **Status:** Milestones 0 & 1 complete (Elixir/OTP core + Wasmex step runner + SQLite WAL store + Rust `echo_agent` guest, 7/7 ExUnit tests passing). Milestones 2 (UDS + terminal chat CLI) and 3 (streaming `llm.invoke` + approval gates) are next.
 
 ---
 

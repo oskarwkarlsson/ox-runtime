@@ -1,0 +1,491 @@
+defmodule OxRuntime.Store do
+  @moduledoc """
+  SQLite (WAL mode) implementation of `OxRuntime.StoreBehaviour`.
+
+  Stores agent metadata/specs, latest working checkpoints, monotonic `seq`-indexed
+  append-only event logs, durable timers, and scoped per-agent KV entries.
+  """
+
+  use GenServer
+
+  @behaviour OxRuntime.StoreBehaviour
+
+  alias Exqlite.Sqlite3
+
+  @schema """
+  CREATE TABLE IF NOT EXISTS agents (
+    agent_id TEXT PRIMARY KEY,
+    name TEXT,
+    spec_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    artifact_sha256 TEXT NOT NULL,
+    artifact_version TEXT NOT NULL,
+    last_seq INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS checkpoints (
+    agent_id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL,
+    artifact_version TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS events (
+    agent_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, seq),
+    FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS timers (
+    timer_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    fire_at_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    fired INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS kv (
+    namespace TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (namespace, key)
+  );
+  """
+
+  # -- Client API --
+
+  def start_link(opts \\ []) do
+    name = Keyword.get(opts, :name, __MODULE__)
+    GenServer.start_link(__MODULE__, opts, name: name)
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def upsert_agent(agent, server \\ __MODULE__), do: GenServer.call(server, {:upsert_agent, agent})
+
+  @impl OxRuntime.StoreBehaviour
+  def get_agent(agent_id, server \\ __MODULE__), do: GenServer.call(server, {:get_agent, agent_id})
+
+  @impl OxRuntime.StoreBehaviour
+  def list_agents(server \\ __MODULE__), do: GenServer.call(server, :list_agents)
+
+  @impl OxRuntime.StoreBehaviour
+  def update_agent_status(agent_id, status, updated_at_ms, server \\ __MODULE__) do
+    GenServer.call(server, {:update_agent_status, agent_id, status, updated_at_ms})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def update_agent_artifact(agent_id, sha256, version, updated_at_ms, server \\ __MODULE__) do
+    GenServer.call(server, {:update_agent_artifact, agent_id, sha256, version, updated_at_ms})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def put_checkpoint(agent_id, seq, artifact_version, state_json, server \\ __MODULE__) do
+    GenServer.call(server, {:put_checkpoint, agent_id, seq, artifact_version, state_json})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def get_checkpoint(agent_id, server \\ __MODULE__) do
+    GenServer.call(server, {:get_checkpoint, agent_id})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def append_event(agent_id, kind, payload, server \\ __MODULE__) do
+    GenServer.call(server, {:append_event, agent_id, kind, payload})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def list_events(agent_id, since_seq \\ 0, server \\ __MODULE__) do
+    GenServer.call(server, {:list_events, agent_id, since_seq})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def put_timer(timer, server \\ __MODULE__), do: GenServer.call(server, {:put_timer, timer})
+
+  @impl OxRuntime.StoreBehaviour
+  def mark_timer_fired(timer_id, server \\ __MODULE__) do
+    GenServer.call(server, {:mark_timer_fired, timer_id})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def delete_timer(timer_id, server \\ __MODULE__) do
+    GenServer.call(server, {:delete_timer, timer_id})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def list_pending_timers(server \\ __MODULE__), do: GenServer.call(server, :list_pending_timers)
+
+  @impl OxRuntime.StoreBehaviour
+  def kv_get(namespace, key, server \\ __MODULE__) do
+    GenServer.call(server, {:kv_get, namespace, key})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def kv_put(namespace, key, value_json, server \\ __MODULE__) do
+    GenServer.call(server, {:kv_put, namespace, key, value_json})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def kv_delete(namespace, key, server \\ __MODULE__) do
+    GenServer.call(server, {:kv_delete, namespace, key})
+  end
+
+  # -- Server callbacks --
+
+  @impl true
+  def init(opts) do
+    db_path = Keyword.get(opts, :db_path) || Application.fetch_env!(:ox_runtime, :db_path)
+
+    if db_path != ":memory:" do
+      db_path |> Path.dirname() |> File.mkdir_p!()
+    end
+
+    {:ok, conn} = Sqlite3.open(db_path)
+    :ok = Sqlite3.execute(conn, "PRAGMA journal_mode = WAL;")
+    :ok = Sqlite3.execute(conn, "PRAGMA foreign_keys = ON;")
+    :ok = Sqlite3.execute(conn, "PRAGMA busy_timeout = 5000;")
+    :ok = Sqlite3.execute(conn, @schema)
+
+    {:ok, %{conn: conn, db_path: db_path}}
+  end
+
+  @impl true
+  def terminate(_reason, %{conn: conn}) do
+    Sqlite3.close(conn)
+    :ok
+  end
+
+  @impl true
+  def handle_call({:upsert_agent, a}, _from, %{conn: conn} = state) do
+    now = System.system_time(:millisecond)
+
+    sql = """
+    INSERT INTO agents (agent_id, name, spec_json, status, artifact_sha256, artifact_version, last_seq, created_at_ms, updated_at_ms)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+    ON CONFLICT(agent_id) DO UPDATE SET
+      name = excluded.name,
+      spec_json = excluded.spec_json,
+      status = excluded.status,
+      artifact_sha256 = excluded.artifact_sha256,
+      artifact_version = excluded.artifact_version,
+      updated_at_ms = excluded.updated_at_ms
+    """
+
+    res =
+      exec_params(conn, sql, [
+        a.agent_id,
+        Map.get(a, :name),
+        Jason.encode!(a.spec),
+        to_string(a.status),
+        a.artifact_sha256,
+        a.artifact_version,
+        Map.get(a, :last_seq, 0),
+        Map.get(a, :created_at_ms, now),
+        Map.get(a, :updated_at_ms, now)
+      ])
+
+    {:reply, res, state}
+  end
+
+  def handle_call({:get_agent, agent_id}, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT agent_id, name, spec_json, status, artifact_sha256, artifact_version, last_seq, created_at_ms, updated_at_ms
+    FROM agents WHERE agent_id = ?1
+    """
+
+    reply =
+      case query_all(conn, sql, [agent_id]) do
+        [row] -> {:ok, row_to_agent(row)}
+        [] -> {:error, :not_found}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call(:list_agents, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT agent_id, name, spec_json, status, artifact_sha256, artifact_version, last_seq, created_at_ms, updated_at_ms
+    FROM agents ORDER BY created_at_ms ASC
+    """
+
+    agents = conn |> query_all(sql, []) |> Enum.map(&row_to_agent/1)
+    {:reply, agents, state}
+  end
+
+  def handle_call({:update_agent_status, agent_id, status, updated_at_ms}, _from, %{conn: conn} = state) do
+    res =
+      exec_params(
+        conn,
+        "UPDATE agents SET status = ?1, updated_at_ms = ?2 WHERE agent_id = ?3",
+        [to_string(status), updated_at_ms, agent_id]
+      )
+
+    {:reply, res, state}
+  end
+
+  def handle_call(
+        {:update_agent_artifact, agent_id, sha256, version, updated_at_ms},
+        _from,
+        %{conn: conn} = state
+      ) do
+    res =
+      exec_params(
+        conn,
+        "UPDATE agents SET artifact_sha256 = ?1, artifact_version = ?2, updated_at_ms = ?3 WHERE agent_id = ?4",
+        [sha256, version, updated_at_ms, agent_id]
+      )
+
+    {:reply, res, state}
+  end
+
+  def handle_call({:put_checkpoint, agent_id, seq, artifact_version, state_json}, _from, %{conn: conn} = state) do
+    now = System.system_time(:millisecond)
+
+    sql = """
+    INSERT INTO checkpoints (agent_id, seq, artifact_version, state_json, updated_at_ms)
+    VALUES (?1, ?2, ?3, ?4, ?5)
+    ON CONFLICT(agent_id) DO UPDATE SET
+      seq = excluded.seq,
+      artifact_version = excluded.artifact_version,
+      state_json = excluded.state_json,
+      updated_at_ms = excluded.updated_at_ms
+    """
+
+    res = exec_params(conn, sql, [agent_id, seq, artifact_version, state_json, now])
+    {:reply, res, state}
+  end
+
+  def handle_call({:get_checkpoint, agent_id}, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT agent_id, seq, artifact_version, state_json, updated_at_ms
+    FROM checkpoints WHERE agent_id = ?1
+    """
+
+    reply =
+      case query_all(conn, sql, [agent_id]) do
+        [[id, seq, ver, json, updated]] ->
+          {:ok,
+           %{
+             agent_id: id,
+             seq: seq,
+             artifact_version: ver,
+             state_json: json,
+             updated_at_ms: updated
+           }}
+
+        [] ->
+          {:error, :not_found}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:append_event, agent_id, kind, payload}, _from, %{conn: conn} = state) do
+    now = System.system_time(:millisecond)
+    payload_json = Jason.encode!(payload)
+
+    :ok = Sqlite3.execute(conn, "BEGIN IMMEDIATE;")
+
+    try do
+      [[current_seq]] =
+        query_all(conn, "SELECT last_seq FROM agents WHERE agent_id = ?1", [agent_id])
+
+      next_seq = current_seq + 1
+
+      :ok =
+        exec_params(
+          conn,
+          "UPDATE agents SET last_seq = ?1, updated_at_ms = ?2 WHERE agent_id = ?3",
+          [next_seq, now, agent_id]
+        )
+
+      :ok =
+        exec_params(
+          conn,
+          "INSERT INTO events (agent_id, seq, kind, payload_json, ts_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+          [agent_id, next_seq, kind, payload_json, now]
+        )
+
+      :ok = Sqlite3.execute(conn, "COMMIT;")
+
+      event = %{
+        "v" => 0,
+        "type" => "event",
+        "agent_id" => agent_id,
+        "seq" => next_seq,
+        "persisted" => true,
+        "kind" => kind,
+        "payload" => payload,
+        "ts_ms" => now
+      }
+
+      {:reply, {:ok, event}, state}
+    rescue
+      e ->
+        _ = Sqlite3.execute(conn, "ROLLBACK;")
+        {:reply, {:error, e}, state}
+    end
+  end
+
+  def handle_call({:list_events, agent_id, since_seq}, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT agent_id, seq, kind, payload_json, ts_ms
+    FROM events WHERE agent_id = ?1 AND seq > ?2
+    ORDER BY seq ASC
+    """
+
+    events =
+      conn
+      |> query_all(sql, [agent_id, since_seq])
+      |> Enum.map(fn [id, seq, kind, payload_json, ts_ms] ->
+        %{
+          "v" => 0,
+          "type" => "event",
+          "agent_id" => id,
+          "seq" => seq,
+          "persisted" => true,
+          "kind" => kind,
+          "payload" => Jason.decode!(payload_json),
+          "ts_ms" => ts_ms
+        }
+      end)
+
+    {:reply, events, state}
+  end
+
+  def handle_call({:put_timer, t}, _from, %{conn: conn} = state) do
+    sql = """
+    INSERT INTO timers (timer_id, agent_id, fire_at_ms, payload_json, fired)
+    VALUES (?1, ?2, ?3, ?4, 0)
+    ON CONFLICT(timer_id) DO UPDATE SET
+      fire_at_ms = excluded.fire_at_ms,
+      payload_json = excluded.payload_json,
+      fired = 0
+    """
+
+    res =
+      exec_params(conn, sql, [
+        t.timer_id,
+        t.agent_id,
+        t.fire_at_ms,
+        Jason.encode!(t.payload)
+      ])
+
+    {:reply, res, state}
+  end
+
+  def handle_call({:mark_timer_fired, timer_id}, _from, %{conn: conn} = state) do
+    res = exec_params(conn, "UPDATE timers SET fired = 1 WHERE timer_id = ?1", [timer_id])
+    {:reply, res, state}
+  end
+
+  def handle_call({:delete_timer, timer_id}, _from, %{conn: conn} = state) do
+    res = exec_params(conn, "DELETE FROM timers WHERE timer_id = ?1", [timer_id])
+    {:reply, res, state}
+  end
+
+  def handle_call(:list_pending_timers, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT timer_id, agent_id, fire_at_ms, payload_json
+    FROM timers WHERE fired = 0
+    ORDER BY fire_at_ms ASC
+    """
+
+    timers =
+      conn
+      |> query_all(sql, [])
+      |> Enum.map(fn [timer_id, agent_id, fire_at_ms, payload_json] ->
+        %{
+          timer_id: timer_id,
+          agent_id: agent_id,
+          fire_at_ms: fire_at_ms,
+          payload: Jason.decode!(payload_json)
+        }
+      end)
+
+    {:reply, timers, state}
+  end
+
+  def handle_call({:kv_get, namespace, key}, _from, %{conn: conn} = state) do
+    reply =
+      case query_all(conn, "SELECT value_json FROM kv WHERE namespace = ?1 AND key = ?2", [
+             namespace,
+             key
+           ]) do
+        [[val]] -> {:ok, val}
+        [] -> {:ok, nil}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:kv_put, namespace, key, value_json}, _from, %{conn: conn} = state) do
+    now = System.system_time(:millisecond)
+
+    sql = """
+    INSERT INTO kv (namespace, key, value_json, updated_at_ms)
+    VALUES (?1, ?2, ?3, ?4)
+    ON CONFLICT(namespace, key) DO UPDATE SET
+      value_json = excluded.value_json,
+      updated_at_ms = excluded.updated_at_ms
+    """
+
+    res = exec_params(conn, sql, [namespace, key, value_json, now])
+    {:reply, res, state}
+  end
+
+  def handle_call({:kv_delete, namespace, key}, _from, %{conn: conn} = state) do
+    res =
+      exec_params(conn, "DELETE FROM kv WHERE namespace = ?1 AND key = ?2", [namespace, key])
+
+    {:reply, res, state}
+  end
+
+  # -- Helpers --
+
+  defp exec_params(conn, sql, params) do
+    {:ok, stmt} = Sqlite3.prepare(conn, sql)
+    :ok = Sqlite3.bind(stmt, params)
+    :done = Sqlite3.step(conn, stmt)
+    :ok = Sqlite3.release(conn, stmt)
+    :ok
+  end
+
+  defp query_all(conn, sql, params) do
+    {:ok, stmt} = Sqlite3.prepare(conn, sql)
+    :ok = Sqlite3.bind(stmt, params)
+    rows = collect_rows(conn, stmt, [])
+    :ok = Sqlite3.release(conn, stmt)
+    rows
+  end
+
+  defp collect_rows(conn, stmt, acc) do
+    case Sqlite3.step(conn, stmt) do
+      {:row, row} -> collect_rows(conn, stmt, [row | acc])
+      :done -> Enum.reverse(acc)
+    end
+  end
+
+  defp row_to_agent([id, name, spec_json, status, sha256, version, last_seq, created, updated]) do
+    %{
+      agent_id: id,
+      name: name,
+      spec: Jason.decode!(spec_json),
+      status: status,
+      artifact_sha256: sha256,
+      artifact_version: version,
+      last_seq: last_seq,
+      created_at_ms: created,
+      updated_at_ms: updated
+    }
+  end
+end

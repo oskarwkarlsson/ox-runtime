@@ -24,6 +24,13 @@ migrate(from_version_bytes, state_bytes) -> Result<state_bytes, Error>
 ## 2. Encoding & ABI Versioning
 
 - **v0 ABI tag:** `ox-step-v0` (declared in `AgentSpec.artifact.abi`).
+- **Linear memory exports:** Guests compiled to `wasm32-unknown-unknown` export:
+  - `memory` — standard WASM linear memory
+  - `ox_alloc(size: i32) -> i32` / `ox_free(ptr: i32, size: i32)` — host-callable buffer management
+  - `ox_init(ptr: i32, len: i32) -> i64`
+  - `ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_len: i32) -> i64`
+  - `ox_migrate(ver_ptr: i32, ver_len: i32, state_ptr: i32, state_len: i32) -> i64`
+  - Return values pack `(out_ptr << 32) | out_len` as an `i64`; the host copies bytes, calls `ox_free`, and decodes `{"ok": ...}` or `{"err": "..."}`.
 - **Payload encoding:** UTF-8 JSON bytes in v0 for maximal inspectability and trivial tooling across languages. The ABI is designed so MessagePack or WIT/Component Model canonical ABI can be introduced as `ox-step-v1` later without changing actor lifecycle semantics.
 - **No ambient WASI I/O in v0:** Do not grant `wasi:filesystem`, `wasi:sockets`, or `wasi:http` directly to guests. Time (`ts_ms`), randomness if needed (`seed`), and all external effects flow explicitly through the host envelope.
 

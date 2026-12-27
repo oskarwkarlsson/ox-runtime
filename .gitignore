@@ -9,7 +9,7 @@ erl_crash.dump
 .expert/
 
 # Rust / WASM guest builds
-/target/
+**/target/
 *.wasm
 
 # Local runtime state & sockets

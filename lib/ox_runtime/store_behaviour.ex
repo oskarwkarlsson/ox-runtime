@@ -1,0 +1,28 @@
+defmodule OxRuntime.StoreBehaviour do
+  @moduledoc """
+  Backend-agnostic persistence contract for agents, checkpoints, event logs, and durable timers.
+  """
+
+  @callback upsert_agent(map()) :: :ok | {:error, term()}
+  @callback get_agent(String.t()) :: {:ok, map()} | {:error, :not_found}
+  @callback list_agents() :: [map()]
+  @callback update_agent_status(String.t(), String.t(), integer()) :: :ok | {:error, term()}
+  @callback update_agent_artifact(String.t(), String.t(), String.t(), integer()) ::
+              :ok | {:error, term()}
+
+  @callback put_checkpoint(String.t(), integer(), String.t(), String.t()) ::
+              :ok | {:error, term()}
+  @callback get_checkpoint(String.t()) :: {:ok, map()} | {:error, :not_found}
+
+  @callback append_event(String.t(), String.t(), map()) :: {:ok, map()} | {:error, term()}
+  @callback list_events(String.t(), integer()) :: [map()]
+
+  @callback put_timer(map()) :: :ok | {:error, term()}
+  @callback mark_timer_fired(String.t()) :: :ok | {:error, term()}
+  @callback delete_timer(String.t()) :: :ok | {:error, term()}
+  @callback list_pending_timers() :: [map()]
+
+  @callback kv_get(String.t(), String.t()) :: {:ok, String.t() | nil} | {:error, term()}
+  @callback kv_put(String.t(), String.t(), String.t()) :: :ok | {:error, term()}
+  @callback kv_delete(String.t(), String.t()) :: :ok | {:error, term()}
+end

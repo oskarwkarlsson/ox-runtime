@@ -1,0 +1,218 @@
+defmodule OxRuntime.Wasm.Runner do
+  @moduledoc """
+  Executes the step-driven `ox-step-v0` guest ABI inside Wasmex (Wasmtime NIF).
+
+  Each instance gets its own fuel-metered engine/store so runaway guest loops
+  and WASM traps fail cleanly without starving schedulers or crashing the VM.
+  """
+
+  import Bitwise
+
+  @default_fuel 50_000_000
+  @default_timeout_ms 2_000
+
+  defstruct [:pid, :store, :memory, :fuel_limit, :timeout_ms, :sha256]
+
+  @type t :: %__MODULE__{}
+
+  @spec start(binary(), String.t(), map()) :: {:ok, t()} | {:error, term()}
+  def start(wasm_bytes, sha256, limits \\ %{}) when is_binary(wasm_bytes) do
+    fuel_limit = Map.get(limits, "max_fuel_per_step", @default_fuel)
+    timeout_ms = Map.get(limits, "max_step_wall_ms", @default_timeout_ms)
+
+    with {:ok, engine} <- Wasmex.Engine.new(%Wasmex.EngineConfig{consume_fuel: true}),
+         {:ok, store} <- Wasmex.Store.new(nil, engine),
+         {:ok, module} <- Wasmex.Module.compile(store, wasm_bytes),
+         {:ok, pid} <- Wasmex.start_link(%{store: store, module: module}),
+         {:ok, memory} <- Wasmex.memory(pid) do
+      {:ok,
+       %__MODULE__{
+         pid: pid,
+         store: store,
+         memory: memory,
+         fuel_limit: fuel_limit,
+         timeout_ms: timeout_ms,
+         sha256: sha256
+       }}
+    end
+  end
+
+  @spec stop(t() | nil) :: :ok
+  def stop(nil), do: :ok
+
+  def stop(%__MODULE__{pid: pid}) when is_pid(pid) do
+    if Process.alive?(pid) do
+      GenServer.stop(pid, :normal, 1_000)
+    end
+
+    :ok
+  catch
+    :exit, _ -> :ok
+  end
+
+  @spec init_guest(t(), map()) ::
+          {:ok, %{state: map(), effects: [map()], fuel_used: non_neg_integer()}}
+          | {:error, term()}
+  def init_guest(%__MODULE__{} = runner, config_map) when is_map(config_map) do
+    config_json = Jason.encode!(config_map)
+
+    with :ok <- reset_fuel(runner),
+         {:ok, ptr, len} <- alloc_and_write(runner, config_json),
+         {:ok, packed} <- call_with_timeout(runner, "ox_init", [ptr, len]),
+         _ <- safe_free(runner, ptr, len),
+         {:ok, decoded} <- read_and_decode_output(runner, packed),
+         {:ok, fuel_used} <- measure_fuel_used(runner) do
+      case decoded do
+        %{"ok" => %{"state" => next_state, "effects" => effects}} ->
+          {:ok, %{state: next_state, effects: effects, fuel_used: fuel_used}}
+
+        %{"err" => reason} ->
+          {:error, {:guest_error, reason}}
+
+        other ->
+          {:error, {:invalid_guest_output, other}}
+      end
+    end
+  end
+
+  @spec step(t(), String.t(), map()) ::
+          {:ok, %{state: map(), effects: [map()], fuel_used: non_neg_integer()}}
+          | {:error, term()}
+  def step(%__MODULE__{} = runner, state_json, event_map)
+      when is_binary(state_json) and is_map(event_map) do
+    event_json = Jason.encode!(event_map)
+
+    with :ok <- reset_fuel(runner),
+         {:ok, s_ptr, s_len} <- alloc_and_write(runner, state_json),
+         {:ok, e_ptr, e_len} <- alloc_and_write(runner, event_json),
+         {:ok, packed} <- call_with_timeout(runner, "ox_step", [s_ptr, s_len, e_ptr, e_len]),
+         _ <- safe_free(runner, s_ptr, s_len),
+         _ <- safe_free(runner, e_ptr, e_len),
+         {:ok, decoded} <- read_and_decode_output(runner, packed),
+         {:ok, fuel_used} <- measure_fuel_used(runner) do
+      case decoded do
+        %{"ok" => %{"state" => next_state, "effects" => effects}} ->
+          {:ok, %{state: next_state, effects: effects, fuel_used: fuel_used}}
+
+        %{"err" => reason} ->
+          {:error, {:guest_error, reason}}
+
+        other ->
+          {:error, {:invalid_guest_output, other}}
+      end
+    end
+  end
+
+  @spec migrate(t(), String.t(), String.t()) ::
+          {:ok, %{state: map(), fuel_used: non_neg_integer()}} | {:error, term()}
+  def migrate(%__MODULE__{} = runner, from_version, state_json)
+      when is_binary(from_version) and is_binary(state_json) do
+    with :ok <- reset_fuel(runner),
+         {:ok, v_ptr, v_len} <- alloc_and_write(runner, from_version),
+         {:ok, s_ptr, s_len} <- alloc_and_write(runner, state_json),
+         {:ok, packed} <- call_with_timeout(runner, "ox_migrate", [v_ptr, v_len, s_ptr, s_len]),
+         _ <- safe_free(runner, v_ptr, v_len),
+         _ <- safe_free(runner, s_ptr, s_len),
+         {:ok, decoded} <- read_and_decode_output(runner, packed),
+         {:ok, fuel_used} <- measure_fuel_used(runner) do
+      case decoded do
+        %{"ok" => %{"state" => next_state}} ->
+          {:ok, %{state: next_state, fuel_used: fuel_used}}
+
+        %{"err" => reason} ->
+          {:error, {:guest_error, reason}}
+
+        other ->
+          {:error, {:invalid_guest_output, other}}
+      end
+    end
+  end
+
+  # -- Helpers --
+
+  defp reset_fuel(%__MODULE__{store: store, fuel_limit: limit}) do
+    Wasmex.StoreOrCaller.set_fuel(store, limit)
+  end
+
+  defp measure_fuel_used(%__MODULE__{store: store, fuel_limit: limit}) do
+    case Wasmex.StoreOrCaller.get_fuel(store) do
+      {:ok, remaining} -> {:ok, max(0, limit - remaining)}
+      _ -> {:ok, 0}
+    end
+  end
+
+  defp alloc_and_write(%__MODULE__{} = runner, binary) do
+    len = byte_size(binary)
+
+    if len == 0 do
+      {:ok, 0, 0}
+    else
+      with {:ok, [ptr]} <- call_with_timeout(runner, "ox_alloc", [len]),
+           true <- ptr > 0 || {:error, :alloc_failed},
+           :ok <- Wasmex.Memory.write_binary(runner.store, runner.memory, ptr, binary) do
+        {:ok, ptr, len}
+      end
+    end
+  end
+
+  defp safe_free(%__MODULE__{}, 0, _len), do: :ok
+  defp safe_free(%__MODULE__{}, _ptr, 0), do: :ok
+
+  defp safe_free(%__MODULE__{} = runner, ptr, len) do
+    _ = Wasmex.call_function(runner.pid, "ox_free", [ptr, len])
+    :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp read_and_decode_output(%__MODULE__{} = runner, [packed]) do
+    u64 = packed &&& 0xFFFFFFFFFFFFFFFF
+    out_ptr = bsr(u64, 32) &&& 0xFFFFFFFF
+    out_len = u64 &&& 0xFFFFFFFF
+
+    if out_ptr == 0 or out_len == 0 do
+      {:error, :empty_guest_output}
+    else
+      with raw when is_binary(raw) <-
+             Wasmex.Memory.read_binary(runner.store, runner.memory, out_ptr, out_len) do
+        _ = safe_free(runner, out_ptr, out_len)
+
+        case Jason.decode(raw) do
+          {:ok, decoded} -> {:ok, decoded}
+          {:error, reason} -> {:error, {:invalid_guest_json, reason, raw}}
+        end
+      end
+    end
+  end
+
+  defp call_with_timeout(%__MODULE__{pid: pid, timeout_ms: timeout_ms}, func, args) do
+    case Wasmex.call_function(pid, func, args, timeout_ms) do
+      {:ok, result} ->
+        {:ok, result}
+
+      {:error, reason} ->
+        {:error, classify_wasm_error(reason)}
+    end
+  catch
+    :exit, {:timeout, _} ->
+      {:error, :wall_timeout}
+
+    :exit, reason ->
+      {:error, {:wasm_exit, reason}}
+  end
+
+  defp classify_wasm_error(reason) when is_binary(reason) do
+    cond do
+      String.contains?(reason, "all fuel consumed") or String.contains?(reason, "fuel") ->
+        :fuel_exhausted
+
+      String.contains?(reason, "unreachable") ->
+        :wasm_trap
+
+      true ->
+        {:wasm_error, reason}
+    end
+  end
+
+  defp classify_wasm_error(reason), do: {:wasm_error, reason}
+end

@@ -4,13 +4,12 @@ The goal of the v0 milestone is **one tiny, real, end-to-end working loop** that
 
 ## Prerequisites
 
-Current dev environment status (checked during repo creation):
+Current dev environment status:
 
-- `rustc` / `cargo` 1.93.0 — installed (needed for Wasmex NIF compilation & Rust WASM guest builds).
-- `brew` (Homebrew) — installed.
-- `erlang` / `elixir` / `mix` — **not yet installed**.
+- `rustc` / `cargo` 1.93.0 + `wasm32-unknown-unknown` target — installed.
+- Erlang/OTP 29 + Elixir 1.20.5 (via Homebrew) — installed.
 
-Install when ready to begin implementation:
+Install on a fresh machine:
 
 ```bash
 brew install elixir            # pulls Erlang/OTP as a dependency
@@ -18,25 +17,24 @@ rustup target add wasm32-unknown-unknown
 elixir --version && erl -eval 'io:format("~s~n", [erlang:system_info(otp_release)]), halt().' -noshell
 ```
 
-## Milestone 0: Skeleton & Store (No LLM Yet)
+## Milestone 0: Skeleton & Store (Complete)
 
-- Scaffold Elixir/OTP app (`OxRuntime`) with `wasmex` dependency.
-- Implement `OxRuntime.Store` using SQLite (WAL mode) for `agents`, `checkpoints`, `events`, and `timers`.
-- Implement `OxRuntime.ArtifactCache` (content-addressed `.wasm` loading & pre-compilation).
-- Implement `OxRuntime.Registry` and `OxRuntime.AgentSupervisor`.
+- Scaffold Elixir/OTP app (`OxRuntime`) with `wasmex` (`~> 0.18`), `exqlite` (`~> 0.44`), and `jason` (`~> 1.4`).
+- Implement `OxRuntime.Store` using SQLite (WAL mode) for `agents`, `checkpoints`, `events`, `timers`, and `kv`.
+- Implement `OxRuntime.ArtifactCache` (content-addressed `.wasm` storage & cache).
+- Implement `OxRuntime.Registry`, `OxRuntime.EventBus`, `OxRuntime.TimerWheel`, `OxRuntime.CapabilityProxy`, and `OxRuntime.AgentSupervisor`.
 
-## Milestone 1: Pure Step Loop & Safety Limits
+## Milestone 1: Pure Step Loop & Safety Limits (Complete)
 
-- Build a tiny Rust reference guest `guests/echo_agent` implementing `ox-step-v0`:
-  - `init`: initializes turn counter.
-  - `step`: echoes messages back via `send_message`, supports a `"loop"` command (for fuel-exhaustion testing), and a `"schedule"` command (for durable timer testing).
-  - `migrate`: bumps `schema_version` cleanly.
-- Verify:
-  - Spawn → send message → receive reply.
+- Build Rust reference guest `guests/echo_agent` implementing `ox-step-v0` (`init`, `step`, `migrate`).
+- Verify via `mix test` (`test/ox_runtime_test.exs`, 7/7 passing):
+  - Spawn → send message → receive reply & replay events.
   - Idle hibernation → wake on next message with preserved counter.
-  - Restart runtime process → durable timer fires and agent recovers from checkpoint.
-  - Infinite loop message → interrupted cleanly by fuel limit; checkpoint intact; sibling agents unaffected.
-  - Live `upgrade()` swaps guest v0.1.0 → v0.2.0 preserving state.
+  - Durable timer survives hibernation & `TimerWheel.reload()` wakes agent on fire.
+  - Infinite loop interrupted cleanly by Wasmtime fuel limit; checkpoint intact; agent remains responsive.
+  - WASM `unreachable` trap caught cleanly; fresh runner rebuilt from last good checkpoint.
+  - Deny-by-default capability enforcement (`http.request`) and child attenuation check (`actor.spawn`).
+  - Live `upgrade()` runs `migrate()` preserving identity and state.
 
 ## Milestone 2: Local Transport & Terminal Chat
 
