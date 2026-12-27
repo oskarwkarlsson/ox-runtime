@@ -1,0 +1,33 @@
+# Elixir / OTP
+/_build/
+/deps/
+*.ez
+*.beam
+erl_crash.dump
+.elixir_ls/
+.lexical/
+.expert/
+
+# Rust / WASM guest builds
+/target/
+*.wasm
+
+# Local runtime state & sockets
+/.ox-runtime/
+*.sock
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-shm
+*.db-wal
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS / Editor
+.DS_Store
+*.swp
+*~
