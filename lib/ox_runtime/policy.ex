@@ -92,19 +92,54 @@ defmodule OxRuntime.Policy do
 
     with :ok <- check_allowed_capabilities(caps, allowed) do
       sanitized =
-        case Map.get(caps, "http.request") do
-          http_grant when is_map(http_grant) ->
-            Map.put(caps, "http.request", Map.drop(http_grant, @host_only_http_keys))
-
-          _ ->
-            caps
-        end
+        caps
+        |> sanitize_http_capability()
+        |> clamp_code_eval_capability(policy)
 
       {:ok, sanitized}
     end
   end
 
   defp sanitize_capabilities(other, _policy), do: {:error, {:invalid_capabilities, other}}
+
+  defp sanitize_http_capability(caps) do
+    case Map.get(caps, "http.request") do
+      http_grant when is_map(http_grant) ->
+        Map.put(caps, "http.request", Map.drop(http_grant, @host_only_http_keys))
+
+      _ ->
+        caps
+    end
+  end
+
+  defp clamp_code_eval_capability(caps, policy) do
+    case Map.get(caps, "code.eval") do
+      eval_grant when is_map(eval_grant) ->
+        ceilings = [
+          {"max_fuel", ceiling_for(policy, "max_fuel_per_step", :max_fuel_per_step)},
+          {"max_memory_bytes", ceiling_for(policy, "max_memory_bytes", :max_memory_bytes)},
+          {"max_wall_ms", ceiling_for(policy, "max_step_wall_ms", :max_step_wall_ms)},
+          {"max_output_bytes", ceiling_for(policy, "max_output_bytes", :max_output_bytes)},
+          {"max_code_bytes", 1_048_576},
+          {"max_compile_fuel", 4_000_000_000},
+          {"max_compile_wall_ms", 15_000},
+          {"max_compiled_wasm_bytes", 4 * 1024 * 1024}
+        ]
+
+        clamped =
+          Enum.reduce(ceilings, eval_grant, fn {key, ceiling}, acc ->
+            case Map.get(acc, key) do
+              val when is_integer(val) and val > ceiling -> Map.put(acc, key, ceiling)
+              _ -> acc
+            end
+          end)
+
+        Map.put(caps, "code.eval", clamped)
+
+      _ ->
+        caps
+    end
+  end
 
   defp check_allowed_capabilities(_caps, nil), do: :ok
 

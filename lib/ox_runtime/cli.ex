@@ -7,9 +7,12 @@ defmodule OxRuntime.CLI do
 
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["list"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["upload", "/path/to/agent.wasm"])'
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["spawn", "--spec", "/path/to/spec.json", "--init", "/path/to/init.json"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["spawn", "<sha256>", "<name>"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["status", "<agent_id>"])'
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["events", "<agent_id>", "--since", "0"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["send", "<agent_id>", "hello"])'
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["chat", "<agent_id>"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["approve", "<agent_id>", "<effect_id>"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["deny", "<agent_id>", "<effect_id>"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["stop", "<agent_id>"])'
@@ -26,7 +29,14 @@ defmodule OxRuntime.CLI do
   def main(argv) when is_list(argv) do
     {opts, args, _invalid} =
       OptionParser.parse(argv,
-        strict: [socket: :string, from: :string]
+        strict: [
+          socket: :string,
+          from: :string,
+          spec: :string,
+          init: :string,
+          sha256: :string,
+          since: :integer
+        ]
       )
 
     socket_path =
@@ -70,24 +80,24 @@ defmodule OxRuntime.CLI do
             {:error, reason}
         end
 
+      ["spawn"] ->
+        spawn_from_spec(socket_path, opts)
+
       ["spawn", sha256, name] ->
-        spec = %{
-          "name" => name,
-          "artifact" => %{"sha256" => sha256, "version" => "0.1.0", "abi" => "ox-step-v0"},
-          "limits" => %{"max_fuel_per_step" => 20_000_000, "max_step_wall_ms" => 5_000},
-          "capabilities" => %{"actor.send" => %{"allow" => ["operator:*"]}}
-        }
+        if opts[:spec] do
+          spawn_from_spec(socket_path, Keyword.put_new(opts, :sha256, sha256))
+        else
+          spec = %{
+            "name" => name,
+            "artifact" => %{"sha256" => sha256, "version" => "0.1.0", "abi" => "ox-step-v0"},
+            "limits" => %{"max_fuel_per_step" => 20_000_000, "max_step_wall_ms" => 5_000},
+            "capabilities" => %{"actor.send" => %{"allow" => ["operator:*"]}}
+          }
 
-        with_socket(socket_path, fn sock ->
-          case Client.request(sock, %{"type" => "agent.spawn", "spec" => spec}, 15_000) do
-            {:ok, %{"ok" => true, "agent_id" => agent_id}} ->
-              IO.puts(agent_id)
-              :ok
-
-            other ->
-              report_error("spawn", other)
+          with {:ok, init_config} <- load_optional_json(opts[:init]) do
+            do_spawn(socket_path, spec, init_config)
           end
-        end)
+        end
 
       ["status", agent_id] ->
         with_socket(socket_path, fn sock ->
@@ -100,6 +110,31 @@ defmodule OxRuntime.CLI do
               report_error("status", other)
           end
         end)
+
+      ["events", agent_id] ->
+        since_seq = Keyword.get(opts, :since, 0)
+
+        with_socket(socket_path, fn sock ->
+          case Client.request(sock, %{
+                 "type" => "agent.events",
+                 "agent_id" => agent_id,
+                 "since_seq" => since_seq
+               }) do
+            {:ok, %{"ok" => true, "events" => events}} ->
+              Enum.each(events, fn ev ->
+                IO.puts("[##{ev["seq"]} #{ev["kind"]}] #{Jason.encode!(ev["payload"])}")
+              end)
+
+              :ok
+
+            other ->
+              report_error("events", other)
+          end
+        end)
+
+      ["chat", agent_id] ->
+        since_seq = Keyword.get(opts, :since, 0)
+        run_chat(socket_path, agent_id, since_seq, from_addr)
 
       ["send", agent_id | text_parts] when text_parts != [] ->
         text = Enum.join(text_parts, " ")
@@ -148,6 +183,227 @@ defmodule OxRuntime.CLI do
         IO.puts(:stderr, usage())
         {:error, :invalid_args}
     end
+  end
+
+  defp spawn_from_spec(socket_path, opts) do
+    case opts[:spec] do
+      nil ->
+        IO.puts(:stderr, "spawn requires either <sha256> <name> or --spec <spec.json>")
+        {:error, :missing_spec}
+
+      spec_path ->
+        with {:ok, spec} <- load_json_file(spec_path),
+             {:ok, init_config} <- load_optional_json(opts[:init]) do
+          spec =
+            case opts[:sha256] do
+              sha when is_binary(sha) and sha != "" ->
+                put_in(spec, [Access.key("artifact", %{}), "sha256"], sha)
+
+              _ ->
+                spec
+            end
+
+          do_spawn(socket_path, spec, init_config)
+        end
+    end
+  end
+
+  defp do_spawn(socket_path, spec, init_config) do
+    with_socket(socket_path, fn sock ->
+      frame = %{"type" => "agent.spawn", "spec" => spec, "init" => init_config}
+
+      case Client.request(sock, frame, 15_000) do
+        {:ok, %{"ok" => true, "agent_id" => agent_id}} ->
+          IO.puts(agent_id)
+          :ok
+
+        other ->
+          report_error("spawn", other)
+      end
+    end)
+  end
+
+  defp load_optional_json(nil), do: {:ok, %{}}
+  defp load_optional_json(path), do: load_json_file(path)
+
+  defp load_json_file(path) do
+    with {:ok, raw} <- File.read(path),
+         {:ok, decoded} when is_map(decoded) <- Jason.decode(raw) do
+      {:ok, decoded}
+    else
+      {:ok, _non_map} ->
+        IO.puts(:stderr, "Expected JSON object in #{path}")
+        {:error, :invalid_json_object}
+
+      {:error, reason} ->
+        IO.puts(:stderr, "Failed to load #{path}: #{inspect(reason)}")
+        {:error, reason}
+    end
+  end
+
+  defp run_chat(socket_path, agent_id, since_seq, from_addr) do
+    with_socket(socket_path, fn sock ->
+      case Client.request(sock, %{
+             "type" => "subscribe",
+             "agent_id" => agent_id,
+             "since_seq" => since_seq
+           }) do
+        {:ok, %{"ok" => true} = sub} ->
+          IO.puts(
+            "Attached to #{agent_id} as #{from_addr} (replayed #{sub["replayed"] || 0} events). Type /quit to detach."
+          )
+
+          reader_pid = spawn_link(fn -> chat_input_loop(sock, agent_id, from_addr) end)
+          chat_render_loop(sock, reader_pid, %{streamed: false})
+          :ok
+
+        other ->
+          report_error("chat", other)
+      end
+    end)
+  end
+
+  defp chat_render_loop(sock, reader_pid, ui) do
+    case Client.recv_frame(sock, :infinity) do
+      {:ok, %{"type" => "event"} = ev} ->
+        chat_render_loop(sock, reader_pid, render_chat_event(ev, ui))
+
+      {:ok, %{"type" => "reply", "ok" => true} = reply} ->
+        if status = reply["status"], do: IO.puts("[status] #{status}")
+        if state = reply["state"], do: IO.puts("[state] #{Jason.encode!(state)}")
+        chat_render_loop(sock, reader_pid, ui)
+
+      {:ok, %{"type" => "reply", "ok" => false, "error" => err}} ->
+        IO.puts("[error] #{err}")
+        chat_render_loop(sock, reader_pid, ui)
+
+      {:ok, _other} ->
+        chat_render_loop(sock, reader_pid, ui)
+
+      {:error, _reason} ->
+        Process.exit(reader_pid, :normal)
+        IO.puts("\nDisconnected.")
+    end
+  end
+
+  defp render_chat_event(%{"kind" => "stream.delta", "payload" => %{"delta" => delta}}, ui) do
+    IO.write(delta)
+    %{ui | streamed: true}
+  end
+
+  defp render_chat_event(%{"kind" => "stream.end"}, ui) do
+    if ui.streamed, do: IO.puts("")
+    ui
+  end
+
+  defp render_chat_event(%{"kind" => "approval.requested", "seq" => seq, "payload" => p}, ui) do
+    IO.puts(
+      "\n[##{seq} approval.requested] effect=#{p["effect_id"]} kind=#{p["kind"]} input=#{Jason.encode!(p["input"])}"
+    )
+
+    IO.puts("  -> type /approve #{p["effect_id"]} or /deny #{p["effect_id"]}")
+    ui
+  end
+
+  defp render_chat_event(%{"kind" => "chat.message", "seq" => seq, "payload" => payload}, ui) do
+    if ui.streamed do
+      %{ui | streamed: false}
+    else
+      text = get_in(payload, ["body", "text"]) || payload["text"] || Jason.encode!(payload)
+      IO.puts("[##{seq} agent] #{text}")
+      ui
+    end
+  end
+
+  defp render_chat_event(
+         %{"kind" => "message.received", "payload" => %{"kind" => "effect.result"}},
+         ui
+       ),
+       do: ui
+
+  defp render_chat_event(%{"kind" => "message.received"}, ui), do: %{ui | streamed: false}
+  defp render_chat_event(%{"kind" => "usage.recorded"}, ui), do: ui
+
+  defp render_chat_event(%{"kind" => kind, "seq" => seq, "payload" => payload}, ui) do
+    IO.puts("[##{seq} #{kind}] #{Jason.encode!(payload)}")
+    ui
+  end
+
+  defp chat_input_loop(sock, agent_id, from_addr) do
+    case IO.gets("you> ") do
+      :eof ->
+        Client.close(sock)
+
+      line when is_binary(line) ->
+        trimmed = String.trim(line)
+
+        cond do
+          trimmed == "/quit" ->
+            Client.close(sock)
+
+          trimmed == "/status" ->
+            _ = Client.send_frame(sock, %{"type" => "agent.status", "agent_id" => agent_id})
+            chat_input_loop(sock, agent_id, from_addr)
+
+          trimmed == "/stop" ->
+            _ = Client.send_frame(sock, %{"type" => "agent.stop", "agent_id" => agent_id})
+            chat_input_loop(sock, agent_id, from_addr)
+
+          String.starts_with?(trimmed, "/approve ") ->
+            eff_id = trimmed |> String.trim_leading("/approve ") |> String.trim()
+
+            _ =
+              Client.send_frame(sock, %{
+                "type" => "approval.decision",
+                "agent_id" => agent_id,
+                "effect_id" => eff_id,
+                "decision" => "allow_once",
+                "from" => from_addr
+              })
+
+            chat_input_loop(sock, agent_id, from_addr)
+
+          String.starts_with?(trimmed, "/deny ") ->
+            eff_id = trimmed |> String.trim_leading("/deny ") |> String.trim()
+
+            _ =
+              Client.send_frame(sock, %{
+                "type" => "approval.decision",
+                "agent_id" => agent_id,
+                "effect_id" => eff_id,
+                "decision" => "deny",
+                "from" => from_addr
+              })
+
+            chat_input_loop(sock, agent_id, from_addr)
+
+          String.starts_with?(trimmed, "/steer ") ->
+            text = trimmed |> String.trim_leading("/steer ") |> String.trim()
+            send_chat_frame(sock, agent_id, from_addr, text, "interrupt")
+            chat_input_loop(sock, agent_id, from_addr)
+
+          trimmed == "" ->
+            chat_input_loop(sock, agent_id, from_addr)
+
+          true ->
+            send_chat_frame(sock, agent_id, from_addr, trimmed, "queue")
+            chat_input_loop(sock, agent_id, from_addr)
+        end
+    end
+  end
+
+  defp send_chat_frame(sock, agent_id, from_addr, text, delivery) do
+    _ =
+      Client.send_frame(sock, %{
+        "type" => "message",
+        "id" => OxRuntime.ID.generate("msg"),
+        "from" => from_addr,
+        "to" => agent_id,
+        "kind" => "chat.message",
+        "delivery" => delivery,
+        "body" => %{"text" => text},
+        "ts_ms" => System.system_time(:millisecond)
+      })
   end
 
   defp default_socket_path do
@@ -225,9 +481,12 @@ defmodule OxRuntime.CLI do
     Usage: OxRuntime.CLI.main(args)
       list
       upload <wasm_path>
+      spawn --spec <spec.json> [--init <init.json>] [--sha256 <sha256>]
       spawn <sha256> <name>
       status <agent_id>
+      events <agent_id> [--since <seq>]
       send <agent_id> <text>
+      chat <agent_id> [--since <seq>]
       approve <agent_id> <effect_id>
       deny <agent_id> <effect_id>
       stop <agent_id>

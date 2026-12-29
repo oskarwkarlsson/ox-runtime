@@ -9,6 +9,8 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
 
   @behaviour OxRuntime.LlmProvider
 
+  @default_max_stream_bytes 4 * 1024 * 1024
+
   @impl true
   def stream_complete(input, emit_delta_fn, opts \\ []) do
     api_key = resolve_api_key(opts)
@@ -66,8 +68,10 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
 
         req = {url, headers, ~c"application/json", Jason.encode!(payload)}
 
+        max_stream_bytes = Keyword.get(opts, :max_stream_bytes, @default_max_stream_bytes)
+
         if stream? do
-          do_stream(req, http_opts, model, emit_delta_fn)
+          do_stream(req, http_opts, model, emit_delta_fn, max_stream_bytes)
         else
           do_sync(req, http_opts, model, emit_delta_fn)
         end
@@ -185,7 +189,7 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
     end
   end
 
-  defp do_stream(req, http_opts, model, emit_delta_fn) do
+  defp do_stream(req, http_opts, model, emit_delta_fn, max_stream_bytes) do
     case :httpc.request(:post, req, http_opts, [
            {:sync, false},
            {:stream, :self},
@@ -194,6 +198,8 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
       {:ok, req_id} ->
         acc = %{
           buffer: "",
+          bytes_read: 0,
+          max_stream_bytes: max_stream_bytes,
           text_parts: [],
           tool_calls: %{},
           finish_reason: nil,
@@ -215,12 +221,23 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
         consume_sse(req_id, acc, emit_delta_fn)
 
       {:http, {^req_id, :stream, chunk}} ->
-        {lines, rest} = extract_lines(acc.buffer <> chunk)
+        total = acc.bytes_read + byte_size(chunk)
 
-        next_acc =
-          Enum.reduce(lines, %{acc | buffer: rest}, &process_sse_line(&1, &2, emit_delta_fn))
+        if total > acc.max_stream_bytes do
+          :httpc.cancel_request(req_id)
+          {:error, :llm_stream_too_large}
+        else
+          {lines, rest} = extract_lines(acc.buffer <> chunk)
 
-        consume_sse(req_id, next_acc, emit_delta_fn)
+          next_acc =
+            Enum.reduce(
+              lines,
+              %{acc | buffer: rest, bytes_read: total},
+              &process_sse_line(&1, &2, emit_delta_fn)
+            )
+
+          consume_sse(req_id, next_acc, emit_delta_fn)
+        end
 
       {:http, {^req_id, :stream_end, _headers}} ->
         final_acc =

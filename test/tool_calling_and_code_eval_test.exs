@@ -829,5 +829,203 @@ defmodule OxRuntime.ToolCallingAndCodeEvalTest do
                "max_code_bytes" => 4_096
              }
            })
+
+    # Verify AgentServer logs code.eval telemetry (fuel_used, not http_status: nil)
+    completed =
+      OxRuntime.events(agent_id, 0)
+      |> Enum.find(&(&1["kind"] == "effect.completed" and &1["payload"]["kind"] == "code.eval"))
+
+    assert is_integer(completed["payload"]["fuel_used"])
+    refute Map.has_key?(completed["payload"], "http_status")
+  end
+
+  test "Policy clamps code.eval caps, Anthropic drops tool_choice without tools, and SSE enforces max_stream_bytes" do
+    # 1. Policy.clamp_spec/1 clamps code.eval grant ceilings at spawn time
+    {:ok, clamped} =
+      OxRuntime.Policy.clamp_spec(%{
+        "name" => "greedy-eval",
+        "capabilities" => %{
+          "code.eval" => %{
+            "allow_runtimes" => ["js", "cpp"],
+            "max_fuel" => 999_999_999_999,
+            "max_memory_bytes" => 999_999_999_999,
+            "max_compile_fuel" => 999_999_999_999,
+            "max_compiled_wasm_bytes" => 999_999_999
+          }
+        }
+      })
+
+    eval_cap = clamped["capabilities"]["code.eval"]
+    assert eval_cap["max_fuel"] <= 200_000_000
+    assert eval_cap["max_memory_bytes"] <= 134_217_728
+    assert eval_cap["max_compile_fuel"] <= 4_000_000_000
+    assert eval_cap["max_compiled_wasm_bytes"] <= 4 * 1024 * 1024
+
+    # 2. Anthropic omits tool_choice when tools is absent/empty & enforces max_stream_bytes
+    parent = self()
+
+    port =
+      start_mock_http_server(fn raw ->
+        req = decode_request_body(raw)
+        send(parent, {:req, req})
+
+        if req["max_tokens"] == 77 do
+          big_chunk = "data: " <> String.duplicate("a", 2000) <> "\n\n"
+          {"200 OK", [{"content-type", "text/event-stream"}], big_chunk}
+        else
+          body =
+            Jason.encode!(%{
+              "model" => "claude-sonnet-4-20250514",
+              "stop_reason" => "end_turn",
+              "content" => [%{"type" => "text", "text" => "ok"}],
+              "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
+            })
+
+          {"200 OK", [{"content-type", "application/json"}], body}
+        end
+      end)
+
+    assert {:ok, _} =
+             Anthropic.stream_complete(
+               %{
+                 "model" => "claude-sonnet-4-20250514",
+                 "messages" => [%{"role" => "user", "content" => "hi"}],
+                 "tool_choice" => "auto",
+                 "stream" => false
+               },
+               fn _ -> :ok end,
+               base_url: "http://127.0.0.1:#{port}",
+               api_key: "sk-ant-test"
+             )
+
+    assert_receive {:req, ant_req}
+    refute Map.has_key?(ant_req, "tool_choice")
+
+    assert {:error, :llm_stream_too_large} =
+             OpenAICompat.stream_complete(
+               %{
+                 "model" => "gpt-4o-mini",
+                 "messages" => [%{"role" => "user", "content" => "big"}],
+                 "max_tokens" => 77,
+                 "stream" => true
+               },
+               fn _ -> :ok end,
+               base_url: "http://127.0.0.1:#{port}",
+               api_key: "sk-test",
+               max_stream_bytes: 512
+             )
+  end
+
+  test "chat_agent surfaces llm errors to operator and handles max_tool_rounds cleanly" do
+    :ok = EventBus.subscribe_address("operator:local")
+    on_exit(fn -> EventBus.unsubscribe_address("operator:local") end)
+
+    port =
+      start_mock_http_server(fn raw ->
+        req = decode_request_body(raw)
+
+        if get_in(List.last(req["messages"] || []), ["content"]) == "trigger-error" do
+          {"500 Internal Server Error", [{"content-type", "application/json"}],
+           ~s|{"error":"upstream down"}|}
+        else
+          # Always return a tool call so max_tool_rounds=1 terminates with fallback note
+          chunk =
+            Jason.encode!(%{
+              "model" => "gpt-4o-mini",
+              "choices" => [
+                %{
+                  "delta" => %{
+                    "tool_calls" => [
+                      %{
+                        "index" => 0,
+                        "id" => "call_loop",
+                        "type" => "function",
+                        "function" => %{
+                          "name" => "eval_code",
+                          "arguments" => ~s|{"code":"return 1;"}|
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            })
+
+          done =
+            Jason.encode!(%{
+              "model" => "gpt-4o-mini",
+              "choices" => [%{"delta" => %{}, "finish_reason" => "tool_calls"}]
+            })
+
+          {"200 OK", [{"content-type", "text/event-stream"}],
+           "data: #{chunk}\n\ndata: #{done}\n\ndata: [DONE]\n\n"}
+        end
+      end)
+
+    prev = Application.get_env(:ox_runtime, :llm_providers)
+    prev_default = Application.get_env(:ox_runtime, :llm_provider)
+
+    Application.put_env(:ox_runtime, :llm_providers, %{
+      "litellm" => {LiteLLM, [base_url: "http://127.0.0.1:#{port}", api_key: "sk-litellm"]}
+    })
+
+    Application.put_env(:ox_runtime, :llm_provider, "litellm")
+
+    on_exit(fn ->
+      if prev,
+        do: Application.put_env(:ox_runtime, :llm_providers, prev),
+        else: Application.delete_env(:ox_runtime, :llm_providers)
+
+      if prev_default,
+        do: Application.put_env(:ox_runtime, :llm_provider, prev_default),
+        else: Application.delete_env(:ox_runtime, :llm_provider)
+    end)
+
+    {:ok, sha256} = OxRuntime.put_artifact(File.read!(@chat_wasm))
+
+    spec = %{
+      "name" => "chat-edge-agent",
+      "artifact" => %{"sha256" => sha256, "abi" => "ox-step-v0", "version" => "0.1.0"},
+      "capabilities" => %{
+        "actor.send" => %{"allow" => ["operator:*"]},
+        "llm.invoke" => %{"providers" => ["litellm"], "models" => ["*"]},
+        "code.eval" => %{"allow_runtimes" => ["js"]}
+      },
+      "limits" => %{"max_memory_bytes" => 67_108_864, "max_fuel_per_step" => 50_000_000}
+    }
+
+    {:ok, agent_id} =
+      OxRuntime.spawn_agent(spec, %{
+        "owner" => "operator:local",
+        "provider" => "litellm",
+        "enable_tools" => true,
+        "max_tool_rounds" => 1
+      })
+
+    assert :ok =
+             OxRuntime.send_message(agent_id, %{
+               "v" => 0,
+               "type" => "message",
+               "from" => "operator:local",
+               "to" => agent_id,
+               "kind" => "chat.message",
+               "body" => %{"text" => "trigger-error"}
+             })
+
+    assert_receive {:ox_message, %{"from" => ^agent_id, "body" => %{"text" => err_reply}}}, 3_000
+    assert err_reply =~ "llm error:"
+
+    assert :ok =
+             OxRuntime.send_message(agent_id, %{
+               "v" => 0,
+               "type" => "message",
+               "from" => "operator:local",
+               "to" => agent_id,
+               "kind" => "chat.message",
+               "body" => %{"text" => "loop tools"}
+             })
+
+    assert_receive {:ox_message, %{"from" => ^agent_id, "body" => %{"text" => cap_reply}}}, 5_000
+    assert cap_reply =~ "Reached max tool rounds (1)"
   end
 end

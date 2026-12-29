@@ -30,12 +30,13 @@ To route LLM calls through a LiteLLM proxy (either in-cluster or external):
 docker build -t <registry>/ox-runtime:0.1.0 .
 docker push <registry>/ox-runtime:0.1.0
 
-# 2. Create the OpenAI API key secret
+# 2. Create the LiteLLM API key secret (omit if your internal LiteLLM proxy is keyless)
 kubectl create secret generic ox-runtime-secrets \
-  --from-literal=OPENAI_API_KEY="sk-..."
+  --from-literal=LITELLM_API_KEY="sk-litellm-..."
 
-# 3. Edit k8s/serviceaccount.yaml (IRSA role ARN or EKS Pod Identity association)
-#    and k8s/deployment.yaml (image name + AWS_REGION)
+# 3. Edit k8s/serviceaccount.yaml (IRSA role ARN or EKS Pod Identity association),
+#    k8s/deployment.yaml (image name, LITELLM_BASE_URL, LITELLM_MODEL, AWS_REGION),
+#    and uncomment the in-cluster LiteLLM rule in k8s/networkpolicy.yaml if LiteLLM runs in-cluster.
 
 # 4. Apply manifests
 kubectl apply -f k8s/serviceaccount.yaml
@@ -62,7 +63,16 @@ If you need `ox_runtime remote` (distributed Erlang), switch `RELEASE_DISTRIBUTI
 Until a remote authenticated WebSocket gateway is enabled, interact via `kubectl exec` against the pod's local Unix socket (`/data/runtime.sock`, mode `0600`). Mix tasks are not included in releases, so invoke `OxRuntime.CLI.main/1` via `eval`:
 
 ```bash
+# List agents
 kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["list"])'
+
+# Upload a WASM guest and spawn it with a full capabilities spec + init config
+kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["upload", "/tmp/chat_agent.wasm"])'
+kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["spawn", "--spec", "/tmp/spec.json", "--init", "/tmp/init.json"])'
+
+# Attach interactive messaging-first terminal chat (or inspect durable events)
+kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["chat", "agt_..."])'
+kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["events", "agt_...", "--since", "0"])'
 ```
 
 If you have enabled distributed Erlang (`RELEASE_DISTRIBUTION=sname` and `RELEASE_COOKIE`), you can also attach a remote Erlang shell:

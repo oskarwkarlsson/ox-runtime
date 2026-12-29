@@ -149,6 +149,18 @@ defmodule OxRuntime.Transport.Connection do
     state
   end
 
+  defp handle_frame(%{"type" => "agent.events", "agent_id" => agent_id} = frame, state) do
+    since_seq =
+      case Map.get(frame, "since_seq", 0) do
+        n when is_integer(n) and n >= 0 -> n
+        _ -> 0
+      end
+
+    events = Store.list_events(agent_id, since_seq)
+    reply_ok(state.socket, frame, %{"agent_id" => agent_id, "events" => events})
+    state
+  end
+
   defp handle_frame(%{"type" => "agent.status", "agent_id" => agent_id} = frame, state) do
     case OxRuntime.agent_status(agent_id) do
       {:ok, status} ->

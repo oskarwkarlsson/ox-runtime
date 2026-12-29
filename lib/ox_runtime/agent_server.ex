@@ -583,12 +583,29 @@ defmodule OxRuntime.AgentServer do
         {body, state} =
           case result do
             {:ok, res} ->
-              {_ev, state} =
-                emit_and_track(state, "effect.completed", %{
-                  "effect_id" => effect_id,
-                  "kind" => kind,
-                  "http_status" => res["http_status"]
-                })
+              completed_payload =
+                case kind do
+                  "code.eval" ->
+                    %{
+                      "effect_id" => effect_id,
+                      "kind" => kind,
+                      "fuel_used" => res["fuel_used"],
+                      "exit_code" => res["exit_code"],
+                      "compile_ms" => res["compile_ms"],
+                      "cache_hit" => res["cache_hit"]
+                    }
+                    |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+                    |> Map.new()
+
+                  _ ->
+                    %{
+                      "effect_id" => effect_id,
+                      "kind" => kind,
+                      "http_status" => res["http_status"]
+                    }
+                end
+
+              {_ev, state} = emit_and_track(state, "effect.completed", completed_payload)
 
               result_body =
                 res

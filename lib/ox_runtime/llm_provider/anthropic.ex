@@ -14,6 +14,7 @@ defmodule OxRuntime.LlmProvider.Anthropic do
   @anthropic_version "2023-06-01"
   @default_base_url "https://api.anthropic.com"
   @default_model "claude-sonnet-4-20250514"
+  @default_max_stream_bytes 4 * 1024 * 1024
 
   @impl true
   def stream_complete(input, emit_delta_fn, opts \\ []) do
@@ -71,8 +72,10 @@ defmodule OxRuntime.LlmProvider.Anthropic do
 
       req = {url, headers, ~c"application/json", Jason.encode!(payload)}
 
+      max_stream_bytes = Keyword.get(opts, :max_stream_bytes, @default_max_stream_bytes)
+
       if stream? do
-        do_stream(req, http_opts, model, emit_delta_fn)
+        do_stream(req, http_opts, model, emit_delta_fn, max_stream_bytes)
       else
         do_sync(req, http_opts, model, emit_delta_fn)
       end
@@ -195,14 +198,19 @@ defmodule OxRuntime.LlmProvider.Anthropic do
 
   defp maybe_put_tools(payload, _), do: payload
 
-  defp maybe_put_tool_choice(payload, "auto"), do: Map.put(payload, :tool_choice, %{type: "auto"})
+  defp maybe_put_tool_choice(%{tools: _} = payload, "auto"),
+    do: Map.put(payload, :tool_choice, %{type: "auto"})
 
-  defp maybe_put_tool_choice(payload, "required"),
+  defp maybe_put_tool_choice(%{tools: _} = payload, "required"),
     do: Map.put(payload, :tool_choice, %{type: "any"})
 
-  defp maybe_put_tool_choice(payload, "none"), do: Map.put(payload, :tool_choice, %{type: "none"})
+  defp maybe_put_tool_choice(%{tools: _} = payload, "none"),
+    do: Map.put(payload, :tool_choice, %{type: "none"})
 
-  defp maybe_put_tool_choice(payload, %{"type" => "function", "function" => %{"name" => name}}) do
+  defp maybe_put_tool_choice(
+         %{tools: _} = payload,
+         %{"type" => "function", "function" => %{"name" => name}}
+       ) do
     Map.put(payload, :tool_choice, %{type: "tool", name: name})
   end
 
@@ -260,7 +268,7 @@ defmodule OxRuntime.LlmProvider.Anthropic do
     end
   end
 
-  defp do_stream(req, http_opts, model, emit_delta_fn) do
+  defp do_stream(req, http_opts, model, emit_delta_fn, max_stream_bytes) do
     case :httpc.request(:post, req, http_opts, [
            {:sync, false},
            {:stream, :self},
@@ -269,6 +277,8 @@ defmodule OxRuntime.LlmProvider.Anthropic do
       {:ok, req_id} ->
         acc = %{
           buffer: "",
+          bytes_read: 0,
+          max_stream_bytes: max_stream_bytes,
           text_parts: [],
           tool_blocks: %{},
           finish_reason: nil,
@@ -290,12 +300,23 @@ defmodule OxRuntime.LlmProvider.Anthropic do
         consume_sse(req_id, acc, emit_delta_fn)
 
       {:http, {^req_id, :stream, chunk}} ->
-        {lines, rest} = extract_lines(acc.buffer <> chunk)
+        total = acc.bytes_read + byte_size(chunk)
 
-        next_acc =
-          Enum.reduce(lines, %{acc | buffer: rest}, &process_sse_line(&1, &2, emit_delta_fn))
+        if total > acc.max_stream_bytes do
+          :httpc.cancel_request(req_id)
+          {:error, :llm_stream_too_large}
+        else
+          {lines, rest} = extract_lines(acc.buffer <> chunk)
 
-        consume_sse(req_id, next_acc, emit_delta_fn)
+          next_acc =
+            Enum.reduce(
+              lines,
+              %{acc | buffer: rest, bytes_read: total},
+              &process_sse_line(&1, &2, emit_delta_fn)
+            )
+
+          consume_sse(req_id, next_acc, emit_delta_fn)
+        end
 
       {:http, {^req_id, :stream_end, _headers}} ->
         final_acc =

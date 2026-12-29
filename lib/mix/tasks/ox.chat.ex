@@ -123,8 +123,11 @@ defmodule Mix.Tasks.Ox.Chat do
   end
 
   defp render_event(%{"kind" => "stream.end"}, ui) do
-    IO.puts("")
-    %{ui | streamed: true}
+    if ui.streamed do
+      IO.puts("")
+    end
+
+    ui
   end
 
   defp render_event(%{"kind" => "approval.requested", "seq" => seq, "payload" => p}, ui) do

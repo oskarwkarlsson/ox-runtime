@@ -291,6 +291,16 @@ fn trim_history(messages: &mut Vec<Value>) {
         let drop_count = messages.len() - MAX_HISTORY;
         messages.drain(0..drop_count);
     }
+    // Never leave orphaned `role: "tool"` messages at the start of the window
+    // (OpenAI / LiteLLM / Anthropic reject tool results without a preceding assistant tool_calls).
+    while messages
+        .first()
+        .and_then(|m| m.get("role"))
+        .and_then(|r| r.as_str())
+        == Some("tool")
+    {
+        messages.remove(0);
+    }
 }
 
 fn translate_tool_call(
@@ -601,10 +611,19 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                         }));
                     }
 
+                    let final_reply = if reply.is_empty() && !tool_calls.is_empty() {
+                        format!(
+                            "Reached max tool rounds ({}) without a final response.",
+                            state.max_tool_rounds
+                        )
+                    } else {
+                        reply
+                    };
+
                     state.tool_round = 0;
                     state.messages.push(json!({
                         "role": "assistant",
-                        "content": reply.clone()
+                        "content": final_reply.clone()
                     }));
                     trim_history(&mut state.messages);
 
@@ -616,7 +635,30 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                             "input": {
                                 "to": to,
                                 "kind": "chat.message",
-                                "body": { "text": reply }
+                                "body": { "text": final_reply }
+                            }
+                        }]
+                    }))
+                }
+                "llm.invoke" => {
+                    state.tool_round = 0;
+                    state.pending_tools.clear();
+                    let err_detail = event
+                        .body
+                        .get("error")
+                        .or_else(|| event.body.get("reason"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown llm error");
+
+                    ok_json(json!({
+                        "state": state,
+                        "effects": [{
+                            "effect_id": format!("eff_llm_err_{}", state.turn),
+                            "kind": "send_message",
+                            "input": {
+                                "to": to,
+                                "kind": "chat.message",
+                                "body": { "text": format!("llm error: {err_detail}") }
                             }
                         }]
                     }))

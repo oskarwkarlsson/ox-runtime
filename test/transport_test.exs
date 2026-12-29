@@ -118,6 +118,80 @@ defmodule OxRuntime.TransportTest do
              Client.request(c2, %{"type" => "agent.stop", "agent_id" => agent_id})
   end
 
+  test "OxRuntime.CLI supports spawn --spec --init and events over UDS" do
+    sock_path =
+      Path.join(System.tmp_dir!(), "ox_cli_test_#{System.unique_integer([:positive])}.sock")
+
+    {:ok, server} = OxRuntime.Transport.UnixSocket.start_link(socket_path: sock_path, name: nil)
+
+    on_exit(fn ->
+      if Process.alive?(server), do: GenServer.stop(server)
+      File.rm(sock_path)
+    end)
+
+    wasm_path =
+      Path.expand(
+        "../guests/echo_agent/target/wasm32-unknown-unknown/release/echo_agent.wasm",
+        __DIR__
+      )
+
+    {:ok, sha256} = OxRuntime.put_artifact(File.read!(wasm_path))
+
+    tmp_dir = Path.join(System.tmp_dir!(), "ox_cli_spec_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp_dir)
+    on_exit(fn -> File.rm_rf(tmp_dir) end)
+
+    spec_path = Path.join(tmp_dir, "spec.json")
+    init_path = Path.join(tmp_dir, "init.json")
+
+    File.write!(
+      spec_path,
+      Jason.encode!(%{
+        "name" => "cli-spec-agent",
+        "artifact" => %{"sha256" => sha256, "abi" => "ox-step-v0", "version" => "0.1.0"},
+        "capabilities" => %{"actor.send" => %{"allow" => ["operator:*"]}}
+      })
+    )
+
+    File.write!(init_path, Jason.encode!(%{"owner" => "operator:cli"}))
+
+    spawn_out =
+      ExUnit.CaptureIO.capture_io(fn ->
+        assert :ok =
+                 OxRuntime.CLI.main([
+                   "spawn",
+                   "--socket",
+                   sock_path,
+                   "--spec",
+                   spec_path,
+                   "--init",
+                   init_path
+                 ])
+      end)
+
+    agent_id = String.trim(spawn_out)
+    assert String.starts_with?(agent_id, "agt_")
+
+    _ =
+      ExUnit.CaptureIO.capture_io(fn ->
+        assert :ok = OxRuntime.CLI.main(["send", "--socket", sock_path, agent_id, "hello", "k8s"])
+      end)
+
+    events_out =
+      ExUnit.CaptureIO.capture_io(fn ->
+        assert :ok =
+                 OxRuntime.CLI.main(["events", "--socket", sock_path, agent_id, "--since", "0"])
+      end)
+
+    assert events_out =~ "lifecycle.started"
+    assert events_out =~ "hello k8s"
+
+    _ =
+      ExUnit.CaptureIO.capture_io(fn ->
+        assert :ok = OxRuntime.CLI.main(["stop", "--socket", sock_path, agent_id])
+      end)
+  end
+
   defp eventually_receive_event(sock, pred, attempts \\ 20)
   defp eventually_receive_event(_sock, _pred, 0), do: false
 
