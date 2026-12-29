@@ -1,8 +1,12 @@
+<p align="center">
+  <img src="assets/header.png" alt="ox-runtime — BEAM / OTP + WASM Sandbox for Long-Lived LLM Actors" width="100%" />
+</p>
+
 # ox-runtime
 
 A minimal, machine-agnostic runtime for **long-lived, sandboxed LLM agents**, built on **Elixir/OTP (BEAM)** for lifecycle, messaging, and fault tolerance, with **WebAssembly (Wasmtime via Wasmex)** as the security and execution boundary.
 
-> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + OpenAI SSE streaming `llm.invoke` + `Dockerfile` & `k8s/` starter manifests. **27/27 ExUnit tests passing.**
+> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + OpenAI SSE streaming `llm.invoke` + `Dockerfile` & `k8s/` starter manifests. **28/28 ExUnit tests passing.**
 
 ---
 
@@ -33,6 +37,7 @@ A minimal, machine-agnostic runtime for **long-lived, sandboxed LLM agents**, bu
 
 ```text
 ox-runtime/
+├── assets/                # README header artwork
 ├── config/                # Mix configuration (config.exs, test.exs, runtime.exs)
 ├── docs/                  # v0 architecture, lifecycle, protocol, WASM ABI specs
 ├── guests/                # Reference WASM guest agents (Rust -> wasm32-unknown-unknown)
@@ -45,4 +50,4 @@ ox-runtime/
 
 ## License
 
-MIT
+[MIT](LICENSE) © 2026 Oskar Karlsson

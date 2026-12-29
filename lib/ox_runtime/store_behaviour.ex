@@ -18,8 +18,8 @@ defmodule OxRuntime.StoreBehaviour do
   @callback list_events(String.t(), integer()) :: [map()]
 
   @callback put_timer(map()) :: :ok | {:error, term()}
-  @callback mark_timer_fired(String.t()) :: :ok | {:error, term()}
-  @callback delete_timer(String.t()) :: :ok | {:error, term()}
+  @callback mark_timer_fired(String.t(), String.t()) :: :ok | {:error, term()}
+  @callback delete_timer(String.t(), String.t()) :: :ok | {:error, term()}
   @callback list_pending_timers() :: [map()]
 
   @callback kv_get(String.t(), String.t()) :: {:ok, String.t() | nil} | {:error, term()}
@@ -27,6 +27,6 @@ defmodule OxRuntime.StoreBehaviour do
   @callback kv_delete(String.t(), String.t()) :: :ok | {:error, term()}
 
   @callback put_approval(String.t(), map()) :: :ok | {:error, term()}
-  @callback delete_approval(String.t()) :: :ok | {:error, term()}
+  @callback delete_approval(String.t(), String.t()) :: :ok | {:error, term()}
   @callback list_approvals(String.t()) :: [map()]
 end

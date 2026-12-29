@@ -32,7 +32,7 @@ defmodule OxRuntime.CLI do
     socket_path =
       opts[:socket] ||
         System.get_env("OX_RUNTIME_SOCKET_PATH") ||
-        @default_socket
+        default_socket_path()
 
     from_addr = opts[:from] || "operator:cli"
 
@@ -147,6 +147,13 @@ defmodule OxRuntime.CLI do
       _ ->
         IO.puts(:stderr, usage())
         {:error, :invalid_args}
+    end
+  end
+
+  defp default_socket_path do
+    case System.get_env("OX_RUNTIME_DATA_DIR") do
+      dir when is_binary(dir) and dir != "" -> Path.join(dir, "runtime.sock")
+      _ -> @default_socket
     end
   end
 

@@ -337,11 +337,11 @@ defmodule OxRuntime.CapabilityProxy do
     end
   end
 
-  defp run_effect(_agent_meta, _caps, effect_id, "timer.cancel", input, emit_event_fn) do
+  defp run_effect(agent_meta, _caps, effect_id, "timer.cancel", input, emit_event_fn) do
     timer_id = Map.get(input, "timer_id")
 
     if is_binary(timer_id) and timer_id != "" do
-      :ok = TimerWheel.cancel(timer_id)
+      :ok = TimerWheel.cancel(agent_meta.agent_id, timer_id)
 
       emit_event_fn.("effect.completed", %{
         "effect_id" => effect_id,

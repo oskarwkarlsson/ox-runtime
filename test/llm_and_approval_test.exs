@@ -421,4 +421,28 @@ defmodule OxRuntime.LlmAndApprovalTest do
     assert_receive {:ox_event, %{"kind" => "budget.exceeded"}}, 2_000
     refute_receive {:ox_message, %{"body" => %{"text" => "Hello from mock! (second)"}}}, 200
   end
+
+  test "concurrent agents with identical effect_ids keep isolated pending approvals", %{
+    sha256: sha256
+  } do
+    {:ok, a1} = OxRuntime.spawn_agent(chat_spec(sha256))
+    {:ok, a2} = OxRuntime.spawn_agent(chat_spec(sha256))
+
+    # Both chat_agent instances emit "eff_http_1" on turn 1
+    assert :ok = OxRuntime.send_message(a1, msg(a1, "fetch https://example.com/agent-1"))
+    assert :ok = OxRuntime.send_message(a2, msg(a2, "fetch https://example.com/agent-2"))
+
+    assert [%{"effect_id" => "eff_http_1", "input" => %{"url" => "https://example.com/agent-1"}}] =
+             OxRuntime.list_approvals(a1)
+
+    assert [%{"effect_id" => "eff_http_1", "input" => %{"url" => "https://example.com/agent-2"}}] =
+             OxRuntime.list_approvals(a2)
+
+    # Denying a1's eff_http_1 must NOT delete a2's eff_http_1
+    assert :ok = OxRuntime.resolve_approval(a1, "eff_http_1", "deny", "operator:local")
+    assert [] = OxRuntime.list_approvals(a1)
+
+    assert [%{"effect_id" => "eff_http_1", "input" => %{"url" => "https://example.com/agent-2"}}] =
+             OxRuntime.list_approvals(a2)
+  end
 end

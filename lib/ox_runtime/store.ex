@@ -45,11 +45,12 @@ defmodule OxRuntime.Store do
   );
 
   CREATE TABLE IF NOT EXISTS timers (
-    timer_id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
+    timer_id TEXT NOT NULL,
     fire_at_ms INTEGER NOT NULL,
     payload_json TEXT NOT NULL,
     fired INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (agent_id, timer_id),
     FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
   );
 
@@ -62,11 +63,12 @@ defmodule OxRuntime.Store do
   );
 
   CREATE TABLE IF NOT EXISTS pending_approvals (
-    effect_id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
+    effect_id TEXT NOT NULL,
     kind TEXT NOT NULL,
     input_json TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, effect_id),
     FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
   );
   """
@@ -123,13 +125,13 @@ defmodule OxRuntime.Store do
   def put_timer(timer, server \\ __MODULE__), do: GenServer.call(server, {:put_timer, timer})
 
   @impl OxRuntime.StoreBehaviour
-  def mark_timer_fired(timer_id, server \\ __MODULE__) do
-    GenServer.call(server, {:mark_timer_fired, timer_id})
+  def mark_timer_fired(agent_id, timer_id, server \\ __MODULE__) do
+    GenServer.call(server, {:mark_timer_fired, agent_id, timer_id})
   end
 
   @impl OxRuntime.StoreBehaviour
-  def delete_timer(timer_id, server \\ __MODULE__) do
-    GenServer.call(server, {:delete_timer, timer_id})
+  def delete_timer(agent_id, timer_id, server \\ __MODULE__) do
+    GenServer.call(server, {:delete_timer, agent_id, timer_id})
   end
 
   @impl OxRuntime.StoreBehaviour
@@ -156,8 +158,8 @@ defmodule OxRuntime.Store do
   end
 
   @impl OxRuntime.StoreBehaviour
-  def delete_approval(effect_id, server \\ __MODULE__) do
-    GenServer.call(server, {:delete_approval, effect_id})
+  def delete_approval(agent_id, effect_id, server \\ __MODULE__) do
+    GenServer.call(server, {:delete_approval, agent_id, effect_id})
   end
 
   @impl OxRuntime.StoreBehaviour
@@ -398,9 +400,9 @@ defmodule OxRuntime.Store do
 
   def handle_call({:put_timer, t}, _from, %{conn: conn} = state) do
     sql = """
-    INSERT INTO timers (timer_id, agent_id, fire_at_ms, payload_json, fired)
+    INSERT INTO timers (agent_id, timer_id, fire_at_ms, payload_json, fired)
     VALUES (?1, ?2, ?3, ?4, 0)
-    ON CONFLICT(timer_id) DO UPDATE SET
+    ON CONFLICT(agent_id, timer_id) DO UPDATE SET
       fire_at_ms = excluded.fire_at_ms,
       payload_json = excluded.payload_json,
       fired = 0
@@ -408,8 +410,8 @@ defmodule OxRuntime.Store do
 
     res =
       exec_params(conn, sql, [
-        t.timer_id,
         t.agent_id,
+        t.timer_id,
         t.fire_at_ms,
         Jason.encode!(t.payload)
       ])
@@ -417,13 +419,25 @@ defmodule OxRuntime.Store do
     {:reply, res, state}
   end
 
-  def handle_call({:mark_timer_fired, timer_id}, _from, %{conn: conn} = state) do
-    res = exec_params(conn, "UPDATE timers SET fired = 1 WHERE timer_id = ?1", [timer_id])
+  def handle_call({:mark_timer_fired, agent_id, timer_id}, _from, %{conn: conn} = state) do
+    res =
+      exec_params(
+        conn,
+        "UPDATE timers SET fired = 1 WHERE agent_id = ?1 AND timer_id = ?2",
+        [agent_id, timer_id]
+      )
+
     {:reply, res, state}
   end
 
-  def handle_call({:delete_timer, timer_id}, _from, %{conn: conn} = state) do
-    res = exec_params(conn, "DELETE FROM timers WHERE timer_id = ?1", [timer_id])
+  def handle_call({:delete_timer, agent_id, timer_id}, _from, %{conn: conn} = state) do
+    res =
+      exec_params(
+        conn,
+        "DELETE FROM timers WHERE agent_id = ?1 AND timer_id = ?2",
+        [agent_id, timer_id]
+      )
+
     {:reply, res, state}
   end
 
@@ -488,17 +502,17 @@ defmodule OxRuntime.Store do
     now = System.system_time(:millisecond)
 
     sql = """
-    INSERT INTO pending_approvals (effect_id, agent_id, kind, input_json, created_at_ms)
+    INSERT INTO pending_approvals (agent_id, effect_id, kind, input_json, created_at_ms)
     VALUES (?1, ?2, ?3, ?4, ?5)
-    ON CONFLICT(effect_id) DO UPDATE SET
+    ON CONFLICT(agent_id, effect_id) DO UPDATE SET
       kind = excluded.kind,
       input_json = excluded.input_json
     """
 
     res =
       exec_params(conn, sql, [
-        Map.fetch!(effect, "effect_id"),
         agent_id,
+        Map.fetch!(effect, "effect_id"),
         Map.get(effect, "kind", ""),
         Jason.encode!(Map.get(effect, "input", %{})),
         now
@@ -507,8 +521,14 @@ defmodule OxRuntime.Store do
     {:reply, res, state}
   end
 
-  def handle_call({:delete_approval, effect_id}, _from, %{conn: conn} = state) do
-    res = exec_params(conn, "DELETE FROM pending_approvals WHERE effect_id = ?1", [effect_id])
+  def handle_call({:delete_approval, agent_id, effect_id}, _from, %{conn: conn} = state) do
+    res =
+      exec_params(
+        conn,
+        "DELETE FROM pending_approvals WHERE agent_id = ?1 AND effect_id = ?2",
+        [agent_id, effect_id]
+      )
+
     {:reply, res, state}
   end
 

@@ -42,8 +42,7 @@ defmodule OxRuntime.LlmProvider.OpenAI do
         end
 
       headers = [
-        {~c"authorization", String.to_charlist("Bearer #{api_key}")},
-        {~c"content-type", ~c"application/json"}
+        {~c"authorization", String.to_charlist("Bearer #{api_key}")}
       ]
 
       http_opts = [

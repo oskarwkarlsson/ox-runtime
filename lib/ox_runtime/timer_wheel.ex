@@ -22,10 +22,10 @@ defmodule OxRuntime.TimerWheel do
     :ok
   end
 
-  @spec cancel(String.t()) :: :ok
-  def cancel(timer_id) do
-    :ok = Store.delete_timer(timer_id)
-    GenServer.cast(__MODULE__, {:cancel, timer_id})
+  @spec cancel(String.t(), String.t()) :: :ok
+  def cancel(agent_id, timer_id) do
+    :ok = Store.delete_timer(agent_id, timer_id)
+    GenServer.cast(__MODULE__, {:cancel, {agent_id, timer_id}})
     :ok
   end
 
@@ -55,13 +55,13 @@ defmodule OxRuntime.TimerWheel do
     {:noreply, arm_timer(state, timer)}
   end
 
-  def handle_cast({:cancel, timer_id}, %{refs: refs} = state) do
-    case Map.pop(refs, timer_id) do
+  def handle_cast({:cancel, key}, %{refs: refs} = state) do
+    case Map.pop(refs, key) do
       {nil, _} -> :ok
       {ref, _} -> Process.cancel_timer(ref)
     end
 
-    {:noreply, %{state | refs: Map.delete(refs, timer_id)}}
+    {:noreply, %{state | refs: Map.delete(refs, key)}}
   end
 
   @impl true
@@ -70,7 +70,7 @@ defmodule OxRuntime.TimerWheel do
   end
 
   def handle_info({:fire, timer_id, agent_id, payload}, %{refs: refs} = state) do
-    :ok = Store.mark_timer_fired(timer_id)
+    :ok = Store.mark_timer_fired(agent_id, timer_id)
 
     message = %{
       "v" => 0,
@@ -88,7 +88,7 @@ defmodule OxRuntime.TimerWheel do
       _ = OxRuntime.send_message(agent_id, message)
     end)
 
-    {:noreply, %{state | refs: Map.delete(refs, timer_id)}}
+    {:noreply, %{state | refs: Map.delete(refs, {agent_id, timer_id})}}
   end
 
   defp do_reload(%{refs: refs} = state) do
@@ -105,12 +105,14 @@ defmodule OxRuntime.TimerWheel do
          fire_at_ms: fire_at_ms,
          payload: payload
        }) do
-    if existing = Map.get(refs, timer_id) do
+    key = {agent_id, timer_id}
+
+    if existing = Map.get(refs, key) do
       Process.cancel_timer(existing)
     end
 
     delay = max(0, fire_at_ms - System.system_time(:millisecond))
     ref = Process.send_after(self(), {:fire, timer_id, agent_id, payload}, delay)
-    %{state | refs: Map.put(refs, timer_id, ref)}
+    %{state | refs: Map.put(refs, key, ref)}
   end
 end

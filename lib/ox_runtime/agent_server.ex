@@ -344,7 +344,7 @@ defmodule OxRuntime.AgentServer do
         {:reply, {:error, :approval_not_found}, state}
 
       {effect, remaining} ->
-        :ok = Store.delete_approval(effect_id)
+        :ok = Store.delete_approval(state.agent_id, effect_id)
 
         {_ev, state} =
           emit_and_track(state, "approval.resolved", %{

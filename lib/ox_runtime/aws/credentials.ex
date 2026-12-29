@@ -170,7 +170,7 @@ defmodule OxRuntime.Aws.Credentials do
           "WebIdentityToken" => token
         })
 
-      headers = [{~c"content-type", ~c"application/x-www-form-urlencoded"}]
+      headers = []
       http_opts = [timeout: 8_000, connect_timeout: 5_000, ssl: ssl_opts()]
 
       case :httpc.request(
