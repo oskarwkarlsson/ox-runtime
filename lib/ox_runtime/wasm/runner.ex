@@ -232,6 +232,7 @@ defmodule OxRuntime.Wasm.Runner do
            %{
              stdout: binary(),
              stderr: binary(),
+             exit_code: integer() | nil,
              fuel_used: non_neg_integer(),
              status:
                :ok
@@ -241,7 +242,8 @@ defmodule OxRuntime.Wasm.Runner do
                | :stack_overflow
                | :wasm_trap
                | :wall_timeout
-               | {:wasm_error, term()},
+               | {:wasm_error, term()}
+               | {:wasm_exit, term()},
              truncated_stdout: boolean(),
              truncated_stderr: boolean()
            }}
@@ -257,6 +259,7 @@ defmodule OxRuntime.Wasm.Runner do
     args = Keyword.get(wasi_opts, :args, ["cell"])
     env = Keyword.get(wasi_opts, :env, %{})
     preopen = Keyword.get(wasi_opts, :preopen, [])
+    exit_sentinel = Keyword.get(wasi_opts, :exit_sentinel)
 
     store_limits = %Wasmex.StoreLimits{
       memory_size: max_memory_bytes,
@@ -297,12 +300,15 @@ defmodule OxRuntime.Wasm.Runner do
           end
 
         {stdout, trunc_out} = read_pipe_bounded(stdout_pipe, max_output_bytes)
-        {stderr, trunc_err} = read_pipe_bounded(stderr_pipe, max_output_bytes)
+
+        {stderr, trunc_err, exit_code} =
+          read_stderr_with_sentinel(stderr_pipe, max_output_bytes, exit_sentinel)
 
         {:ok,
          %{
            stdout: stdout,
            stderr: stderr,
+           exit_code: exit_code,
            fuel_used: fuel_used,
            status: status,
            truncated_stdout: trunc_out,
@@ -342,7 +348,42 @@ defmodule OxRuntime.Wasm.Runner do
   defp read_pipe_bounded(pipe, max_bytes) do
     _ = Wasmex.Pipe.seek(pipe, 0)
     raw = Wasmex.Pipe.read(pipe) || ""
+    truncate_binary(raw, max_bytes)
+  end
 
+  defp read_stderr_with_sentinel(pipe, max_bytes, nil) do
+    {stderr, trunc?} = read_pipe_bounded(pipe, max_bytes)
+    {stderr, trunc?, nil}
+  end
+
+  defp read_stderr_with_sentinel(pipe, max_bytes, marker) when is_binary(marker) do
+    _ = Wasmex.Pipe.seek(pipe, 0)
+    raw = Wasmex.Pipe.read(pipe) || ""
+
+    {clean, exit_code} =
+      case :binary.matches(raw, marker) do
+        [] ->
+          {raw, nil}
+
+        matches ->
+          {pos, len} = List.last(matches)
+          before = binary_part(raw, 0, pos) |> String.trim_trailing("\n")
+          after_marker = binary_part(raw, pos + len, byte_size(raw) - pos - len)
+
+          rc =
+            case Integer.parse(String.trim(after_marker)) do
+              {n, _} -> n
+              :error -> nil
+            end
+
+          {before, rc}
+      end
+
+    {bounded, trunc?} = truncate_binary(clean, max_bytes)
+    {bounded, trunc?, exit_code}
+  end
+
+  defp truncate_binary(raw, max_bytes) do
     if byte_size(raw) > max_bytes do
       {binary_part(raw, 0, max_bytes), true}
     else

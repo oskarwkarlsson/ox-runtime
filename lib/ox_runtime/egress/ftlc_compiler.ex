@@ -23,6 +23,7 @@ defmodule OxRuntime.Egress.FtlcCompiler do
   @default_compile_memory_bytes 256 * 1024 * 1024
   @default_compile_wall_ms 5_000
   @default_compile_diag_bytes 64 * 1024
+  @default_max_compiled_wasm_bytes 4 * 1024 * 1024
 
   @cpp_prelude """
   #include <algorithm>
@@ -275,9 +276,26 @@ defmodule OxRuntime.Egress.FtlcCompiler do
       :crypto.hash(:sha256, "#{compiler.sha256}:#{lang}:#{wrapped_source}")
       |> Base.encode16(case: :lower)
 
+    max_wasm_bytes =
+      clamp_cap(
+        Map.get(grant, "max_compiled_wasm_bytes"),
+        @default_max_compiled_wasm_bytes,
+        @default_max_compiled_wasm_bytes
+      )
+
     case ArtifactCache.get_compiled(cache_key) do
-      {:ok, compiled} ->
+      {:ok, %{bytes: bytes} = compiled} when byte_size(bytes) <= max_wasm_bytes ->
         {:ok, compiled, %{compile_ms: 0, cache_hit: true}}
+
+      {:ok, %{bytes: bytes}} ->
+        {:error,
+         %{
+           "status" => "error",
+           "compile_failed" => true,
+           "reason" =>
+             "compiled wasm (#{byte_size(bytes)} bytes) exceeds max_compiled_wasm_bytes (#{max_wasm_bytes})",
+           "compile_ms" => 0
+         }}
 
       :miss ->
         compile_in_wasm(compiler, cache_key, filename, std_flag, wrapped_source, grant)
@@ -326,17 +344,49 @@ defmodule OxRuntime.Egress.FtlcCompiler do
         {:ok, res} ->
           compile_ms = System.monotonic_time(:millisecond) - t0
 
+          max_wasm_bytes =
+            clamp_cap(
+              Map.get(grant, "max_compiled_wasm_bytes"),
+              @default_max_compiled_wasm_bytes,
+              @default_max_compiled_wasm_bytes
+            )
+
           cond do
             File.exists?(out_path) ->
-              wasm_bytes = File.read!(out_path)
+              case File.stat(out_path) do
+                {:ok, %File.Stat{size: size}} when size > max_wasm_bytes ->
+                  {:error,
+                   %{
+                     "status" => "error",
+                     "compile_failed" => true,
+                     "reason" =>
+                       "compiled wasm (#{size} bytes) exceeds max_compiled_wasm_bytes (#{max_wasm_bytes})",
+                     "compile_ms" => compile_ms
+                   }}
 
-              case ArtifactCache.put_compiled(cache_key, wasm_bytes) do
-                {:ok, compiled} ->
-                  {:ok, compiled, %{compile_ms: compile_ms, cache_hit: false}}
+                {:ok, _} ->
+                  wasm_bytes = File.read!(out_path)
+
+                  case ArtifactCache.put_compiled(cache_key, wasm_bytes) do
+                    {:ok, compiled} ->
+                      {:ok, compiled, %{compile_ms: compile_ms, cache_hit: false}}
+
+                    {:error, reason} ->
+                      {:error,
+                       %{
+                         "status" => "error",
+                         "reason" => "artifact_cache_error: #{inspect(reason)}"
+                       }}
+                  end
 
                 {:error, reason} ->
                   {:error,
-                   %{"status" => "error", "reason" => "artifact_cache_error: #{inspect(reason)}"}}
+                   %{
+                     "status" => "error",
+                     "compile_failed" => true,
+                     "reason" => "compiled wasm stat failed: #{inspect(reason)}",
+                     "compile_ms" => compile_ms
+                   }}
               end
 
             res.status in [:fuel_exhausted, :out_of_memory, :stack_overflow, :wall_timeout] ->
@@ -383,13 +433,14 @@ defmodule OxRuntime.Egress.FtlcCompiler do
       stdin: stdin_data,
       args: ["cell", nonce],
       env: %{},
-      preopen: []
+      preopen: [],
+      exit_sentinel: "__OX_EXIT_#{nonce}:"
     ]
 
     case Runner.run_wasi(compiled.bytes, compiled.sha256, exec_limits, wasi_opts) do
       {:ok, res} ->
-        {clean_stderr, exit_code} = extract_exit_sentinel(res.stderr, nonce)
-        logs = split_non_empty_lines(clean_stderr)
+        exit_code = res.exit_code
+        logs = split_non_empty_lines(res.stderr)
 
         cond do
           res.status == :fuel_exhausted ->
@@ -452,6 +503,24 @@ defmodule OxRuntime.Egress.FtlcCompiler do
                "cache_hit" => compile_meta.cache_hit
              }}
 
+          is_nil(exit_code) and res.status == :wasi_exit ->
+            err_reason =
+              case logs do
+                [first | _] -> "abnormal_exit: #{first}"
+                [] -> "abnormal_exit: process terminated directly without returning from main"
+              end
+
+            {:error,
+             %{
+               "status" => "error",
+               "reason" => err_reason,
+               "stdout" => res.stdout,
+               "logs" => logs,
+               "fuel_used" => res.fuel_used,
+               "compile_ms" => compile_meta.compile_ms,
+               "cache_hit" => compile_meta.cache_hit
+             }}
+
           is_integer(exit_code) and exit_code != 0 ->
             err_reason =
               case logs do
@@ -507,28 +576,6 @@ defmodule OxRuntime.Egress.FtlcCompiler do
     end
   end
 
-  defp extract_exit_sentinel(stderr, nonce) when is_binary(stderr) do
-    marker = "__OX_EXIT_#{nonce}:"
-
-    case :binary.matches(stderr, marker) do
-      [] ->
-        {stderr, nil}
-
-      matches ->
-        {pos, len} = List.last(matches)
-        before = binary_part(stderr, 0, pos) |> String.trim_trailing("\n")
-        after_marker = binary_part(stderr, pos + len, byte_size(stderr) - pos - len)
-
-        rc =
-          case Integer.parse(String.trim(after_marker)) do
-            {n, _} -> n
-            :error -> nil
-          end
-
-        {before, rc}
-    end
-  end
-
   defp split_non_empty_lines(text) do
     text
     |> String.split("\n")
@@ -542,6 +589,14 @@ defmodule OxRuntime.Egress.FtlcCompiler do
     |> Enum.flat_map(fn line ->
       case Jason.decode(line) do
         {:ok, %{"severity" => sev, "message" => msg} = d} ->
+          fixits =
+            d
+            |> Map.get("fixits", [])
+            |> Enum.map(fn
+              %{"file" => f} = fix when is_binary(f) -> Map.put(fix, "file", Path.basename(f))
+              fix -> fix
+            end)
+
           [
             %{
               "severity" => sev,
@@ -550,7 +605,7 @@ defmodule OxRuntime.Egress.FtlcCompiler do
               "col" => Map.get(d, "col", 0),
               "message" => msg,
               "label" => Map.get(d, "label"),
-              "fixits" => Map.get(d, "fixits", [])
+              "fixits" => fixits
             }
           ]
 

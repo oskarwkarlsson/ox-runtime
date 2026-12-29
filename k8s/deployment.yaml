@@ -97,13 +97,14 @@ spec:
               port: health
             initialDelaySeconds: 3
             periodSeconds: 5
+          # Headroom includes precompiled eval_js.wasm and ftlc.wasm (~256Mi compile store).
           resources:
             requests:
               cpu: 250m
-              memory: 256Mi
+              memory: 512Mi
             limits:
               cpu: "2"
-              memory: 1Gi
+              memory: 2Gi
           volumeMounts:
             - name: data
               mountPath: /data
@@ -114,4 +115,5 @@ spec:
           persistentVolumeClaim:
             claimName: ox-runtime-data
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 128Mi

@@ -24,10 +24,12 @@ defmodule OxRuntime.LlmProvider do
   @callback stream_complete(map(), delta_callback(), keyword()) ::
               {:ok,
                %{
-                 text: String.t(),
-                 model: String.t(),
-                 input_tokens: non_neg_integer(),
-                 output_tokens: non_neg_integer()
+                 required(:text) => String.t(),
+                 required(:model) => String.t(),
+                 required(:input_tokens) => non_neg_integer(),
+                 required(:output_tokens) => non_neg_integer(),
+                 optional(:tool_calls) => [map()],
+                 optional(:finish_reason) => String.t() | nil
                }}
               | {:error, term()}
 

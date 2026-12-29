@@ -177,7 +177,8 @@ defmodule OxRuntime.FtlcWasmCodeModeTest do
     assert diag["compile_failed"] == true
     assert diag["reason"] =~ "cell.cpp:2:"
     assert diag["reason"] =~ "answer"
-    assert [%{"line" => 2, "severity" => "error"} | _] = diag["diagnostics"]
+    assert [%{"line" => 2, "severity" => "error", "fixits" => fixits} | _] = diag["diagnostics"]
+    assert Enum.all?(fixits, &(not String.contains?(&1["file"] || "", "/work/")))
 
     # 6. Uncaught C++ exception captured cleanly
     assert {:error, exc} =
@@ -188,6 +189,42 @@ defmodule OxRuntime.FtlcWasmCodeModeTest do
 
     assert exc["exit_code"] == 1
     assert exc["reason"] =~ "boom-cpp"
+
+    # 7. Truncated stderr still preserves real exit code (sentinel extracted before truncation)
+    assert {:error, trunc_fail} =
+             CodeEvaluator.execute(
+               %{
+                 "runtime" => "cpp",
+                 "code" => """
+                 for (int i = 0; i < 400; ++i) std::fprintf(stderr, "0123456789\\n");
+                 return 9;
+                 """
+               },
+               Map.put(grant, "max_output_bytes", 128)
+             )
+
+    assert trunc_fail["status"] == "error"
+    assert trunc_fail["exit_code"] == 9
+
+    # 8. Direct std::exit(1) bypassing wrapper sentinel fails closed (never silently ok!)
+    assert {:error, direct_exit} =
+             CodeEvaluator.execute(
+               %{"runtime" => "cpp", "code" => "std::exit(1);"},
+               grant
+             )
+
+    assert direct_exit["status"] == "error"
+    assert direct_exit["reason"] =~ "abnormal_exit"
+
+    # 9. Compiled wasm output cap blocks huge static binaries before loading into ArtifactCache
+    assert {:error, huge_wasm} =
+             CodeEvaluator.execute(
+               %{"runtime" => "cpp", "code" => ~s|std::puts("hi");|},
+               Map.put(grant, "max_compiled_wasm_bytes", 1024)
+             )
+
+    assert huge_wasm["compile_failed"] == true
+    assert huge_wasm["reason"] =~ "max_compiled_wasm_bytes"
   end
 
   test "double-sandboxed C++23 enforces fuel, memory, filesystem isolation, and compiler template-bomb protection" do
@@ -269,6 +306,51 @@ defmodule OxRuntime.FtlcWasmCodeModeTest do
                "max_compile_wall_ms" => 3_000
              }
            })
+
+    # Runtime alias normalization ("c++" == "cpp") and default-escalation protection!
+    assert CapabilityProxy.attenuate_ok?(parent, %{
+             "code.eval" => %{"allow_runtimes" => ["C++"]}
+           })
+
+    # Parent relies on default allow_runtimes: ["js"] and max_fuel: 50_000_000
+    refute CapabilityProxy.attenuate_ok?(
+             %{"code.eval" => %{}},
+             %{"code.eval" => %{"allow_runtimes" => ["cpp"]}}
+           )
+
+    refute CapabilityProxy.attenuate_ok?(
+             %{"code.eval" => %{}},
+             %{"code.eval" => %{"allow_runtimes" => ["js"], "max_fuel" => 99_000_000}}
+           )
+
+    # Parent http.request relies on default allow_methods: ["GET", "HEAD"]
+    refute CapabilityProxy.attenuate_ok?(
+             %{"http.request" => %{"allow_hosts" => ["api.example.com"]}},
+             %{
+               "http.request" => %{
+                 "allow_hosts" => ["api.example.com"],
+                 "allow_methods" => ["POST"]
+               }
+             }
+           )
+
+    # Parent aws.request allow_actions / allow_targets attenuation
+    refute CapabilityProxy.attenuate_ok?(
+             %{
+               "aws.request" => %{
+                 "allow_services" => ["sts"],
+                 "allow_regions" => ["us-east-1"],
+                 "allow_actions" => ["GetCallerIdentity"]
+               }
+             },
+             %{
+               "aws.request" => %{
+                 "allow_services" => ["sts"],
+                 "allow_regions" => ["us-east-1"],
+                 "allow_actions" => ["AssumeRole"]
+               }
+             }
+           )
   end
 
   test "end-to-end LLM tool-calling harness compiles and runs C++23 in WASM sandbox to derive final answer" do

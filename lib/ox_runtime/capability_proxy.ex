@@ -634,14 +634,19 @@ defmodule OxRuntime.CapabilityProxy do
     end
   end
 
-  defp grant_attenuate_ok?(_cap_key, parent_grant, child_grant)
+  defp grant_attenuate_ok?(cap_key, parent_grant, child_grant)
        when is_map(parent_grant) and is_map(child_grant) do
+    parent_grant = effective_grant(cap_key, parent_grant)
+    child_grant = effective_grant(cap_key, child_grant)
+
     list_keys = [
       "allow_hosts",
       "allow_services",
       "allow_regions",
       "allow_methods",
       "allow_path_prefixes",
+      "allow_targets",
+      "allow_actions",
       "allow_runtimes",
       "models",
       "providers",
@@ -659,7 +664,8 @@ defmodule OxRuntime.CapabilityProxy do
       "max_output_bytes",
       "max_code_bytes",
       "max_compile_fuel",
-      "max_compile_wall_ms"
+      "max_compile_wall_ms",
+      "max_compiled_wasm_bytes"
     ]
 
     bool_safety_keys = [
@@ -744,6 +750,57 @@ defmodule OxRuntime.CapabilityProxy do
     parent_grant == child_grant
   end
 
+  defp effective_grant("code.eval", grant) do
+    Map.merge(
+      %{
+        "allow_runtimes" => ["js"],
+        "max_fuel" => 50_000_000,
+        "max_memory_bytes" => 32 * 1024 * 1024,
+        "max_wall_ms" => 2_000,
+        "max_output_bytes" => 64 * 1024,
+        "max_code_bytes" => 64 * 1024,
+        "max_compile_fuel" => 2_000_000_000,
+        "max_compile_wall_ms" => 5_000,
+        "max_compiled_wasm_bytes" => 4 * 1024 * 1024
+      },
+      grant
+    )
+  end
+
+  defp effective_grant("http.request", grant) do
+    Map.merge(
+      %{
+        "allow_hosts" => [],
+        "allow_methods" => ["GET", "HEAD"],
+        "max_response_bytes" => 1_048_576,
+        "max_timeout_ms" => 10_000
+      },
+      grant
+    )
+  end
+
+  defp effective_grant("aws.request", grant) do
+    Map.merge(
+      %{
+        "allow_services" => [],
+        "allow_regions" => [],
+        "allow_methods" => ["GET", "HEAD"],
+        "max_response_bytes" => 1_048_576
+      },
+      grant
+    )
+  end
+
+  defp effective_grant("llm.invoke", grant) do
+    Map.merge(%{"models" => []}, grant)
+  end
+
+  defp effective_grant("actor.send", grant) do
+    Map.merge(%{"allow" => []}, grant)
+  end
+
+  defp effective_grant(_cap_key, grant), do: grant
+
   defp allowlist_subset?("allow_hosts", parent_list, child_list) do
     Enum.all?(child_list, fn
       child_host when is_binary(child_host) ->
@@ -799,10 +856,36 @@ defmodule OxRuntime.CapabilityProxy do
     end)
   end
 
-  defp allowlist_subset?("allow", parent_list, child_list) do
+  defp allowlist_subset?(key, parent_list, child_list)
+       when key in ["allow", "allow_targets", "allow_actions"] do
     Enum.all?(child_list, fn
       child_target when is_binary(child_target) ->
         target_allowed?(child_target, parent_list)
+
+      _ ->
+        false
+    end)
+  end
+
+  defp allowlist_subset?("allow_runtimes", parent_list, child_list) do
+    parent_norm = Enum.map(parent_list, &normalize_runtime/1)
+
+    Enum.all?(child_list, fn
+      child_item when is_binary(child_item) ->
+        "*" in parent_norm or normalize_runtime(child_item) in parent_norm
+
+      _ ->
+        false
+    end)
+  end
+
+  defp allowlist_subset?("providers", parent_list, child_list) do
+    parent_norm =
+      Enum.map(parent_list, &(&1 |> to_string() |> String.trim() |> String.downcase()))
+
+    Enum.all?(child_list, fn
+      child_item when is_binary(child_item) ->
+        "*" in parent_norm or (child_item |> String.trim() |> String.downcase()) in parent_norm
 
       _ ->
         false
@@ -817,6 +900,15 @@ defmodule OxRuntime.CapabilityProxy do
       _ ->
         false
     end)
+  end
+
+  defp normalize_runtime(rt) do
+    case rt |> to_string() |> String.trim() |> String.downcase() do
+      "c++" -> "cpp"
+      "cxx" -> "cpp"
+      "javascript" -> "js"
+      other -> other
+    end
   end
 
   defp target_allowed?(target, allow_list) do
