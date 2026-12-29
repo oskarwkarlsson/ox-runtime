@@ -91,10 +91,16 @@ defmodule OxRuntime.LlmProvider do
         Map.get(grant, "default_provider") ||
         default_provider_name()
 
-    case raw |> to_string() |> String.trim() |> String.downcase() do
-      "" -> default_provider_name()
-      "default" -> default_provider_name()
-      name -> name
+    case raw do
+      s when is_binary(s) ->
+        case s |> String.trim() |> String.downcase() do
+          "" -> default_provider_name()
+          "default" -> default_provider_name()
+          name -> name
+        end
+
+      _ ->
+        "__invalid_provider__"
     end
   end
 

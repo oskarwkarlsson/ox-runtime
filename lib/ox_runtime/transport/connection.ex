@@ -5,7 +5,7 @@ defmodule OxRuntime.Transport.Connection do
 
   use GenServer
 
-  alias OxRuntime.{EventBus, Store}
+  alias OxRuntime.{CapabilityProxy, EventBus, Store}
 
   @max_buffer_bytes 16 * 1024 * 1024
 
@@ -140,7 +140,8 @@ defmodule OxRuntime.Transport.Connection do
     state
   end
 
-  defp handle_frame(%{"type" => "agent.get", "agent_id" => agent_id} = frame, state) do
+  defp handle_frame(%{"type" => "agent.get", "agent_id" => agent_id} = frame, state)
+       when is_binary(agent_id) do
     case Store.get_agent(agent_id) do
       {:ok, agent} -> reply_ok(state.socket, frame, %{"agent" => serialize_agent(agent)})
       {:error, :not_found} -> reply_err(state.socket, frame, "not_found")
@@ -149,14 +150,21 @@ defmodule OxRuntime.Transport.Connection do
     state
   end
 
-  defp handle_frame(%{"type" => "agent.events", "agent_id" => agent_id} = frame, state) do
+  defp handle_frame(%{"type" => "agent.events", "agent_id" => agent_id} = frame, state)
+       when is_binary(agent_id) do
     since_seq =
       case Map.get(frame, "since_seq", 0) do
         n when is_integer(n) and n >= 0 -> n
         _ -> 0
       end
 
-    events = Store.list_events(agent_id, since_seq)
+    limit =
+      case Map.get(frame, "limit", 1_000) do
+        n when is_integer(n) and n > 0 -> min(n, 10_000)
+        _ -> 1_000
+      end
+
+    events = Store.list_events_limited(agent_id, since_seq, limit)
     reply_ok(state.socket, frame, %{"agent_id" => agent_id, "events" => events})
     state
   end
@@ -264,10 +272,16 @@ defmodule OxRuntime.Transport.Connection do
     %{state | addresses: MapSet.put(state.addresses, address)}
   end
 
-  defp handle_frame(%{"type" => "message", "to" => to} = frame, state) do
-    case OxRuntime.send_message(to, frame) do
-      :ok -> reply_ok(state.socket, frame, %{"delivered" => true})
-      {:error, reason} -> reply_err(state.socket, frame, inspect(reason))
+  defp handle_frame(%{"type" => "message", "to" => to} = frame, state) when is_binary(to) do
+    kind = Map.get(frame, "kind", "chat.message")
+
+    if not is_binary(kind) or CapabilityProxy.reserved_runtime_kind?(kind) do
+      reply_err(state.socket, frame, "reserved_message_kind")
+    else
+      case OxRuntime.send_message(to, frame) do
+        :ok -> reply_ok(state.socket, frame, %{"delivered" => true})
+        {:error, reason} -> reply_err(state.socket, frame, inspect(reason))
+      end
     end
 
     state

@@ -165,23 +165,7 @@ defmodule OxRuntime.AgentServer do
         |> Store.list_approvals()
         |> Map.new(fn eff -> {eff["effect_id"], eff} end)
 
-      events = Store.list_events(agent_id, 0)
-
-      spent_usd =
-        Enum.reduce(events, 0.0, fn
-          %{"kind" => "usage.recorded", "payload" => %{"estimated_usd" => usd}}, acc
-          when is_number(usd) ->
-            acc + usd
-
-          _, acc ->
-            acc
-        end)
-
-      spawned_children =
-        Enum.count(events, fn
-          %{"kind" => "actor.spawned"} -> true
-          _ -> false
-        end)
+      %{spent_usd: spent_usd, spawned_children: spawned_children} = Store.agent_metrics(agent_id)
 
       {:ok, woken_event} =
         emit_event(agent_id, "lifecycle.woken", %{
@@ -350,122 +334,15 @@ defmodule OxRuntime.AgentServer do
   end
 
   def handle_call({:resolve_approval, effect_id, decision, from}, _from, state) do
-    case Map.pop(state.pending_approvals, effect_id) do
-      {nil, _} ->
-        {:reply, {:error, :approval_not_found}, state}
+    cond do
+      not (is_binary(from) and String.starts_with?(from, "operator:")) ->
+        {:reply, {:error, :forbidden}, state}
 
-      {effect, remaining} ->
-        :ok = Store.delete_approval(state.agent_id, effect_id)
+      decision not in ["allow_once", "allow_session", "deny"] ->
+        {:reply, {:error, :invalid_decision}, state}
 
-        {_ev, state} =
-          emit_and_track(state, "approval.resolved", %{
-            "effect_id" => effect_id,
-            "kind" => effect["kind"],
-            "decision" => decision,
-            "from" => from
-          })
-
-        state = %{state | pending_approvals: remaining}
-
-        if decision in ["allow_once", "allow_session"] do
-          case effect["kind"] do
-            "http.request" ->
-              state =
-                start_egress_task(
-                  state,
-                  effect,
-                  "http.request",
-                  &HttpClient.execute/2,
-                  %{"approved" => true}
-                )
-
-              {:reply, :ok, reset_idle_timer(state)}
-
-            "aws.request" ->
-              state =
-                start_egress_task(
-                  state,
-                  effect,
-                  "aws.request",
-                  &AwsClient.execute/2,
-                  %{"approved" => true}
-                )
-
-              {:reply, :ok, reset_idle_timer(state)}
-
-            "code.eval" ->
-              state =
-                start_egress_task(
-                  state,
-                  effect,
-                  "code.eval",
-                  &CodeEvaluator.execute/2,
-                  %{"approved" => true}
-                )
-
-              {:reply, :ok, reset_idle_timer(state)}
-
-            "wasm.compile" ->
-              state =
-                start_egress_task(
-                  state,
-                  effect,
-                  "wasm.compile",
-                  &FtlcCompiler.compile_agent/2,
-                  %{"approved" => true}
-                )
-
-              {:reply, :ok, reset_idle_timer(state)}
-
-            "actor.spawn" ->
-              state = start_actor_spawn_task(state, effect, %{"approved" => true})
-              {:reply, :ok, reset_idle_timer(state)}
-
-            "llm.invoke" ->
-              state = start_llm_task(state, effect, %{"approved" => true})
-              {:reply, :ok, reset_idle_timer(state)}
-
-            _other ->
-              meta = %{agent_id: state.agent_id, spec: state.spec}
-              seq_key = {__MODULE__, :last_seq}
-              Process.put(seq_key, state.seq)
-
-              result_body =
-                CapabilityProxy.execute_approved(meta, effect, fn kind, payload ->
-                  {:ok, ev} = emit_event(state.agent_id, kind, payload)
-                  Process.put(seq_key, ev["seq"])
-                  ev
-                end)
-
-              state = %{state | seq: Process.delete(seq_key) || state.seq}
-              effect_msg = effect_result_message(state.agent_id, effect_id, result_body)
-
-              case run_step(state, effect_msg) do
-                {:ok, next_state} ->
-                  {:reply, :ok, reset_idle_timer(next_state)}
-
-                {:error, reason, next_state} ->
-                  {:reply, {:error, reason}, reset_idle_timer(next_state)}
-              end
-          end
-        else
-          result_body = %{
-            "effect_id" => effect_id,
-            "kind" => effect["kind"],
-            "status" => "denied",
-            "approved" => false
-          }
-
-          effect_msg = effect_result_message(state.agent_id, effect_id, result_body)
-
-          case run_step(state, effect_msg) do
-            {:ok, next_state} ->
-              {:reply, :ok, reset_idle_timer(next_state)}
-
-            {:error, reason, next_state} ->
-              {:reply, {:error, reason}, reset_idle_timer(next_state)}
-          end
-        end
+      true ->
+        do_resolve_approval(effect_id, decision, from, state)
     end
   end
 
@@ -474,6 +351,17 @@ defmodule OxRuntime.AgentServer do
   end
 
   def handle_call({:deliver, message}, _from, state) do
+    msg_kind = Map.get(message, "kind", "")
+    msg_from = Map.get(message, "from", "")
+
+    if msg_kind in ["effect.result", "timer.fired"] and msg_from != "runtime" do
+      {:reply, {:error, :reserved_message_kind}, state}
+    else
+      do_deliver(message, state)
+    end
+  end
+
+  defp do_deliver(message, state) do
     delivery = Map.get(message, "delivery", "queue")
 
     cond do
@@ -852,6 +740,126 @@ defmodule OxRuntime.AgentServer do
 
   # -- Helpers --
 
+  defp do_resolve_approval(effect_id, decision, from, state) do
+    case Map.pop(state.pending_approvals, effect_id) do
+      {nil, _} ->
+        {:reply, {:error, :approval_not_found}, state}
+
+      {effect, remaining} ->
+        :ok = Store.delete_approval(state.agent_id, effect_id)
+
+        {_ev, state} =
+          emit_and_track(state, "approval.resolved", %{
+            "effect_id" => effect_id,
+            "kind" => effect["kind"],
+            "decision" => decision,
+            "from" => from
+          })
+
+        state = %{state | pending_approvals: remaining}
+
+        if decision in ["allow_once", "allow_session"] do
+          case effect["kind"] do
+            "http.request" ->
+              state =
+                start_egress_task(
+                  state,
+                  effect,
+                  "http.request",
+                  &HttpClient.execute/2,
+                  %{"approved" => true}
+                )
+
+              {:reply, :ok, reset_idle_timer(state)}
+
+            "aws.request" ->
+              state =
+                start_egress_task(
+                  state,
+                  effect,
+                  "aws.request",
+                  &AwsClient.execute/2,
+                  %{"approved" => true}
+                )
+
+              {:reply, :ok, reset_idle_timer(state)}
+
+            "code.eval" ->
+              state =
+                start_egress_task(
+                  state,
+                  effect,
+                  "code.eval",
+                  &CodeEvaluator.execute/2,
+                  %{"approved" => true}
+                )
+
+              {:reply, :ok, reset_idle_timer(state)}
+
+            "wasm.compile" ->
+              state =
+                start_egress_task(
+                  state,
+                  effect,
+                  "wasm.compile",
+                  &FtlcCompiler.compile_agent/2,
+                  %{"approved" => true}
+                )
+
+              {:reply, :ok, reset_idle_timer(state)}
+
+            "actor.spawn" ->
+              state = start_actor_spawn_task(state, effect, %{"approved" => true})
+              {:reply, :ok, reset_idle_timer(state)}
+
+            "llm.invoke" ->
+              state = start_llm_task(state, effect, %{"approved" => true})
+              {:reply, :ok, reset_idle_timer(state)}
+
+            _other ->
+              meta = %{agent_id: state.agent_id, spec: state.spec}
+              seq_key = {__MODULE__, :last_seq}
+              Process.put(seq_key, state.seq)
+
+              result_body =
+                CapabilityProxy.execute_approved(meta, effect, fn kind, payload ->
+                  {:ok, ev} = emit_event(state.agent_id, kind, payload)
+                  Process.put(seq_key, ev["seq"])
+                  ev
+                end)
+
+              state = %{state | seq: Process.delete(seq_key) || state.seq}
+              effect_msg = effect_result_message(state.agent_id, effect_id, result_body)
+
+              case run_step(state, effect_msg) do
+                {:ok, next_state} ->
+                  {:reply, :ok, reset_idle_timer(next_state)}
+
+                {:error, reason, next_state} ->
+                  {:reply, {:error, reason}, reset_idle_timer(next_state)}
+              end
+          end
+        else
+          result_body = %{
+            "effect_id" => effect_id,
+            "kind" => effect["kind"],
+            "status" => "denied",
+            "approved" => false
+          }
+
+          effect_msg = effect_result_message(state.agent_id, effect_id, result_body)
+
+          case run_step(state, effect_msg) do
+            {:ok, next_state} ->
+              {:reply, :ok, reset_idle_timer(next_state)}
+
+            {:error, reason, next_state} ->
+              {:reply, {:error, reason}, reset_idle_timer(next_state)}
+          end
+        end
+    end
+  end
+
   defp ensure_not_terminated("terminated"), do: {:error, :agent_terminated}
   defp ensure_not_terminated(_status), do: :ok
 
@@ -1162,8 +1170,17 @@ defmodule OxRuntime.AgentServer do
       :ok ->
         parent = self()
         agent_id = state.agent_id
-        input = effect["input"]
         grant = get_in(state.spec, ["capabilities", "llm.invoke"]) || %{}
+
+        input =
+          case {Map.get(effect["input"], "max_tokens"), Map.get(grant, "max_tokens_per_call")} do
+            {nil, cap} when is_integer(cap) and cap > 0 ->
+              Map.put(effect["input"], "max_tokens", min(1024, cap))
+
+            _ ->
+              effect["input"]
+          end
+
         provider_name = LlmProvider.effective_provider_name(input, grant)
 
         {_ev, state} =

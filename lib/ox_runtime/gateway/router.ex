@@ -8,7 +8,7 @@ defmodule OxRuntime.Gateway.Router do
 
   use Plug.Router
 
-  alias OxRuntime.{AgentServer, ArtifactCache, ID, Store}
+  alias OxRuntime.{AgentServer, ArtifactCache, CapabilityProxy, ID, Store}
   alias OxRuntime.Egress.FtlcCompiler
 
   @max_wasm_bytes 16 * 1024 * 1024
@@ -112,18 +112,23 @@ defmodule OxRuntime.Gateway.Router do
         send_error(conn, 404, "artifact_not_found")
 
       {:error, reason} ->
-        send_error(conn, 400, inspect(reason))
+        send_error(conn, 400, format_client_error(reason))
     end
   end
 
   get "/v0/agents/:agent_id" do
-    case Registry.lookup(OxRuntime.Registry, agent_id) do
-      [{_pid, _}] ->
-        status = AgentServer.status(agent_id)
+    case fetch_live_status(agent_id) do
+      {:ok, status} ->
+        name =
+          case Store.get_agent(agent_id) do
+            {:ok, a} -> a.name
+            _ -> nil
+          end
 
         send_json(conn, 200, %{
           "ok" => true,
           "agent_id" => status.agent_id,
+          "name" => name,
           "status" => status.status,
           "artifact_sha256" => status.artifact_sha256,
           "artifact_version" => status.artifact_version,
@@ -138,7 +143,7 @@ defmodule OxRuntime.Gateway.Router do
           "spawn_depth" => status.spawn_depth
         })
 
-      [] ->
+      :not_running ->
         case Store.get_agent(agent_id) do
           {:ok, agent} ->
             cp_state =
@@ -158,6 +163,8 @@ defmodule OxRuntime.Gateway.Router do
               |> Store.list_approvals()
               |> Enum.map(& &1["effect_id"])
 
+            metrics = Store.agent_metrics(agent_id)
+
             send_json(conn, 200, %{
               "ok" => true,
               "agent_id" => agent.agent_id,
@@ -169,7 +176,11 @@ defmodule OxRuntime.Gateway.Router do
               "state" => cp_state,
               "pending_approvals" => approvals,
               "in_flight_effects" => [],
-              "queued_messages" => 0
+              "queued_messages" => 0,
+              "spent_usd" => metrics.spent_usd,
+              "spawned_children" => metrics.spawned_children,
+              "parent_agent_id" => Map.get(agent.spec, "parent_agent_id"),
+              "spawn_depth" => Map.get(agent.spec, "spawn_depth", 0)
             })
 
           {:error, :not_found} ->
@@ -181,10 +192,11 @@ defmodule OxRuntime.Gateway.Router do
   get "/v0/agents/:agent_id/events" do
     conn = fetch_query_params(conn)
     since_seq = parse_non_neg_int(conn.query_params["since_seq"], 0)
+    limit = min(parse_positive_int(conn.query_params["limit"], 1_000), 10_000)
 
     case Store.get_agent(agent_id) do
       {:ok, _agent} ->
-        events = Store.list_events(agent_id, since_seq)
+        events = Store.list_events_limited(agent_id, since_seq, limit)
         send_json(conn, 200, %{"ok" => true, "agent_id" => agent_id, "events" => events})
 
       {:error, :not_found} ->
@@ -196,14 +208,19 @@ defmodule OxRuntime.Gateway.Router do
     with {:ok, payload, conn} <- read_json_body(conn, @max_json_bytes),
          delivery <- Map.get(payload, "delivery", "queue"),
          true <- delivery in ["queue", "interrupt"] || {:error, :invalid_delivery},
+         kind <- Map.get(payload, "kind", "chat.message"),
+         true <-
+           (is_binary(kind) and not CapabilityProxy.reserved_runtime_kind?(kind)) ||
+             {:error, :reserved_message_kind},
          {:ok, body} <- extract_message_body(payload) do
       msg = %{
         "v" => 0,
         "type" => "message",
-        "id" => Map.get(payload, "id") || ID.generate("msg"),
+        "id" =>
+          if(is_binary(Map.get(payload, "id")), do: payload["id"], else: ID.generate("msg")),
         "from" => conn.assigns.principal,
         "to" => agent_id,
-        "kind" => Map.get(payload, "kind", "chat.message"),
+        "kind" => kind,
         "delivery" => delivery,
         "body" => body,
         "ts_ms" => System.system_time(:millisecond)
@@ -223,12 +240,13 @@ defmodule OxRuntime.Gateway.Router do
           send_error(conn, 409, "agent_paused")
 
         {:error, reason} ->
-          send_error(conn, 400, inspect(reason))
+          send_error(conn, 400, format_client_error(reason))
       end
     else
       {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
       {:error, :invalid_json} -> send_error(conn, 400, "invalid_json")
       {:error, :invalid_delivery} -> send_error(conn, 400, "invalid_delivery")
+      {:error, :reserved_message_kind} -> send_error(conn, 400, "reserved_message_kind")
       {:error, :missing_body} -> send_error(conn, 400, "missing_message_body")
     end
   end
@@ -247,6 +265,9 @@ defmodule OxRuntime.Gateway.Router do
             "decision" => decision
           })
 
+        {:error, :forbidden} ->
+          send_error(conn, 403, "operator_principal_required")
+
         {:error, :approval_not_found} ->
           send_error(conn, 404, "approval_not_found")
 
@@ -254,7 +275,7 @@ defmodule OxRuntime.Gateway.Router do
           send_error(conn, 404, "not_found")
 
         {:error, reason} ->
-          send_error(conn, 400, inspect(reason))
+          send_error(conn, 400, format_client_error(reason))
       end
     else
       {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
@@ -308,13 +329,7 @@ defmodule OxRuntime.Gateway.Router do
   # -- WebSocket upgrade --
 
   get "/v0/ws" do
-    conn
-    |> WebSockAdapter.upgrade(
-      OxRuntime.Gateway.Socket,
-      %{principal: conn.assigns.principal},
-      timeout: 60_000
-    )
-    |> halt()
+    safe_ws_upgrade(conn, %{principal: conn.assigns.principal})
   end
 
   get "/v0/agents/:agent_id/ws" do
@@ -323,17 +338,11 @@ defmodule OxRuntime.Gateway.Router do
 
     case Store.get_agent(agent_id) do
       {:ok, _agent} ->
-        conn
-        |> WebSockAdapter.upgrade(
-          OxRuntime.Gateway.Socket,
-          %{
-            principal: conn.assigns.principal,
-            auto_subscribe: agent_id,
-            since_seq: since_seq
-          },
-          timeout: 60_000
-        )
-        |> halt()
+        safe_ws_upgrade(conn, %{
+          principal: conn.assigns.principal,
+          auto_subscribe: agent_id,
+          since_seq: since_seq
+        })
 
       {:error, :not_found} ->
         send_error(conn, 404, "not_found")
@@ -345,6 +354,52 @@ defmodule OxRuntime.Gateway.Router do
   end
 
   # -- Helpers --
+
+  defp safe_ws_upgrade(conn, state) do
+    conn
+    |> WebSockAdapter.upgrade(
+      OxRuntime.Gateway.Socket,
+      state,
+      timeout: 60_000,
+      max_frame_size: @max_wasm_bytes
+    )
+    |> halt()
+  rescue
+    WebSockAdapter.UpgradeError ->
+      conn
+      |> put_resp_header("upgrade", "websocket")
+      |> send_error(426, "websocket_upgrade_required")
+  end
+
+  defp fetch_live_status(agent_id) do
+    case Registry.lookup(OxRuntime.Registry, agent_id) do
+      [{_pid, _}] ->
+        try do
+          {:ok, AgentServer.status(agent_id)}
+        catch
+          :exit, _ -> :not_running
+        end
+
+      [] ->
+        :not_running
+    end
+  end
+
+  defp parse_positive_int(nil, default), do: default
+
+  defp parse_positive_int(raw, default) when is_binary(raw) do
+    case Integer.parse(raw) do
+      {n, ""} when n > 0 -> n
+      _ -> default
+    end
+  end
+
+  defp parse_positive_int(_, default), do: default
+
+  defp format_client_error(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp format_client_error({tag, _detail}) when is_atom(tag), do: Atom.to_string(tag)
+  defp format_client_error({tag, field, _}) when is_atom(tag), do: "#{tag}: #{field}"
+  defp format_client_error(_other), do: "request_failed"
 
   defp security_headers(conn, _opts) do
     conn

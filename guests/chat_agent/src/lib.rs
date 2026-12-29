@@ -611,7 +611,7 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                 "effects": [llm_effect]
             }))
         }
-        "effect.result" => {
+        "effect.result" if event.from == "runtime" => {
             let effect_id = event
                 .body
                 .get("effect_id")

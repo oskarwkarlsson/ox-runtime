@@ -170,8 +170,10 @@ defmodule OxRuntime.CapabilityProxy do
     end
   end
 
-  @spec attenuate_ok?(map(), map()) :: boolean()
-  def attenuate_ok?(parent_caps, child_caps) when is_map(parent_caps) and is_map(child_caps) do
+  @spec attenuate_ok?(map(), map(), keyword()) :: boolean()
+  def attenuate_ok?(parent_caps, child_caps, opts \\ [])
+      when is_map(parent_caps) and is_map(child_caps) do
+    parent_agent_id = Keyword.get(opts, :parent_agent_id)
     parent_required_approvals = Map.get(parent_caps, "approval.required_for", [])
     child_required_approvals = Map.get(child_caps, "approval.required_for", [])
 
@@ -183,7 +185,7 @@ defmodule OxRuntime.CapabilityProxy do
         {cap_key, child_grant} ->
           case Map.fetch(parent_caps, cap_key) do
             {:ok, parent_grant} ->
-              grant_attenuate_ok?(cap_key, parent_grant, child_grant)
+              grant_attenuate_ok?(cap_key, parent_grant, child_grant, parent_agent_id)
 
             :error ->
               false
@@ -405,8 +407,8 @@ defmodule OxRuntime.CapabilityProxy do
       not is_map(child_init) ->
         {:error, "child init config must be a JSON object"}
 
-      not is_binary(child_sha) or child_sha == "" ->
-        {:error, "missing child artifact sha256"}
+      not OxRuntime.ArtifactCache.valid_sha256?(child_sha) ->
+        {:error, "invalid child artifact sha256"}
 
       not ("*" in allow_artifacts or child_sha in allow_artifacts) ->
         {:error, "artifact #{child_sha} not in actor.spawn allow_artifacts"}
@@ -420,20 +422,32 @@ defmodule OxRuntime.CapabilityProxy do
       spawned_children >= max_children ->
         {:error, "max_children (#{max_children}) exceeded"}
 
-      not attenuate_ok?(parent_caps, child_caps) ->
+      not attenuate_ok?(parent_caps, child_caps, parent_agent_id: agent_meta.agent_id) ->
         {:error, "child capabilities exceed parent grants"}
 
       not limits_attenuate_ok?(parent_limits, child_limits) ->
         {:error, "child limits exceed parent limits"}
 
       true ->
+        name =
+          case Map.get(input, "name") do
+            n when is_binary(n) and n != "" -> n
+            _ -> "child-of-#{agent_meta.agent_id}"
+          end
+
+        version =
+          case child_ver do
+            v when is_binary(v) and v != "" -> v
+            _ -> parent_ver
+          end
+
         child_spec = %{
-          "name" => Map.get(input, "name") || "child-of-#{agent_meta.agent_id}",
+          "name" => name,
           "parent_agent_id" => agent_meta.agent_id,
           "spawn_depth" => child_depth,
           "artifact" => %{
             "sha256" => child_sha,
-            "version" => child_ver,
+            "version" => version,
             "abi" => "ox-step-v0"
           },
           "capabilities" => child_caps,
@@ -463,13 +477,16 @@ defmodule OxRuntime.CapabilityProxy do
       not (is_list(allowed_models) and model_allowed?(model, allowed_models)) ->
         {:error, "model #{inspect(model)} not allowed in llm.invoke grant"}
 
+      not is_nil(requested_tokens) and not is_integer(requested_tokens) ->
+        {:error, "max_tokens must be a non-negative integer"}
+
+      is_integer(requested_tokens) and requested_tokens < 0 ->
+        {:error, "max_tokens must be non-negative"}
+
       is_integer(max_tokens_cap) and is_integer(requested_tokens) and
           requested_tokens > max_tokens_cap ->
         {:error,
          "max_tokens (#{requested_tokens}) exceeds max_tokens_per_call (#{max_tokens_cap})"}
-
-      is_integer(requested_tokens) and requested_tokens < 0 ->
-        {:error, "max_tokens must be non-negative"}
 
       true ->
         :ok
@@ -517,55 +534,66 @@ defmodule OxRuntime.CapabilityProxy do
     agent_id = agent_meta.agent_id
     to = Map.get(input, "to")
     allow = get_in(caps, ["actor.send", "allow"]) || []
+    msg_kind = Map.get(input, "kind", "actor.message")
 
-    if is_binary(to) and to != "" and target_allowed?(to, allow) do
-      msg = %{
-        "v" => 0,
-        "type" => "message",
-        "id" => ID.generate("msg"),
-        "from" => agent_id,
-        "to" => to,
-        "kind" => Map.get(input, "kind", "actor.message"),
-        "reply_to" => Map.get(input, "reply_to"),
-        "body" => Map.get(input, "body", %{}),
-        "ts_ms" => System.system_time(:millisecond)
-      }
+    cond do
+      not is_binary(msg_kind) or reserved_runtime_kind?(msg_kind) ->
+        emit_event_fn.("capability.denied", %{
+          "effect_id" => effect_id,
+          "kind" => "send_message",
+          "reason" => "message kind #{inspect(msg_kind)} is reserved for the runtime"
+        })
 
-      emit_event_fn.(msg["kind"], %{
-        "effect_id" => effect_id,
-        "from" => agent_id,
-        "to" => to,
-        "body" => msg["body"]
-      })
+      is_binary(to) and to != "" and target_allowed?(to, allow) ->
+        msg = %{
+          "v" => 0,
+          "type" => "message",
+          "id" => ID.generate("msg"),
+          "from" => agent_id,
+          "to" => to,
+          "kind" => msg_kind,
+          "reply_to" => Map.get(input, "reply_to"),
+          "body" => Map.get(input, "body", %{}),
+          "ts_ms" => System.system_time(:millisecond)
+        }
 
-      if String.starts_with?(to, "agt_") do
-        if Process.whereis(OxRuntime.TaskSupervisor) do
-          _ =
-            Task.Supervisor.start_child(OxRuntime.TaskSupervisor, fn ->
-              _ = OxRuntime.send_message(to, msg)
-            end)
+        emit_event_fn.(msg["kind"], %{
+          "effect_id" => effect_id,
+          "from" => agent_id,
+          "to" => to,
+          "body" => msg["body"]
+        })
+
+        if String.starts_with?(to, "agt_") do
+          if Process.whereis(OxRuntime.TaskSupervisor) do
+            _ =
+              Task.Supervisor.start_child(OxRuntime.TaskSupervisor, fn ->
+                _ = OxRuntime.send_message(to, msg)
+              end)
+          else
+            _ = Task.start(fn -> _ = OxRuntime.send_message(to, msg) end)
+          end
         else
-          _ = Task.start(fn -> _ = OxRuntime.send_message(to, msg) end)
+          EventBus.deliver_to_address(to, msg)
         end
-      else
-        EventBus.deliver_to_address(to, msg)
-      end
-    else
-      emit_event_fn.("capability.denied", %{
-        "effect_id" => effect_id,
-        "kind" => "send_message",
-        "reason" => "recipient #{inspect(to)} not allowed"
-      })
+
+      true ->
+        emit_event_fn.("capability.denied", %{
+          "effect_id" => effect_id,
+          "kind" => "send_message",
+          "reason" => "recipient #{inspect(to)} not allowed"
+        })
     end
   end
 
   defp run_effect(agent_meta, _caps, effect_id, "timer.schedule", input, emit_event_fn) do
     agent_id = agent_meta.agent_id
-    timer_id = Map.get(input, "timer_id") || ID.generate("tmr")
+    raw_timer_id = Map.get(input, "timer_id")
+    timer_id = if is_nil(raw_timer_id), do: ID.generate("tmr"), else: raw_timer_id
     delay_ms = Map.get(input, "delay_ms", 0)
     payload = Map.get(input, "payload", %{})
 
-    if is_integer(delay_ms) and delay_ms >= 0 do
+    if is_binary(timer_id) and timer_id != "" and is_integer(delay_ms) and delay_ms >= 0 do
       :ok = TimerWheel.schedule(timer_id, agent_id, delay_ms, payload)
 
       emit_event_fn.("effect.completed", %{
@@ -579,7 +607,7 @@ defmodule OxRuntime.CapabilityProxy do
         "effect_id" => effect_id,
         "kind" => "timer.schedule",
         "status" => "error",
-        "reason" => "delay_ms must be a non-negative integer"
+        "reason" => "timer_id must be a non-empty string and delay_ms a non-negative integer"
       })
     end
   end
@@ -671,10 +699,19 @@ defmodule OxRuntime.CapabilityProxy do
     end
   end
 
-  defp run_effect(_agent_meta, _caps, _effect_id, "emit_event", input, emit_event_fn) do
+  defp run_effect(_agent_meta, _caps, effect_id, "emit_event", input, emit_event_fn) do
     kind = Map.get(input, "kind", "app.event")
     payload = Map.get(input, "payload", %{})
-    emit_event_fn.(kind, payload)
+
+    if is_binary(kind) and String.starts_with?(kind, "app.") and is_map(payload) do
+      emit_event_fn.(kind, payload)
+    else
+      emit_event_fn.("capability.denied", %{
+        "effect_id" => effect_id,
+        "kind" => "emit_event",
+        "reason" => "emit_event kind must start with \"app.\" and payload must be a map"
+      })
+    end
   end
 
   defp run_effect(_agent_meta, _caps, effect_id, kind, _input, emit_event_fn) do
@@ -684,6 +721,27 @@ defmodule OxRuntime.CapabilityProxy do
       "status" => "executed"
     })
   end
+
+  @reserved_kind_prefixes ~w(
+    lifecycle.
+    approval.
+    capability.
+    effect.
+    usage.
+    budget.
+    actor.spawn
+    timer.
+    message.
+    stream.
+    step.
+  )
+
+  @doc false
+  def reserved_runtime_kind?(kind) when is_binary(kind) do
+    Enum.any?(@reserved_kind_prefixes, &String.starts_with?(kind, &1))
+  end
+
+  def reserved_runtime_kind?(_), do: true
 
   defp execute_kv_get(agent_id, caps, effect_id, input, emit_event_fn) do
     ns = get_in(caps, ["kv", "namespace"]) || agent_id
@@ -769,10 +827,10 @@ defmodule OxRuntime.CapabilityProxy do
     end
   end
 
-  defp grant_attenuate_ok?(cap_key, parent_grant, child_grant)
+  defp grant_attenuate_ok?(cap_key, parent_grant, child_grant, parent_agent_id)
        when is_map(parent_grant) and is_map(child_grant) do
-    parent_grant = effective_grant(cap_key, parent_grant)
-    child_grant = effective_grant(cap_key, child_grant)
+    parent_grant = effective_grant(cap_key, parent_grant, parent_agent_id)
+    child_grant = effective_grant(cap_key, child_grant, nil)
 
     list_keys = [
       "allow_hosts",
@@ -858,11 +916,15 @@ defmodule OxRuntime.CapabilityProxy do
     ns_ok? =
       case Map.fetch(parent_grant, "namespace") do
         :error ->
-          true
+          # Parent has no explicit namespace and no parent_agent_id context:
+          # child must not invent an arbitrary namespace to escape scoping.
+          not Map.has_key?(child_grant, "namespace")
 
         {:ok, parent_ns} when is_binary(parent_ns) ->
           case Map.fetch(child_grant, "namespace") do
             :error ->
+              # Child will use its own fresh child_agent_id namespace (isolated) unless parent
+              # namespace is required; disallow empty/non-binary.
               true
 
             {:ok, child_ns} when is_binary(child_ns) ->
@@ -879,16 +941,25 @@ defmodule OxRuntime.CapabilityProxy do
     lists_ok? and numerics_ok? and bools_ok? and ns_ok?
   end
 
-  defp grant_attenuate_ok?(_cap_key, parent_grant, child_grant)
+  defp grant_attenuate_ok?(_cap_key, parent_grant, child_grant, _parent_agent_id)
        when is_list(parent_grant) and is_list(child_grant) do
     Enum.all?(child_grant, &(&1 in parent_grant))
   end
 
-  defp grant_attenuate_ok?(_cap_key, parent_grant, child_grant) do
+  defp grant_attenuate_ok?(_cap_key, parent_grant, child_grant, _parent_agent_id) do
     parent_grant == child_grant
   end
 
-  defp effective_grant("code.eval", grant) do
+  defp effective_grant(cap_key, grant, parent_agent_id \\ nil)
+
+  defp effective_grant("kv", grant, parent_agent_id) do
+    case {Map.fetch(grant, "namespace"), parent_agent_id} do
+      {:error, id} when is_binary(id) and id != "" -> Map.put(grant, "namespace", id)
+      _ -> grant
+    end
+  end
+
+  defp effective_grant("code.eval", grant, _parent_agent_id) do
     Map.merge(
       %{
         "allow_runtimes" => ["js"],
@@ -905,7 +976,7 @@ defmodule OxRuntime.CapabilityProxy do
     )
   end
 
-  defp effective_grant("wasm.compile", grant) do
+  defp effective_grant("wasm.compile", grant, _parent_agent_id) do
     Map.merge(
       %{
         "allow_runtimes" => ["cpp", "c"],
@@ -918,7 +989,7 @@ defmodule OxRuntime.CapabilityProxy do
     )
   end
 
-  defp effective_grant("actor.spawn", grant) do
+  defp effective_grant("actor.spawn", grant, _parent_agent_id) do
     Map.merge(
       %{
         "max_depth" => 2,
@@ -929,7 +1000,7 @@ defmodule OxRuntime.CapabilityProxy do
     )
   end
 
-  defp effective_grant("http.request", grant) do
+  defp effective_grant("http.request", grant, _parent_agent_id) do
     Map.merge(
       %{
         "allow_hosts" => [],
@@ -941,9 +1012,10 @@ defmodule OxRuntime.CapabilityProxy do
     )
   end
 
-  defp effective_grant("aws.request", grant) do
+  defp effective_grant("aws.request", grant, _parent_agent_id) do
     Map.merge(
       %{
+        "allow_hosts" => [],
         "allow_services" => [],
         "allow_regions" => [],
         "allow_methods" => ["GET", "HEAD"],
@@ -953,15 +1025,15 @@ defmodule OxRuntime.CapabilityProxy do
     )
   end
 
-  defp effective_grant("llm.invoke", grant) do
+  defp effective_grant("llm.invoke", grant, _parent_agent_id) do
     Map.merge(%{"models" => []}, grant)
   end
 
-  defp effective_grant("actor.send", grant) do
+  defp effective_grant("actor.send", grant, _parent_agent_id) do
     Map.merge(%{"allow" => []}, grant)
   end
 
-  defp effective_grant(_cap_key, grant), do: grant
+  defp effective_grant(_cap_key, grant, _parent_agent_id), do: grant
 
   defp allowlist_subset?("allow_hosts", parent_list, child_list) do
     Enum.all?(child_list, fn

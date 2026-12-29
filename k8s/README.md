@@ -8,7 +8,7 @@ This starter deployment runs a single hardened `ox-runtime` pod backed by a Pers
 Effective Agent Permissions  =  Pod IAM Role  ∩  AgentSpec.capabilities
 ```
 
-- WASM guests have **no** ambient filesystem, sockets, or WASI imports.
+- Pure WASM guests have **no** ambient filesystem, sockets, or WASI imports; C/C++ guests compiled by `ftlc.wasm` run with a zero-privilege WASI store (`preopen: []`, `env: %{}`, `max_size: 0` pipes—zero host OS access).
 - Host-side `CodeEvaluator` (`code.eval`) runs LLM-generated code with **zero host subprocesses**: ES2023 JavaScript in a zero-import ephemeral Wasmtime sandbox (`/app/priv/evaluators/eval_js.wasm`) and C23/C++23 via **double-sandboxed WASM-compiles-WASM** (`/app/priv/evaluators/ftlc.wasm` compiles snippets inside Wasmtime, then executes the resulting `.wasm` in a zero-filesystem Wasmtime instance)—both pre-built into the image and bounded by fuel, linear memory, wall-time, code-size, and output caps.
 - Host-side `HttpClient` enforces `allow_hosts`, `allow_methods`, `allow_path_prefixes`, HTTPS-only, `autoredirect: false`, and an SSRF blocklist covering `169.254.0.0/16` (IMDS/Pod Identity), loopback, and RFC1918 ranges.
 - Host-side `AwsClient` signs requests with SigV4 using the pod's IAM role (`OxRuntime.Aws.Credentials`), gated by `allow_services`, `allow_regions`, `allow_methods`, and `allow_path_prefixes`. Credentials never enter WASM memory or return to guests.

@@ -72,7 +72,11 @@ defmodule OxRuntime do
         res
 
       [] ->
-        :ok
+        case Store.get_agent(agent_id) do
+          {:ok, %{status: "terminated"}} -> {:error, :agent_terminated}
+          {:ok, _agent} -> :ok
+          {:error, :not_found} -> {:error, :not_found}
+        end
     end
   end
 

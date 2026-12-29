@@ -100,12 +100,10 @@ defmodule OxRuntime.Egress.FtlcCompiler do
   @spec compile_agent(map(), map()) :: {:ok, map()} | {:error, map()}
   def compile_agent(input, grant \\ %{}) when is_map(input) and is_map(grant) do
     lang =
-      input
-      |> Map.get("runtime", "cpp")
-      |> to_string()
-      |> String.trim()
-      |> String.downcase()
-      |> normalize_lang()
+      case Map.get(input, "runtime", "cpp") do
+        r when is_binary(r) -> r |> String.trim() |> String.downcase() |> normalize_lang()
+        _ -> :invalid_runtime
+      end
 
     code = Map.get(input, "code")
 
@@ -235,6 +233,15 @@ defmodule OxRuntime.Egress.FtlcCompiler do
             )
 
           cond do
+            res.status in [:fuel_exhausted, :out_of_memory, :stack_overflow, :wall_timeout] ->
+              {:error,
+               %{
+                 "status" => "error",
+                 "compile_failed" => true,
+                 "reason" => "compile_#{res.status}",
+                 "compile_ms" => compile_ms
+               }}
+
             File.exists?(out_path) ->
               case File.stat(out_path) do
                 {:ok, %File.Stat{size: size}} when size > max_wasm_bytes ->
@@ -259,15 +266,6 @@ defmodule OxRuntime.Egress.FtlcCompiler do
                      "compile_ms" => compile_ms
                    }}
               end
-
-            res.status in [:fuel_exhausted, :out_of_memory, :stack_overflow, :wall_timeout] ->
-              {:error,
-               %{
-                 "status" => "error",
-                 "compile_failed" => true,
-                 "reason" => "compile_#{res.status}",
-                 "compile_ms" => compile_ms
-               }}
 
             true ->
               diagnostics = parse_ftlc_diagnostics(res.stderr)
@@ -600,6 +598,15 @@ defmodule OxRuntime.Egress.FtlcCompiler do
             )
 
           cond do
+            res.status in [:fuel_exhausted, :out_of_memory, :stack_overflow, :wall_timeout] ->
+              {:error,
+               %{
+                 "status" => "error",
+                 "compile_failed" => true,
+                 "reason" => "compile_#{res.status}",
+                 "compile_ms" => compile_ms
+               }}
+
             File.exists?(out_path) ->
               case File.stat(out_path) do
                 {:ok, %File.Stat{size: size}} when size > max_wasm_bytes ->
@@ -636,15 +643,6 @@ defmodule OxRuntime.Egress.FtlcCompiler do
                      "compile_ms" => compile_ms
                    }}
               end
-
-            res.status in [:fuel_exhausted, :out_of_memory, :stack_overflow, :wall_timeout] ->
-              {:error,
-               %{
-                 "status" => "error",
-                 "compile_failed" => true,
-                 "reason" => "compile_#{res.status}",
-                 "compile_ms" => compile_ms
-               }}
 
             true ->
               diagnostics = parse_ftlc_diagnostics(res.stderr)

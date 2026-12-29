@@ -25,12 +25,10 @@ defmodule OxRuntime.Egress.CodeEvaluator do
   @spec execute(map(), map()) :: {:ok, map()} | {:error, map()}
   def execute(input, grant) when is_map(input) and is_map(grant) do
     runtime =
-      input
-      |> Map.get("runtime", @default_runtime)
-      |> to_string()
-      |> String.trim()
-      |> String.downcase()
-      |> normalize_runtime()
+      case Map.get(input, "runtime", @default_runtime) do
+        r when is_binary(r) -> r |> String.trim() |> String.downcase() |> normalize_runtime()
+        _ -> :invalid_runtime
+      end
 
     code = Map.get(input, "code")
     eval_input = Map.get(input, "input")

@@ -118,7 +118,19 @@ defmodule OxRuntime.Store do
 
   @impl OxRuntime.StoreBehaviour
   def list_events(agent_id, since_seq \\ 0, server \\ __MODULE__) do
-    GenServer.call(server, {:list_events, agent_id, since_seq})
+    GenServer.call(server, {:list_events, agent_id, since_seq, nil})
+  end
+
+  def list_events_limited(agent_id, since_seq, limit, server \\ __MODULE__) do
+    GenServer.call(server, {:list_events, agent_id, since_seq, limit})
+  end
+
+  @doc """
+  Computes durable agent counters (`spent_usd` and `spawned_children`) directly
+  in SQLite without loading full event history into BEAM memory.
+  """
+  def agent_metrics(agent_id, server \\ __MODULE__) do
+    GenServer.call(server, {:agent_metrics, agent_id})
   end
 
   @impl OxRuntime.StoreBehaviour
@@ -372,16 +384,26 @@ defmodule OxRuntime.Store do
     end
   end
 
-  def handle_call({:list_events, agent_id, since_seq}, _from, %{conn: conn} = state) do
-    sql = """
-    SELECT agent_id, seq, kind, payload_json, ts_ms
-    FROM events WHERE agent_id = ?1 AND seq > ?2
-    ORDER BY seq ASC
-    """
+  def handle_call({:list_events, agent_id, since_seq, limit}, _from, %{conn: conn} = state) do
+    {sql, params} =
+      if is_integer(limit) and limit > 0 do
+        {"""
+         SELECT agent_id, seq, kind, payload_json, ts_ms
+         FROM events WHERE agent_id = ?1 AND seq > ?2
+         ORDER BY seq ASC
+         LIMIT ?3
+         """, [agent_id, since_seq, limit]}
+      else
+        {"""
+         SELECT agent_id, seq, kind, payload_json, ts_ms
+         FROM events WHERE agent_id = ?1 AND seq > ?2
+         ORDER BY seq ASC
+         """, [agent_id, since_seq]}
+      end
 
     events =
       conn
-      |> query_all(sql, [agent_id, since_seq])
+      |> query_all(sql, params)
       |> Enum.map(fn [id, seq, kind, payload_json, ts_ms] ->
         %{
           "v" => 0,
@@ -396,6 +418,35 @@ defmodule OxRuntime.Store do
       end)
 
     {:reply, events, state}
+  end
+
+  def handle_call({:agent_metrics, agent_id}, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT
+      COALESCE(SUM(CASE
+        WHEN kind = 'usage.recorded'
+         AND CAST(json_extract(payload_json, '$.estimated_usd') AS REAL) > 0
+        THEN CAST(json_extract(payload_json, '$.estimated_usd') AS REAL)
+        ELSE 0.0
+      END), 0.0),
+      COALESCE(SUM(CASE WHEN kind = 'actor.spawned' THEN 1 ELSE 0 END), 0)
+    FROM events
+    WHERE agent_id = ?1
+    """
+
+    metrics =
+      case query_all(conn, sql, [agent_id]) do
+        [[spent, spawned]] ->
+          %{
+            spent_usd: if(is_number(spent), do: spent * 1.0, else: 0.0),
+            spawned_children: if(is_integer(spawned), do: spawned, else: 0)
+          }
+
+        _ ->
+          %{spent_usd: 0.0, spawned_children: 0}
+      end
+
+    {:reply, metrics, state}
   end
 
   def handle_call({:put_timer, t}, _from, %{conn: conn} = state) do
@@ -556,20 +607,56 @@ defmodule OxRuntime.Store do
 
   # -- Helpers --
 
+  defp valid_sql_params?(params) when is_list(params) do
+    Enum.all?(params, fn p -> is_nil(p) or is_binary(p) or is_integer(p) or is_float(p) end)
+  end
+
   defp exec_params(conn, sql, params) do
-    {:ok, stmt} = Sqlite3.prepare(conn, sql)
-    :ok = Sqlite3.bind(stmt, params)
-    :done = Sqlite3.step(conn, stmt)
-    :ok = Sqlite3.release(conn, stmt)
-    :ok
+    if valid_sql_params?(params) do
+      case Sqlite3.prepare(conn, sql) do
+        {:ok, stmt} ->
+          try do
+            with :ok <- Sqlite3.bind(stmt, params),
+                 :done <- Sqlite3.step(conn, stmt) do
+              :ok
+            else
+              other -> {:error, other}
+            end
+          rescue
+            e -> {:error, e}
+          after
+            _ = Sqlite3.release(conn, stmt)
+          end
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    else
+      {:error, :invalid_sql_params}
+    end
   end
 
   defp query_all(conn, sql, params) do
-    {:ok, stmt} = Sqlite3.prepare(conn, sql)
-    :ok = Sqlite3.bind(stmt, params)
-    rows = collect_rows(conn, stmt, [])
-    :ok = Sqlite3.release(conn, stmt)
-    rows
+    if valid_sql_params?(params) do
+      case Sqlite3.prepare(conn, sql) do
+        {:ok, stmt} ->
+          try do
+            case Sqlite3.bind(stmt, params) do
+              :ok -> collect_rows(conn, stmt, [])
+              _ -> []
+            end
+          rescue
+            _ -> []
+          after
+            _ = Sqlite3.release(conn, stmt)
+          end
+
+        _ ->
+          []
+      end
+    else
+      []
+    end
   end
 
   defp collect_rows(conn, stmt, acc) do

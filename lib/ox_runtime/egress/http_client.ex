@@ -31,7 +31,16 @@ defmodule OxRuntime.Egress.HttpClient do
     url_str = Map.get(input, "url", "")
     headers = Map.get(input, "headers", %{})
     body = normalize_body(Map.get(input, "body"))
-    timeout_ms = clamp_timeout(Map.get(input, "timeout_ms", @default_timeout_ms))
+
+    grant_max_timeout =
+      case Map.get(grant, "max_timeout_ms") do
+        ms when is_integer(ms) and ms > 0 -> min(ms, @max_timeout_ms)
+        _ -> @max_timeout_ms
+      end
+
+    timeout_ms =
+      min(clamp_timeout(Map.get(input, "timeout_ms", @default_timeout_ms)), grant_max_timeout)
+
     max_bytes = Map.get(grant, "max_response_bytes", @default_max_bytes)
 
     with {:ok, uri} <- parse_url(url_str),

@@ -5,6 +5,12 @@ defmodule OxRuntime.ArtifactCache do
 
   use GenServer
 
+  @sha256_regex ~r/\A[0-9a-f]{64}\z/
+
+  @doc false
+  def valid_sha256?(sha256) when is_binary(sha256), do: Regex.match?(@sha256_regex, sha256)
+  def valid_sha256?(_), do: false
+
   def start_link(opts \\ []) do
     name = Keyword.get(opts, :name, __MODULE__)
     GenServer.start_link(__MODULE__, opts, name: name)
@@ -17,10 +23,14 @@ defmodule OxRuntime.ArtifactCache do
   end
 
   @spec get_bytes(String.t(), keyword()) ::
-          {:ok, %{sha256: String.t(), bytes: binary()}} | {:error, :not_found}
-  def get_bytes(sha256, opts \\ []) when is_binary(sha256) do
-    server = Keyword.get(opts, :server, __MODULE__)
-    GenServer.call(server, {:get_bytes, sha256})
+          {:ok, %{sha256: String.t(), bytes: binary()}} | {:error, :not_found | :invalid_sha256}
+  def get_bytes(sha256, opts \\ []) do
+    if valid_sha256?(sha256) do
+      server = Keyword.get(opts, :server, __MODULE__)
+      GenServer.call(server, {:get_bytes, sha256})
+    else
+      {:error, :invalid_sha256}
+    end
   end
 
   @spec get_artifact(String.t(), keyword()) ::
@@ -31,17 +41,26 @@ defmodule OxRuntime.ArtifactCache do
              engine: Wasmex.Engine.t(),
              serialized: binary() | nil
            }}
-          | {:error, :not_found}
-  def get_artifact(sha256, opts \\ []) when is_binary(sha256) do
-    server = Keyword.get(opts, :server, __MODULE__)
-    GenServer.call(server, {:get_artifact, sha256}, 30_000)
+          | {:error, :not_found | :invalid_sha256}
+  def get_artifact(sha256, opts \\ []) do
+    if valid_sha256?(sha256) do
+      server = Keyword.get(opts, :server, __MODULE__)
+      GenServer.call(server, {:get_artifact, sha256}, 30_000)
+    else
+      {:error, :invalid_sha256}
+    end
   end
 
   @spec get_engine_and_serialized(String.t(), keyword()) ::
-          {:ok, %{engine: Wasmex.Engine.t(), serialized: binary()}} | {:error, :not_found}
-  def get_engine_and_serialized(sha256, opts \\ []) when is_binary(sha256) do
-    server = Keyword.get(opts, :server, __MODULE__)
-    GenServer.call(server, {:get_engine_and_serialized, sha256}, 30_000)
+          {:ok, %{engine: Wasmex.Engine.t(), serialized: binary()}}
+          | {:error, :not_found | :invalid_sha256}
+  def get_engine_and_serialized(sha256, opts \\ []) do
+    if valid_sha256?(sha256) do
+      server = Keyword.get(opts, :server, __MODULE__)
+      GenServer.call(server, {:get_engine_and_serialized, sha256}, 30_000)
+    else
+      {:error, :invalid_sha256}
+    end
   end
 
   @spec list(keyword()) :: [String.t()]
@@ -101,24 +120,44 @@ defmodule OxRuntime.ArtifactCache do
 
     path = Path.join(dir, "#{sha256}.wasm")
 
-    unless File.exists?(path) do
-      tmp = "#{path}.tmp.#{System.unique_integer([:positive])}"
-      File.write!(tmp, wasm_bytes)
-      File.rename!(tmp, path)
-    end
-
-    next_ser_cache =
-      if Map.has_key?(ser_cache, sha256) do
-        ser_cache
+    write_res =
+      if File.exists?(path) do
+        :ok
       else
-        case Wasmex.Engine.precompile_module(engine, wasm_bytes) do
-          {:ok, serialized} -> Map.put(ser_cache, sha256, serialized)
-          {:error, _} -> ser_cache
+        tmp = "#{path}.tmp.#{System.unique_integer([:positive])}"
+
+        with :ok <- File.write(tmp, wasm_bytes),
+             :ok <- File.rename(tmp, path) do
+          :ok
+        else
+          {:error, reason} ->
+            _ = File.rm(tmp)
+            {:error, reason}
         end
       end
 
-    {:reply, {:ok, sha256},
-     %{state | bytes_cache: Map.put(cache, sha256, wasm_bytes), serialized_cache: next_ser_cache}}
+    case write_res do
+      :ok ->
+        next_ser_cache =
+          if Map.has_key?(ser_cache, sha256) do
+            ser_cache
+          else
+            case Wasmex.Engine.precompile_module(engine, wasm_bytes) do
+              {:ok, serialized} -> Map.put(ser_cache, sha256, serialized)
+              {:error, _} -> ser_cache
+            end
+          end
+
+        {:reply, {:ok, sha256},
+         %{
+           state
+           | bytes_cache: Map.put(cache, sha256, wasm_bytes),
+             serialized_cache: next_ser_cache
+         }}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
   end
 
   def handle_call({:get_bytes, sha256}, _from, state) do
@@ -266,23 +305,27 @@ defmodule OxRuntime.ArtifactCache do
   end
 
   defp load_bytes(sha256, %{dir: dir, bytes_cache: cache} = state) do
-    case Map.fetch(cache, sha256) do
-      {:ok, bytes} ->
-        {:ok, bytes, state}
+    if not valid_sha256?(sha256) do
+      {:error, :invalid_sha256, state}
+    else
+      case Map.fetch(cache, sha256) do
+        {:ok, bytes} ->
+          {:ok, bytes, state}
 
-      :error ->
-        path = Path.join(dir, "#{sha256}.wasm")
+        :error ->
+          path = Path.join(dir, "#{sha256}.wasm")
 
-        case File.read(path) do
-          {:ok, bytes} ->
-            {:ok, bytes, %{state | bytes_cache: Map.put(cache, sha256, bytes)}}
+          case File.read(path) do
+            {:ok, bytes} ->
+              {:ok, bytes, %{state | bytes_cache: Map.put(cache, sha256, bytes)}}
 
-          {:error, :enoent} ->
-            {:error, :not_found, state}
+            {:error, :enoent} ->
+              {:error, :not_found, state}
 
-          {:error, reason} ->
-            {:error, reason, state}
-        end
+            {:error, reason} ->
+              {:error, reason, state}
+          end
+      end
     end
   end
 

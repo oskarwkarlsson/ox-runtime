@@ -501,7 +501,7 @@ defmodule OxRuntime.CLI do
       status <agent_id>
       events <agent_id> [--since <seq>]
       send <agent_id> <text>
-      chat <agent_id> [--since <seq>]
+      chat <agent_id> [--since <seq>]   (local UDS only; use /v0/agents/<id>/ws remotely)
       approve <agent_id> <effect_id>
       deny <agent_id> <effect_id>
       stop <agent_id>
@@ -516,6 +516,9 @@ defmodule OxRuntime.CLI do
   # -- Remote HTTP/HTTPS gateway mode --
 
   defp run_http(base_url, token, args, opts) do
+    {:ok, _} = Application.ensure_all_started(:inets)
+    {:ok, _} = Application.ensure_all_started(:ssl)
+
     case args do
       ["list"] ->
         case http_json(:get, "#{base_url}/v0/agents", token, nil) do

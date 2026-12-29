@@ -98,9 +98,9 @@ defmodule OxRuntime.Wasm.Runner do
         {:ok, store}
 
       ["wasi_snapshot_preview1"] ->
-        with {:ok, stdin} <- Wasmex.Pipe.new(),
-             {:ok, stdout} <- Wasmex.Pipe.new(),
-             {:ok, stderr} <- Wasmex.Pipe.new() do
+        with {:ok, stdin} <- Wasmex.Pipe.new(max_size: 0),
+             {:ok, stdout} <- Wasmex.Pipe.new(max_size: 0),
+             {:ok, stderr} <- Wasmex.Pipe.new(max_size: 0) do
           wasi = %Wasmex.Wasi.WasiOptions{
             stdin: stdin,
             stdout: stdout,
@@ -138,20 +138,7 @@ defmodule OxRuntime.Wasm.Runner do
   def stop(nil), do: :ok
 
   def stop(%__MODULE__{pid: pid}) when is_pid(pid) do
-    if Process.alive?(pid) do
-      try do
-        GenServer.stop(pid, :normal, 500)
-      catch
-        :exit, {:timeout, _} ->
-          Process.exit(pid, :kill)
-          :ok
-
-        :exit, _ ->
-          :ok
-      end
-    else
-      :ok
-    end
+    stop_pid(pid)
   end
 
   @spec init_guest(t(), map()) ::
@@ -167,8 +154,14 @@ defmodule OxRuntime.Wasm.Runner do
          {:ok, decoded} <- read_and_decode_output(runner, packed),
          {:ok, fuel_used} <- measure_fuel_used(runner) do
       case decoded do
-        %{"ok" => %{"state" => next_state, "effects" => effects}} ->
-          {:ok, %{state: next_state, effects: effects, fuel_used: fuel_used}}
+        %{"ok" => %{"state" => next_state, "effects" => effects}} when is_map(next_state) ->
+          case validate_effects(effects) do
+            {:ok, valid_effects} ->
+              {:ok, %{state: next_state, effects: valid_effects, fuel_used: fuel_used}}
+
+            {:error, reason} ->
+              {:error, {:invalid_guest_effects, reason}}
+          end
 
         %{"err" => reason} ->
           {:error, {:guest_error, reason}}
@@ -195,8 +188,14 @@ defmodule OxRuntime.Wasm.Runner do
          {:ok, decoded} <- read_and_decode_output(runner, packed),
          {:ok, fuel_used} <- measure_fuel_used(runner) do
       case decoded do
-        %{"ok" => %{"state" => next_state, "effects" => effects}} ->
-          {:ok, %{state: next_state, effects: effects, fuel_used: fuel_used}}
+        %{"ok" => %{"state" => next_state, "effects" => effects}} when is_map(next_state) ->
+          case validate_effects(effects) do
+            {:ok, valid_effects} ->
+              {:ok, %{state: next_state, effects: valid_effects, fuel_used: fuel_used}}
+
+            {:error, reason} ->
+              {:error, {:invalid_guest_effects, reason}}
+          end
 
         %{"err" => reason} ->
           {:error, {:guest_error, reason}}
@@ -309,9 +308,19 @@ defmodule OxRuntime.Wasm.Runner do
       memories: 1
     }
 
-    with {:ok, stdin_pipe} <- Wasmex.Pipe.new(),
-         {:ok, stdout_pipe} <- Wasmex.Pipe.new(),
-         {:ok, stderr_pipe} <- Wasmex.Pipe.new(),
+    stdin_limit = byte_size(stdin_data)
+    stdout_limit = max_output_bytes
+
+    stderr_limit =
+      if is_binary(exit_sentinel) do
+        min(max(max_output_bytes * 2, 65_536), 1_048_576)
+      else
+        max_output_bytes
+      end
+
+    with {:ok, stdin_pipe} <- Wasmex.Pipe.new(max_size: stdin_limit),
+         {:ok, stdout_pipe} <- Wasmex.Pipe.new(max_size: stdout_limit),
+         {:ok, stderr_pipe} <- Wasmex.Pipe.new(max_size: stderr_limit),
          :ok <- write_stdin_pipe(stdin_pipe, stdin_data),
          wasi = %Wasmex.Wasi.WasiOptions{
            stdin: stdin_pipe,
@@ -445,6 +454,8 @@ defmodule OxRuntime.Wasm.Runner do
   end
 
   defp stop_pid(pid) when is_pid(pid) do
+    Process.unlink(pid)
+
     if Process.alive?(pid) do
       try do
         GenServer.stop(pid, :normal, 500)
@@ -460,6 +471,34 @@ defmodule OxRuntime.Wasm.Runner do
       :ok
     end
   end
+
+  defp validate_effects(effects) when is_list(effects) do
+    Enum.reduce_while(effects, {:ok, []}, fn
+      %{"kind" => kind} = eff, {:ok, acc} when is_binary(kind) and kind != "" ->
+        eff_id = Map.get(eff, "effect_id")
+        input = Map.get(eff, "input", %{})
+
+        cond do
+          not (is_nil(eff_id) or (is_binary(eff_id) and eff_id != "")) ->
+            {:halt, {:error, :invalid_effect_id}}
+
+          not is_map(input) ->
+            {:halt, {:error, :invalid_effect_input}}
+
+          true ->
+            {:cont, {:ok, [eff | acc]}}
+        end
+
+      _bad, _acc ->
+        {:halt, {:error, :malformed_effect}}
+    end)
+    |> case do
+      {:ok, list} -> {:ok, Enum.reverse(list)}
+      err -> err
+    end
+  end
+
+  defp validate_effects(_), do: {:error, :effects_not_a_list}
 
   # -- Helpers --
 
@@ -480,13 +519,16 @@ defmodule OxRuntime.Wasm.Runner do
     if len == 0 do
       {:ok, 0, 0}
     else
-      with {:ok, [ptr]} <- call_with_timeout(runner, "ox_alloc", [len]),
+      with {:ok, [ptr]} when is_integer(ptr) <- call_with_timeout(runner, "ox_alloc", [len]),
            mem_size <- Wasmex.Memory.size(runner.store, runner.memory),
            true <-
-             (is_integer(ptr) and is_integer(mem_size) and ptr > 0 and ptr + len <= mem_size) ||
+             (is_integer(mem_size) and ptr > 0 and ptr + len <= mem_size) ||
                {:error, :guest_alloc_out_of_bounds},
            :ok <- Wasmex.Memory.write_binary(runner.store, runner.memory, ptr, binary) do
         {:ok, ptr, len}
+      else
+        {:ok, other} -> {:error, {:invalid_alloc_return, other}}
+        err -> err
       end
     end
   end
@@ -501,7 +543,7 @@ defmodule OxRuntime.Wasm.Runner do
     _, _ -> :ok
   end
 
-  defp read_and_decode_output(%__MODULE__{} = runner, [packed]) do
+  defp read_and_decode_output(%__MODULE__{} = runner, [packed]) when is_integer(packed) do
     u64 = packed &&& 0xFFFFFFFFFFFFFFFF
     out_ptr = bsr(u64, 32) &&& 0xFFFFFFFF
     out_len = u64 &&& 0xFFFFFFFF
@@ -531,6 +573,8 @@ defmodule OxRuntime.Wasm.Runner do
         end
     end
   end
+
+  defp read_and_decode_output(_runner, other), do: {:error, {:invalid_guest_return, other}}
 
   defp call_with_timeout(%__MODULE__{pid: pid, timeout_ms: timeout_ms}, func, args) do
     case Wasmex.call_function(pid, func, args, timeout_ms) do
