@@ -44,6 +44,8 @@ struct InitConfig {
     enable_tools: bool,
     #[serde(default)]
     enabled_tools: Option<Vec<String>>,
+    #[serde(default)]
+    greeting: Option<String>,
     #[serde(default = "default_max_tool_rounds")]
     max_tool_rounds: u32,
 }
@@ -240,6 +242,20 @@ fn tool_definitions() -> Value {
                     "required": ["to", "text"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "update_purpose",
+                "description": "Persist a refined system prompt / purpose into this agent's durable checkpointed state so it stays active across future turns and hibernation.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "system_prompt": { "type": "string", "description": "Updated durable system prompt describing this agent's purpose and boundaries" }
+                    },
+                    "required": ["system_prompt"]
+                }
+            }
         }
     ])
 }
@@ -306,6 +322,7 @@ pub extern "C" fn ox_init(ptr: i32, len: i32) -> i64 {
             provider: None,
             enable_tools: false,
             enabled_tools: None,
+            greeting: None,
             max_tool_rounds: default_max_tool_rounds(),
         }
     } else {
@@ -314,6 +331,28 @@ pub extern "C" fn ox_init(ptr: i32, len: i32) -> i64 {
             Err(e) => return err_json(&format!("invalid init config: {e}")),
         }
     };
+
+    let owner_clone = cfg.owner.clone();
+    let mut effects = Vec::new();
+    let mut messages = Vec::new();
+
+    if let Some(greeting) = cfg.greeting {
+        if !greeting.trim().is_empty() {
+            messages.push(json!({
+                "role": "assistant",
+                "content": greeting.clone()
+            }));
+            effects.push(json!({
+                "effect_id": "eff_init_greeting",
+                "kind": "send_message",
+                "input": {
+                    "to": owner_clone,
+                    "kind": "chat.message",
+                    "body": { "text": greeting }
+                }
+            }));
+        }
+    }
 
     let state = State {
         schema_version: SCHEMA_VERSION,
@@ -327,11 +366,11 @@ pub extern "C" fn ox_init(ptr: i32, len: i32) -> i64 {
         max_tool_rounds: cfg.max_tool_rounds,
         tool_round: 0,
         pending_tools: BTreeMap::new(),
-        messages: Vec::new(),
+        messages,
         pending_reply_to: None,
     };
 
-    ok_json(json!({ "state": state, "effects": [] }))
+    ok_json(json!({ "state": state, "effects": effects }))
 }
 
 fn trim_history(messages: &mut Vec<Value>) {
@@ -468,11 +507,28 @@ fn translate_tool_call(
                 }
             })
         }
+        "update_purpose" => {
+            let next_prompt = args
+                .get("system_prompt")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "update_purpose requires non-empty string 'system_prompt'".to_string())?;
+            state.system_prompt = next_prompt.to_string();
+            json!({
+                "effect_id": eff_id,
+                "kind": "emit_event",
+                "input": {
+                    "kind": "app.purpose_updated",
+                    "payload": { "system_prompt": state.system_prompt }
+                }
+            })
+        }
         other => return Err(format!("unknown tool: {other}")),
     };
 
-    // kv.put and send_message complete synchronously without an effect.result callback.
-    if name != "kv_put" && name != "send_agent_message" {
+    // kv.put, send_message, and update_purpose complete synchronously without an effect.result callback.
+    if name != "kv_put" && name != "send_agent_message" && name != "update_purpose" {
         state.pending_tools.insert(eff_id, tc_id);
     } else {
         state.messages.push(json!({
@@ -503,6 +559,44 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
     };
 
     match event.kind.as_str() {
+        "purpose.update" => {
+            let next_prompt = event
+                .body
+                .get("system_prompt")
+                .or_else(|| event.body.get("text"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .unwrap_or("");
+
+            if next_prompt.is_empty() {
+                return err_json("purpose.update requires non-empty system_prompt or text");
+            }
+
+            state.turn += 1;
+            state.system_prompt = next_prompt.to_string();
+            ok_json(json!({
+                "state": state,
+                "effects": [
+                    {
+                        "effect_id": format!("eff_purpose_ev_{}", state.turn),
+                        "kind": "emit_event",
+                        "input": {
+                            "kind": "app.purpose_updated",
+                            "payload": { "system_prompt": state.system_prompt }
+                        }
+                    },
+                    {
+                        "effect_id": format!("eff_purpose_ack_{}", state.turn),
+                        "kind": "send_message",
+                        "input": {
+                            "to": reply_to,
+                            "kind": "chat.message",
+                            "body": { "text": format!("Updated durable purpose/system prompt ({} chars).", state.system_prompt.len()) }
+                        }
+                    }
+                ]
+            }))
+        }
         "chat.message" | "actor.message" => {
             let text = event
                 .body

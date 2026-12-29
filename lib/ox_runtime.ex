@@ -4,7 +4,7 @@ defmodule OxRuntime do
   long-lived, sandboxed, machine-agnostic LLM agents.
   """
 
-  alias OxRuntime.{AgentServer, ArtifactCache, EventBus, ID, Store}
+  alias OxRuntime.{AgentServer, ArtifactCache, EventBus, ID, Presets, Store}
 
   @spec put_artifact(binary()) :: {:ok, String.t()} | {:error, term()}
   def put_artifact(wasm_bytes) when is_binary(wasm_bytes) do
@@ -145,6 +145,44 @@ defmodule OxRuntime do
       AgentServer.resolve_approval(agent_id, effect_id, decision, from)
     end
   end
+
+  @doc """
+  Creates a named agent from a high-level preset + prompt payload using the
+  built-in `chat_agent.wasm` template (no manual WASM upload required).
+  Rejects duplicate active agent names so name lookup remains unambiguous.
+  """
+  @spec create_agent(map()) ::
+          {:ok, %{agent_id: String.t(), name: String.t(), spec: map()}} | {:error, term()}
+  def create_agent(params) when is_map(params) do
+    with {:ok, {spec, init_config}} <- Presets.build(params),
+         :ok <- ensure_name_available(spec["name"]),
+         {:ok, agent_id} <- spawn_agent(spec, init_config) do
+      {:ok, %{agent_id: agent_id, name: spec["name"], spec: spec}}
+    end
+  end
+
+  defp ensure_name_available(name) when is_binary(name) do
+    case Store.get_agent_by_name(name) do
+      {:ok, %{status: status}} when status != "terminated" ->
+        {:error, :name_already_in_use}
+
+      _ ->
+        :ok
+    end
+  end
+
+  @doc """
+  Resolves either an exact `agent_id` (`agt_...`) or a human-friendly agent name.
+  """
+  @spec resolve_agent(String.t()) :: {:ok, map()} | {:error, :not_found}
+  def resolve_agent(id_or_name) when is_binary(id_or_name) do
+    case Store.get_agent(id_or_name) do
+      {:ok, agent} -> {:ok, agent}
+      {:error, :not_found} -> Store.get_agent_by_name(id_or_name)
+    end
+  end
+
+  def resolve_agent(_), do: {:error, :not_found}
 
   @spec get_agent(String.t()) :: {:ok, map()} | {:error, :not_found}
   def get_agent(agent_id), do: Store.get_agent(agent_id)

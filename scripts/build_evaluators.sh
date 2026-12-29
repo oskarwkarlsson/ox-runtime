@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# Builds the local WebAssembly evaluator modules into priv/evaluators/:
+# Builds the local WebAssembly evaluator and guest template modules into priv/:
 #   - priv/evaluators/eval_js.wasm  (zero-import ES2023 JavaScript via boa_engine)
 #   - priv/evaluators/ftlc.wasm     (self-hosted FTLC C23/C++23 -> wasm32-wasi compiler)
+#   - priv/guests/chat_agent.wasm   (built-in conversational + tool-calling guest)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="$ROOT/priv/evaluators"
+GUEST_DIR="$ROOT/priv/guests"
 FTLC_VERSION="${FTLC_VERSION:-0.5.4}"
-mkdir -p "$OUT_DIR"
+mkdir -p "$OUT_DIR" "$GUEST_DIR"
+
+echo "==> Building chat_agent.wasm (Rust -> wasm32-unknown-unknown)..."
+(cd "$ROOT/guests/chat_agent" && cargo build --release --target wasm32-unknown-unknown)
+cp "$ROOT/guests/chat_agent/target/wasm32-unknown-unknown/release/chat_agent.wasm" "$GUEST_DIR/chat_agent.wasm"
 
 echo "==> Building eval_js.wasm (Rust -> wasm32-unknown-unknown)..."
 (cd "$ROOT/guests/eval_js" && cargo build --release --target wasm32-unknown-unknown)
@@ -52,4 +58,4 @@ build/mkimage-wasm32-wasi build/gen/wasm32-wasi/libimage.bin build/gen/wasm32-wa
 ./build/cross-wasm32-wasi -std=c++23 -O3 -Wall -Wextra -Wno-unused-parameter -DFTL_ARCH_WASM32 -DFTL_OS_WASI -Isrc -Ibuild/gen/wasm32-wasi src/unity.cpp -o build/wasm32-wasi/ftlc.wasm
 
 cp build/wasm32-wasi/ftlc.wasm "$OUT_DIR/ftlc.wasm"
-ls -lh "$OUT_DIR/eval_js.wasm" "$OUT_DIR/ftlc.wasm"
+ls -lh "$GUEST_DIR/chat_agent.wasm" "$OUT_DIR/eval_js.wasm" "$OUT_DIR/ftlc.wasm"

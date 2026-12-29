@@ -62,52 +62,64 @@ If you need `ox_runtime remote` (distributed Erlang), switch `RELEASE_DISTRIBUTI
 
 ## Interacting with the Pod (Authenticated HTTP/WS Gateway & Local UDS)
 
-### 1. Authenticated HTTP/REST + WebSocket Gateway (`:4000`, `/v0/...`)
+### 1. Creating & Chatting with Agents from Your Terminal (Remote HTTP/REST + WebSocket `:4000`)
 
-The gateway is **fail-closed**: unless `OX_RUNTIME_API_TOKEN` or `OX_RUNTIME_API_TOKENS` (`{"token":"operator:alice"}`) is configured, every route returns `401 Unauthorized`. Health probes stay isolated on `:8080`. Terminate TLS at your Ingress / Gateway API / service mesh (or use `kubectl port-forward` for local operator access):
+The gateway is **fail-closed**: unless `OX_RUNTIME_API_TOKEN` or `OX_RUNTIME_API_TOKENS` (`{"token":"operator:alice"}`) is configured, every route returns `401 Unauthorized`. Health probes stay isolated on `:8080`. Terminate TLS at your Ingress / Gateway API / service mesh (or use `kubectl port-forward` for local operator access).
+
+Built-in `chat_agent.wasm` is baked into `/app/priv/guests/chat_agent.wasm`, so users can create named agents directly from a preset without uploading `.wasm`:
 
 ```bash
 kubectl port-forward svc/ox-runtime 4000:4000 &
-export OX_TOKEN="<your OX_RUNTIME_API_TOKEN>"
+export OX_RUNTIME_API_URL="http://127.0.0.1:4000"
+export OX_RUNTIME_API_TOKEN="<your OX_RUNTIME_API_TOKEN>"
 
-# Upload a WASM guest (or compile C++23 ox-step-v0 source directly via POST /v0/artifacts/compile!)
-SHA=$(curl -sS -X POST http://127.0.0.1:4000/v0/artifacts \
-  -H "Authorization: Bearer $OX_TOKEN" \
+# Interactive create wizard (name, preset, initial prompt) -> opens live WebSocket chat:
+mix ox.new
+
+# Or create the Root Architect setup agent directly and chat to design & spawn child agents:
+mix ox.new --name architect --preset architect
+
+# Re-attach later by human-friendly name (inside chat: /agents, /switch <name>, /prompt <text>, /approve):
+mix ox.chat architect
+```
+
+You can also create named agents or upload/compile custom WASM actors directly over REST:
+
+```bash
+# High-level named agent creation (no .wasm upload needed):
+curl -sS -X POST "$OX_RUNTIME_API_URL/v0/agents" \
+  -H "Authorization: Bearer $OX_RUNTIME_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"billing-analyst","preset":"analyst","prompt":"Analyze AWS billing exports using JS/C++23."}'
+
+# Message, inspect, or stream any agent by name or ID:
+curl -sS -X POST "$OX_RUNTIME_API_URL/v0/agents/billing-analyst/messages" \
+  -H "Authorization: Bearer $OX_RUNTIME_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"text":"Compute 17! using C++23 in WASM"}'
+
+# Or upload a custom WASM guest / compile C++23 ox-step-v0 source via POST /v0/artifacts/compile:
+SHA=$(curl -sS -X POST "$OX_RUNTIME_API_URL/v0/artifacts" \
+  -H "Authorization: Bearer $OX_RUNTIME_API_TOKEN" \
   -H "Content-Type: application/wasm" \
   --data-binary @guests/chat_agent/target/wasm32-unknown-unknown/release/chat_agent.wasm \
   | jq -r .sha256)
-
-# Spawn an agent (capabilities are clamped by host Policy)
-AGENT=$(curl -sS -X POST http://127.0.0.1:4000/v0/agents \
-  -H "Authorization: Bearer $OX_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d "{\"spec\":{\"name\":\"analyst\",\"artifact\":{\"sha256\":\"$SHA\",\"abi\":\"ox-step-v0\",\"version\":\"0.1.0\"},\"capabilities\":{\"actor.send\":{\"allow\":[\"operator:*\"]},\"llm.invoke\":{\"providers\":[\"litellm\"],\"models\":[\"*\"]},\"code.eval\":{\"allow_runtimes\":[\"js\",\"cpp\"]}}},\"init\":{\"owner\":\"operator:api\",\"provider\":\"litellm\",\"enable_tools\":true}}" \
-  | jq -r .agent_id)
-
-# Stream live events + send chat/approvals over WebSocket (Authorization: Bearer or Sec-WebSocket-Protocol: ox-v0, bearer.<token>)
-#   ws://127.0.0.1:4000/v0/agents/$AGENT/ws?since_seq=0
-# Or send via REST:
-curl -sS -X POST "http://127.0.0.1:4000/v0/agents/$AGENT/messages" \
-  -H "Authorization: Bearer $OX_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"text":"Compute 17! using C++23 in WASM"}'
 ```
 
 ### 2. Local Unix Socket via `kubectl exec`
 
-You can also interact directly over the pod's local Unix socket (`/data/runtime.sock`, mode `0600`) using `OxRuntime.CLI`:
+You can also run the wizard, chat, or inspect agents directly over the pod's local Unix socket (`/data/runtime.sock`, mode `0600`) using `OxRuntime.CLI`:
 
 ```bash
-# List agents
-kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["list"])'
+# Create a named agent interactively (or with flags) and attach chat:
+kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["new"])'
+kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["chat", "architect"])'
 
-# Upload a WASM guest and spawn it with a full capabilities spec + init config
+# List agents, inspect events, or upload/spawn custom WASM specs:
+kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["list"])'
+kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["events", "architect", "--since", "0"])'
 kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["upload", "/tmp/chat_agent.wasm"])'
 kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["spawn", "--spec", "/tmp/spec.json", "--init", "/tmp/init.json"])'
-
-# Attach interactive messaging-first terminal chat (or inspect durable events)
-kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["chat", "agt_..."])'
-kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["events", "agt_...", "--since", "0"])'
 ```
 
 If you have enabled distributed Erlang (`RELEASE_DISTRIBUTION=sname` and `RELEASE_COOKIE`), you can also attach a remote Erlang shell:

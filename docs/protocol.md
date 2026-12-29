@@ -12,8 +12,8 @@ Addresses are URI-like strings resolved by `OxRuntime.Registry`:
 
 ## 2. Wire Transport
 
-- **Local default:** Unix Domain Socket (`~/.ox-runtime/runtime.sock`, mode `0600`) carrying **newline-delimited JSON (NDJSON)** frames. Trivially inspectable, language-agnostic, and fast for a thin terminal chat CLI.
-- **Remote / clustered (later):** WebSocket (JSON or MessagePack) carrying the exact same frame schemas, gated by token/mTLS auth.
+- **Local default:** Unix Domain Socket (`~/.ox-runtime/runtime.sock`, mode `0600`) carrying **newline-delimited JSON (NDJSON)** frames.
+- **Remote gateway:** Authenticated HTTP/REST (`/v0/...`) and RFC 6455 WebSocket (`/v0/ws` and `/v0/agents/:id_or_name/ws`) carrying the exact same JSON frame schemas, gated by fail-closed bearer tokens (`Authorization: Bearer` or `Sec-WebSocket-Protocol: ox-v0, bearer.<token>`). Both REST and WS/UDS endpoints resolve agents by exact `agt_<ulid>` ID or case-insensitive human-friendly name.
 
 All frames include `"v": 0` for protocol versioning.
 
@@ -39,6 +39,7 @@ All frames include `"v": 0` for protocol versioning.
 Standard `kind` values:
 
 - `chat.message` — human or agent conversational turn.
+- `purpose.update` — update an agent's durable `system_prompt` in checkpointed state (emits `app.purpose_updated`).
 - `actor.message` — structured payload between agents.
 - `timer.fired` — delivered by `OxRuntime.TimerWheel`.
 - `effect.result` — completion or failure of an effect requested by a prior step.
@@ -129,18 +130,20 @@ Initial v0 effect kinds:
 - `http.request` — allowlisted HTTP egress (optional; denied unless granted in manifest).
 - `actor.spawn` — spawn a child actor with attenuated capabilities (optional; denied unless granted).
 
-## 4. Operator Terminal Chat Flow
+## 4. Operator Terminal Chat & Agent Creation Flow
 
-The terminal chat CLI (e.g., `ox chat <agent_id>`) is intentionally tiny and stateless:
+The terminal CLI (`mix ox.new`, `mix ox.chat <name-or-id>`, and `OxRuntime.CLI`) is thin, stateless, and works identically over local UDS (`--socket`) or a remote Kubernetes pod WebSocket (`--url` + `--token`):
 
-1. Connects to `~/.ox-runtime/runtime.sock`.
-2. Sends `subscribe` with `agent_id` and optional `since_seq` (defaults to tailing the last N persisted events for immediate context).
-3. Prints status changes (`[woken]`, `[calling llm]`, `[waiting approval]`, `[hibernated]`), streams `stream.delta` tokens live, and renders finalized `chat.message` replies.
+1. `mix ox.new` prompts for name, capability preset (`architect`, `analyst`, `chat`, `researcher`, `aws-operator`), optional allowlists, and initial prompt/purpose, sends `agent.create` (backed by built-in `chat_agent.wasm`), and attaches live chat from `since_seq: 0` (displaying the agent's initial greeting).
+2. `mix ox.chat <name-or-id>` connects and sends `subscribe` with `agent_id` (name or ID) and `since_seq`.
+3. Renders streamed `stream.delta` tokens live, compact tool/code/spawn summaries, `app.purpose_updated`, and inline `approval.requested` cards.
 4. When the operator presses Enter:
    - Normal text → sends `message` (`kind: "chat.message"`, `delivery: "queue"`).
-   - Interrupt command (e.g., `/steer <text>` or `Ctrl+C` during stream) → sends `message` with `delivery: "interrupt"` or `control.cancel`.
-   - Approval prompt → displays the gated effect summary and sends `approval.decision` (`allow_once` / `deny`).
-   - Lifecycle shortcuts → `/pause`, `/resume`, `/status`, `/stop`, `/usage`, `/quit` (detach only—does **not** kill the agent!).
+   - `/agents` & `/switch <name-or-id>` → list all agents and switch the active live subscription (e.g., jumping straight from `architect` to a newly spawned child agent).
+   - `/prompt <text>` → sends `message` (`kind: "purpose.update"`) to persist an updated durable system prompt across hibernation.
+   - `/steer <text>` → sends `message` with `delivery: "interrupt"` (cancels active LLM stream).
+   - `/approve [eff_id]` / `/deny [eff_id]` → resolves gated capability requests (defaults to the latest pending approval when `eff_id` is omitted).
+   - Lifecycle shortcuts → `/pause`, `/resume`, `/hibernate`, `/status`, `/stop`, `/help`, `/quit` (detach only—does **not** kill the agent!).
 
 ### Key UX Consequence
 
@@ -150,7 +153,8 @@ Closing the terminal detaches the subscriber—**the agent keeps living, process
 
 In addition to messaging/subscribing, transport clients can issue lightweight RPC requests:
 
-- `agent.spawn` — register spec, instantiate artifact, emit `lifecycle.started`.
+- `agent.create` — create a named agent from a built-in preset (`architect`, `analyst`, `chat`, `researcher`, `aws-operator`) and prompt without manually uploading `.wasm`.
+- `agent.spawn` — register a low-level manifest spec, instantiate artifact, emit `lifecycle.started`.
 - `agent.get` / `agent.list` — inspect lifecycle state, current artifact version, usage, and pending approvals.
 - `agent.upgrade` — trigger `migrate()` to a new artifact SHA-256.
 - `artifact.put` — upload/register a content-addressed `.wasm` artifact.

@@ -5,24 +5,27 @@ defmodule OxRuntime.CLI do
 
   Usage:
 
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["new"])'
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["new", "--name", "architect", "--preset", "architect", "--no-chat"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["list"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["upload", "/path/to/agent.wasm"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["spawn", "--spec", "/path/to/spec.json", "--init", "/path/to/init.json"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["spawn", "<sha256>", "<name>"])'
-      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["status", "<agent_id>"])'
-      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["events", "<agent_id>", "--since", "0"])'
-      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["send", "<agent_id>", "hello"])'
-      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["chat", "<agent_id>"])'
-      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["approve", "<agent_id>", "<effect_id>"])'
-      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["deny", "<agent_id>", "<effect_id>"])'
-      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["stop", "<agent_id>"])'
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["status", "<name-or-id>"])'
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["events", "<name-or-id>", "--since", "0"])'
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["send", "<name-or-id>", "hello"])'
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["chat", "<name-or-id>"])'
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["approve", "<name-or-id>", "<effect_id>"])'
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["deny", "<name-or-id>", "<effect_id>"])'
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["stop", "<name-or-id>"])'
 
   Connects to `OX_RUNTIME_SOCKET_PATH` or `/data/runtime.sock` by default.
   Override per invocation with `--socket /path/to/runtime.sock`, or talk to a
-  remote HTTP/HTTPS gateway via `--url https://... --token <bearer>` (or
-  `OX_RUNTIME_API_URL` + `OX_RUNTIME_API_TOKEN`).
+  remote HTTP/HTTPS + WebSocket gateway via `--url https://... --token <bearer>`
+  (or `OX_RUNTIME_API_URL` + `OX_RUNTIME_API_TOKEN`).
   """
 
+  alias OxRuntime.TerminalChat
   alias OxRuntime.Transport.Client
 
   @default_socket "/data/runtime.sock"
@@ -39,7 +42,18 @@ defmodule OxRuntime.CLI do
           spec: :string,
           init: :string,
           sha256: :string,
-          since: :integer
+          since: :integer,
+          name: :string,
+          preset: :string,
+          prompt: :string,
+          model: :string,
+          provider: :string,
+          greeting: :string,
+          allow_hosts: :string,
+          allow_services: :string,
+          allow_regions: :string,
+          no_approval: :boolean,
+          no_chat: :boolean
         ]
       )
 
@@ -62,6 +76,9 @@ defmodule OxRuntime.CLI do
     from_addr = opts[:from] || "operator:cli"
 
     case args do
+      ["new"] ->
+        TerminalChat.wizard(Keyword.merge(opts, socket: socket_path, from: from_addr))
+
       ["list"] ->
         with_socket(socket_path, fn sock ->
           case Client.request(sock, %{"type" => "agent.list"}) do
@@ -147,9 +164,8 @@ defmodule OxRuntime.CLI do
           end
         end)
 
-      ["chat", agent_id] ->
-        since_seq = Keyword.get(opts, :since, 0)
-        run_chat(socket_path, agent_id, since_seq, from_addr)
+      ["chat", target] ->
+        TerminalChat.attach(target, Keyword.merge(opts, socket: socket_path, from: from_addr))
 
       ["send", agent_id | text_parts] when text_parts != [] ->
         text = Enum.join(text_parts, " ")
@@ -256,171 +272,6 @@ defmodule OxRuntime.CLI do
     end
   end
 
-  defp run_chat(socket_path, agent_id, since_seq, from_addr) do
-    with_socket(socket_path, fn sock ->
-      case Client.request(sock, %{
-             "type" => "subscribe",
-             "agent_id" => agent_id,
-             "since_seq" => since_seq
-           }) do
-        {:ok, %{"ok" => true} = sub} ->
-          IO.puts(
-            "Attached to #{agent_id} as #{from_addr} (replayed #{sub["replayed"] || 0} events). Type /quit to detach."
-          )
-
-          reader_pid = spawn_link(fn -> chat_input_loop(sock, agent_id, from_addr) end)
-          chat_render_loop(sock, reader_pid, %{streamed: false})
-          :ok
-
-        other ->
-          report_error("chat", other)
-      end
-    end)
-  end
-
-  defp chat_render_loop(sock, reader_pid, ui) do
-    case Client.recv_frame(sock, :infinity) do
-      {:ok, %{"type" => "event"} = ev} ->
-        chat_render_loop(sock, reader_pid, render_chat_event(ev, ui))
-
-      {:ok, %{"type" => "reply", "ok" => true} = reply} ->
-        if status = reply["status"], do: IO.puts("[status] #{status}")
-        if state = reply["state"], do: IO.puts("[state] #{Jason.encode!(state)}")
-        chat_render_loop(sock, reader_pid, ui)
-
-      {:ok, %{"type" => "reply", "ok" => false, "error" => err}} ->
-        IO.puts("[error] #{err}")
-        chat_render_loop(sock, reader_pid, ui)
-
-      {:ok, _other} ->
-        chat_render_loop(sock, reader_pid, ui)
-
-      {:error, _reason} ->
-        Process.exit(reader_pid, :normal)
-        IO.puts("\nDisconnected.")
-    end
-  end
-
-  defp render_chat_event(%{"kind" => "stream.delta", "payload" => %{"delta" => delta}}, ui) do
-    IO.write(delta)
-    %{ui | streamed: true}
-  end
-
-  defp render_chat_event(%{"kind" => "stream.end"}, ui) do
-    if ui.streamed, do: IO.puts("")
-    ui
-  end
-
-  defp render_chat_event(%{"kind" => "approval.requested", "seq" => seq, "payload" => p}, ui) do
-    IO.puts(
-      "\n[##{seq} approval.requested] effect=#{p["effect_id"]} kind=#{p["kind"]} input=#{Jason.encode!(p["input"])}"
-    )
-
-    IO.puts("  -> type /approve #{p["effect_id"]} or /deny #{p["effect_id"]}")
-    ui
-  end
-
-  defp render_chat_event(%{"kind" => "chat.message", "seq" => seq, "payload" => payload}, ui) do
-    if ui.streamed do
-      %{ui | streamed: false}
-    else
-      text = get_in(payload, ["body", "text"]) || payload["text"] || Jason.encode!(payload)
-      IO.puts("[##{seq} agent] #{text}")
-      ui
-    end
-  end
-
-  defp render_chat_event(
-         %{"kind" => "message.received", "payload" => %{"kind" => "effect.result"}},
-         ui
-       ),
-       do: ui
-
-  defp render_chat_event(%{"kind" => "message.received"}, ui), do: %{ui | streamed: false}
-  defp render_chat_event(%{"kind" => "usage.recorded"}, ui), do: ui
-
-  defp render_chat_event(%{"kind" => kind, "seq" => seq, "payload" => payload}, ui) do
-    IO.puts("[##{seq} #{kind}] #{Jason.encode!(payload)}")
-    ui
-  end
-
-  defp chat_input_loop(sock, agent_id, from_addr) do
-    case IO.gets("you> ") do
-      :eof ->
-        Client.close(sock)
-
-      line when is_binary(line) ->
-        trimmed = String.trim(line)
-
-        cond do
-          trimmed == "/quit" ->
-            Client.close(sock)
-
-          trimmed == "/status" ->
-            _ = Client.send_frame(sock, %{"type" => "agent.status", "agent_id" => agent_id})
-            chat_input_loop(sock, agent_id, from_addr)
-
-          trimmed == "/stop" ->
-            _ = Client.send_frame(sock, %{"type" => "agent.stop", "agent_id" => agent_id})
-            chat_input_loop(sock, agent_id, from_addr)
-
-          String.starts_with?(trimmed, "/approve ") ->
-            eff_id = trimmed |> String.trim_leading("/approve ") |> String.trim()
-
-            _ =
-              Client.send_frame(sock, %{
-                "type" => "approval.decision",
-                "agent_id" => agent_id,
-                "effect_id" => eff_id,
-                "decision" => "allow_once",
-                "from" => from_addr
-              })
-
-            chat_input_loop(sock, agent_id, from_addr)
-
-          String.starts_with?(trimmed, "/deny ") ->
-            eff_id = trimmed |> String.trim_leading("/deny ") |> String.trim()
-
-            _ =
-              Client.send_frame(sock, %{
-                "type" => "approval.decision",
-                "agent_id" => agent_id,
-                "effect_id" => eff_id,
-                "decision" => "deny",
-                "from" => from_addr
-              })
-
-            chat_input_loop(sock, agent_id, from_addr)
-
-          String.starts_with?(trimmed, "/steer ") ->
-            text = trimmed |> String.trim_leading("/steer ") |> String.trim()
-            send_chat_frame(sock, agent_id, from_addr, text, "interrupt")
-            chat_input_loop(sock, agent_id, from_addr)
-
-          trimmed == "" ->
-            chat_input_loop(sock, agent_id, from_addr)
-
-          true ->
-            send_chat_frame(sock, agent_id, from_addr, trimmed, "queue")
-            chat_input_loop(sock, agent_id, from_addr)
-        end
-    end
-  end
-
-  defp send_chat_frame(sock, agent_id, from_addr, text, delivery) do
-    _ =
-      Client.send_frame(sock, %{
-        "type" => "message",
-        "id" => OxRuntime.ID.generate("msg"),
-        "from" => from_addr,
-        "to" => agent_id,
-        "kind" => "chat.message",
-        "delivery" => delivery,
-        "body" => %{"text" => text},
-        "ts_ms" => System.system_time(:millisecond)
-      })
-  end
-
   defp default_socket_path do
     case System.get_env("OX_RUNTIME_DATA_DIR") do
       dir when is_binary(dir) and dir != "" -> Path.join(dir, "runtime.sock")
@@ -494,32 +345,39 @@ defmodule OxRuntime.CLI do
   defp usage do
     """
     Usage: OxRuntime.CLI.main(args)
+      new [--name NAME] [--preset architect|analyst|chat|researcher|aws-operator] [--prompt TEXT] [--no-chat]
       list
       upload <wasm_path>
       spawn --spec <spec.json> [--init <init.json>] [--sha256 <sha256>]
       spawn <sha256> <name>
-      status <agent_id>
-      events <agent_id> [--since <seq>]
-      send <agent_id> <text>
-      chat <agent_id> [--since <seq>]   (local UDS only; use /v0/agents/<id>/ws remotely)
-      approve <agent_id> <effect_id>
-      deny <agent_id> <effect_id>
-      stop <agent_id>
+      status <name-or-id>
+      events <name-or-id> [--since <seq>]
+      send <name-or-id> <text>
+      chat <name-or-id> [--since <seq>]   (works over both local UDS and remote --url WebSocket)
+      approve <name-or-id> <effect_id>
+      deny <name-or-id> <effect_id>
+      stop <name-or-id>
     Options:
-      --socket PATH   (default: $OX_RUNTIME_SOCKET_PATH or #{@default_socket})
-      --url URL       talk to remote HTTP/HTTPS gateway (or $OX_RUNTIME_API_URL)
-      --token TOKEN   bearer token for --url (or $OX_RUNTIME_API_TOKEN)
-      --from ADDR     (default: operator:cli, local UDS only)
+      --socket PATH       (default: $OX_RUNTIME_SOCKET_PATH or #{@default_socket})
+      --url URL           talk to remote HTTP/HTTPS + WebSocket gateway (or $OX_RUNTIME_API_URL)
+      --token TOKEN       bearer token for --url (or $OX_RUNTIME_API_TOKEN)
+      --from ADDR         (default: operator:cli, local UDS only)
     """
   end
 
-  # -- Remote HTTP/HTTPS gateway mode --
+  # -- Remote HTTP/HTTPS + WebSocket gateway mode --
 
   defp run_http(base_url, token, args, opts) do
     {:ok, _} = Application.ensure_all_started(:inets)
     {:ok, _} = Application.ensure_all_started(:ssl)
 
     case args do
+      ["new"] ->
+        TerminalChat.wizard(Keyword.merge(opts, url: base_url, token: token))
+
+      ["chat", target] ->
+        TerminalChat.attach(target, Keyword.merge(opts, url: base_url, token: token))
+
       ["list"] ->
         case http_json(:get, "#{base_url}/v0/agents", token, nil) do
           {:ok, %{"ok" => true, "agents" => agents}} ->

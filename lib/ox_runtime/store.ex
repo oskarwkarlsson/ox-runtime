@@ -88,6 +88,9 @@ defmodule OxRuntime.Store do
   def get_agent(agent_id, server \\ __MODULE__),
     do: GenServer.call(server, {:get_agent, agent_id})
 
+  def get_agent_by_name(name, server \\ __MODULE__),
+    do: GenServer.call(server, {:get_agent_by_name, name})
+
   @impl OxRuntime.StoreBehaviour
   def list_agents(server \\ __MODULE__), do: GenServer.call(server, :list_agents)
 
@@ -244,6 +247,24 @@ defmodule OxRuntime.Store do
 
     reply =
       case query_all(conn, sql, [agent_id]) do
+        [row] -> {:ok, row_to_agent(row)}
+        [] -> {:error, :not_found}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:get_agent_by_name, name}, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT agent_id, name, spec_json, status, artifact_sha256, artifact_version, last_seq, created_at_ms, updated_at_ms
+    FROM agents
+    WHERE LOWER(name) = LOWER(?1)
+    ORDER BY CASE WHEN status != 'terminated' THEN 0 ELSE 1 END ASC, created_at_ms DESC
+    LIMIT 1
+    """
+
+    reply =
+      case query_all(conn, sql, [name]) do
         [row] -> {:ok, row_to_agent(row)}
         [] -> {:error, :not_found}
       end

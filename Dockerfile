@@ -7,6 +7,10 @@ WORKDIR /src/guests/eval_js
 COPY guests/eval_js ./
 RUN cargo build --release --target wasm32-unknown-unknown
 
+WORKDIR /src/guests/chat_agent
+COPY guests/chat_agent ./
+RUN cargo build --release --target wasm32-unknown-unknown
+
 # --- Self-hosted FTLC WASM compiler stage (ftlc.wasm: C23/C++23 -> wasm32-wasi) ---
 FROM debian:bookworm-20250317-slim AS ftlc-builder
 
@@ -78,6 +82,7 @@ ENV LANG=C.UTF-8 \
 WORKDIR /app
 COPY --from=builder --chown=1000:1000 /app/_build/prod/rel/ox_runtime ./
 COPY --from=wasm-builder --chown=1000:1000 /src/guests/eval_js/target/wasm32-unknown-unknown/release/eval_js.wasm /app/priv/evaluators/eval_js.wasm
+COPY --from=wasm-builder --chown=1000:1000 /src/guests/chat_agent/target/wasm32-unknown-unknown/release/chat_agent.wasm /app/priv/guests/chat_agent.wasm
 COPY --from=ftlc-builder --chown=1000:1000 /src/ftlc/build/wasm32-wasi/ftlc.wasm /app/priv/evaluators/ftlc.wasm
 
 USER 1000:1000

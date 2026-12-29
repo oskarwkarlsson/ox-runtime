@@ -142,6 +142,21 @@ defmodule OxRuntime.Gateway.Socket do
     {[reply], state}
   end
 
+  defp handle_frame(%{"type" => "agent.create"} = frame, state) do
+    params = Map.put_new(frame, "owner", state.principal)
+
+    reply =
+      case OxRuntime.create_agent(params) do
+        {:ok, %{agent_id: agent_id, name: name}} ->
+          reply_ok(frame, %{"agent_id" => agent_id, "name" => name})
+
+        {:error, reason} ->
+          reply_err(frame, inspect(reason))
+      end
+
+    {[reply], state}
+  end
+
   defp handle_frame(%{"type" => "agent.spawn", "spec" => spec} = frame, state)
        when is_map(spec) do
     init_config = Map.get(frame, "init", %{})
@@ -160,10 +175,10 @@ defmodule OxRuntime.Gateway.Socket do
     {[reply_ok(frame, %{"agents" => agents})], state}
   end
 
-  defp handle_frame(%{"type" => "agent.get", "agent_id" => agent_id} = frame, state)
-       when is_binary(agent_id) do
+  defp handle_frame(%{"type" => "agent.get", "agent_id" => id_or_name} = frame, state)
+       when is_binary(id_or_name) do
     reply =
-      case Store.get_agent(agent_id) do
+      case OxRuntime.resolve_agent(id_or_name) do
         {:ok, agent} -> reply_ok(frame, %{"agent" => serialize_agent(agent)})
         {:error, :not_found} -> reply_err(frame, "not_found")
       end
@@ -171,8 +186,8 @@ defmodule OxRuntime.Gateway.Socket do
     {[reply], state}
   end
 
-  defp handle_frame(%{"type" => "agent.events", "agent_id" => agent_id} = frame, state)
-       when is_binary(agent_id) do
+  defp handle_frame(%{"type" => "agent.events", "agent_id" => id_or_name} = frame, state)
+       when is_binary(id_or_name) do
     since_seq =
       case Map.get(frame, "since_seq", 0) do
         n when is_integer(n) and n >= 0 -> n
@@ -185,72 +200,94 @@ defmodule OxRuntime.Gateway.Socket do
         _ -> 1_000
       end
 
-    events = Store.list_events_limited(agent_id, since_seq, limit)
-    {[reply_ok(frame, %{"agent_id" => agent_id, "events" => events})], state}
-  end
-
-  defp handle_frame(%{"type" => "agent.status", "agent_id" => agent_id} = frame, state)
-       when is_binary(agent_id) do
     reply =
-      case OxRuntime.agent_status(agent_id) do
-        {:ok, status} ->
-          reply_ok(frame, %{
-            "agent_id" => status.agent_id,
-            "status" => status.status,
-            "artifact_sha256" => status.artifact_sha256,
-            "artifact_version" => status.artifact_version,
-            "seq" => status.seq,
-            "state" => status.state,
-            "pending_approvals" => status.pending_approvals,
-            "in_flight_effects" => status.in_flight_effects,
-            "spent_usd" => status.spent_usd
-          })
+      case OxRuntime.resolve_agent(id_or_name) do
+        {:ok, %{agent_id: agent_id}} ->
+          events = Store.list_events_limited(agent_id, since_seq, limit)
+          reply_ok(frame, %{"agent_id" => agent_id, "events" => events})
 
-        {:error, reason} ->
-          reply_err(frame, inspect(reason))
+        {:error, :not_found} ->
+          reply_err(frame, "not_found")
       end
 
     {[reply], state}
   end
 
-  defp handle_frame(%{"type" => "agent.pause", "agent_id" => agent_id} = frame, state)
-       when is_binary(agent_id) do
+  defp handle_frame(%{"type" => "agent.status", "agent_id" => id_or_name} = frame, state)
+       when is_binary(id_or_name) do
     reply =
-      case OxRuntime.pause_agent(agent_id) do
-        :ok -> reply_ok(frame, %{"agent_id" => agent_id, "status" => "paused"})
+      with {:ok, %{agent_id: agent_id, name: name}} <- OxRuntime.resolve_agent(id_or_name),
+           {:ok, status} <- OxRuntime.agent_status(agent_id) do
+        reply_ok(frame, %{
+          "agent_id" => status.agent_id,
+          "name" => name,
+          "status" => status.status,
+          "artifact_sha256" => status.artifact_sha256,
+          "artifact_version" => status.artifact_version,
+          "seq" => status.seq,
+          "state" => status.state,
+          "pending_approvals" => status.pending_approvals,
+          "in_flight_effects" => status.in_flight_effects,
+          "spent_usd" => status.spent_usd
+        })
+      else
+        {:error, :not_found} -> reply_err(frame, "not_found")
         {:error, reason} -> reply_err(frame, inspect(reason))
       end
 
     {[reply], state}
   end
 
-  defp handle_frame(%{"type" => "agent.resume", "agent_id" => agent_id} = frame, state)
-       when is_binary(agent_id) do
+  defp handle_frame(%{"type" => "agent.pause", "agent_id" => id_or_name} = frame, state)
+       when is_binary(id_or_name) do
     reply =
-      case OxRuntime.resume_agent(agent_id) do
-        :ok -> reply_ok(frame, %{"agent_id" => agent_id, "status" => "idle"})
+      with {:ok, %{agent_id: agent_id}} <- OxRuntime.resolve_agent(id_or_name),
+           :ok <- OxRuntime.pause_agent(agent_id) do
+        reply_ok(frame, %{"agent_id" => agent_id, "status" => "paused"})
+      else
+        {:error, :not_found} -> reply_err(frame, "not_found")
         {:error, reason} -> reply_err(frame, inspect(reason))
       end
 
     {[reply], state}
   end
 
-  defp handle_frame(%{"type" => "agent.hibernate", "agent_id" => agent_id} = frame, state)
-       when is_binary(agent_id) do
+  defp handle_frame(%{"type" => "agent.resume", "agent_id" => id_or_name} = frame, state)
+       when is_binary(id_or_name) do
     reply =
-      case OxRuntime.hibernate_agent(agent_id) do
-        :ok -> reply_ok(frame, %{"agent_id" => agent_id, "status" => "hibernated"})
+      with {:ok, %{agent_id: agent_id}} <- OxRuntime.resolve_agent(id_or_name),
+           :ok <- OxRuntime.resume_agent(agent_id) do
+        reply_ok(frame, %{"agent_id" => agent_id, "status" => "idle"})
+      else
+        {:error, :not_found} -> reply_err(frame, "not_found")
         {:error, reason} -> reply_err(frame, inspect(reason))
       end
 
     {[reply], state}
   end
 
-  defp handle_frame(%{"type" => "agent.stop", "agent_id" => agent_id} = frame, state)
-       when is_binary(agent_id) do
+  defp handle_frame(%{"type" => "agent.hibernate", "agent_id" => id_or_name} = frame, state)
+       when is_binary(id_or_name) do
     reply =
-      case OxRuntime.stop_agent(agent_id) do
-        :ok -> reply_ok(frame, %{"agent_id" => agent_id, "status" => "terminated"})
+      with {:ok, %{agent_id: agent_id}} <- OxRuntime.resolve_agent(id_or_name),
+           :ok <- OxRuntime.hibernate_agent(agent_id) do
+        reply_ok(frame, %{"agent_id" => agent_id, "status" => "hibernated"})
+      else
+        {:error, :not_found} -> reply_err(frame, "not_found")
+        {:error, reason} -> reply_err(frame, inspect(reason))
+      end
+
+    {[reply], state}
+  end
+
+  defp handle_frame(%{"type" => "agent.stop", "agent_id" => id_or_name} = frame, state)
+       when is_binary(id_or_name) do
+    reply =
+      with {:ok, %{agent_id: agent_id}} <- OxRuntime.resolve_agent(id_or_name),
+           :ok <- OxRuntime.stop_agent(agent_id) do
+        reply_ok(frame, %{"agent_id" => agent_id, "status" => "terminated"})
+      else
+        {:error, :not_found} -> reply_err(frame, "not_found")
         {:error, reason} -> reply_err(frame, inspect(reason))
       end
 
@@ -260,45 +297,70 @@ defmodule OxRuntime.Gateway.Socket do
   defp handle_frame(
          %{
            "type" => "agent.upgrade",
-           "agent_id" => agent_id,
+           "agent_id" => id_or_name,
            "sha256" => sha256,
            "version" => version
          } = frame,
          state
        )
-       when is_binary(agent_id) and is_binary(sha256) and is_binary(version) do
+       when is_binary(id_or_name) and is_binary(sha256) and is_binary(version) do
     reply =
-      case OxRuntime.upgrade_agent(agent_id, sha256, version) do
-        :ok -> reply_ok(frame, %{"agent_id" => agent_id, "version" => version})
+      with {:ok, %{agent_id: agent_id}} <- OxRuntime.resolve_agent(id_or_name),
+           :ok <- OxRuntime.upgrade_agent(agent_id, sha256, version) do
+        reply_ok(frame, %{"agent_id" => agent_id, "version" => version})
+      else
+        {:error, :not_found} -> reply_err(frame, "not_found")
         {:error, reason} -> reply_err(frame, inspect(reason))
       end
 
     {[reply], state}
   end
 
-  defp handle_frame(%{"type" => "subscribe", "agent_id" => agent_id} = frame, state)
-       when is_binary(agent_id) do
+  defp handle_frame(%{"type" => "subscribe", "agent_id" => id_or_name} = frame, state)
+       when is_binary(id_or_name) do
     since_seq =
       case Map.get(frame, "since_seq", nil) do
         n when is_integer(n) and n >= 0 -> n
         _ -> nil
       end
 
-    {:ok, replay} =
-      if MapSet.member?(state.subscriptions, agent_id) do
-        events = if is_integer(since_seq), do: Store.list_events(agent_id, since_seq), else: []
-        {:ok, events}
-      else
-        EventBus.subscribe(agent_id, since_seq: since_seq)
-      end
+    case OxRuntime.resolve_agent(id_or_name) do
+      {:ok, %{agent_id: agent_id, name: name}} ->
+        {:ok, replay} =
+          if MapSet.member?(state.subscriptions, agent_id) do
+            events =
+              if is_integer(since_seq), do: Store.list_events(agent_id, since_seq), else: []
 
-    ack = reply_ok(frame, %{"agent_id" => agent_id, "replayed" => length(replay)})
-    replay_frames = Enum.map(replay, &encode_frame/1)
-    {[ack | replay_frames], %{state | subscriptions: MapSet.put(state.subscriptions, agent_id)}}
+            {:ok, events}
+          else
+            EventBus.subscribe(agent_id, since_seq: since_seq)
+          end
+
+        ack =
+          reply_ok(frame, %{
+            "agent_id" => agent_id,
+            "name" => name,
+            "replayed" => length(replay)
+          })
+
+        replay_frames = Enum.map(replay, &encode_frame/1)
+
+        {[ack | replay_frames],
+         %{state | subscriptions: MapSet.put(state.subscriptions, agent_id)}}
+
+      {:error, :not_found} ->
+        {[reply_err(frame, "not_found")], state}
+    end
   end
 
-  defp handle_frame(%{"type" => "unsubscribe", "agent_id" => agent_id} = frame, state)
-       when is_binary(agent_id) do
+  defp handle_frame(%{"type" => "unsubscribe", "agent_id" => id_or_name} = frame, state)
+       when is_binary(id_or_name) do
+    agent_id =
+      case OxRuntime.resolve_agent(id_or_name) do
+        {:ok, %{agent_id: id}} -> id
+        _ -> id_or_name
+      end
+
     EventBus.unsubscribe(agent_id)
 
     {[reply_ok(frame, %{"agent_id" => agent_id})],
@@ -329,22 +391,36 @@ defmodule OxRuntime.Gateway.Socket do
         {[reply_err(frame, "reserved_message_kind")], state}
 
       true ->
-        msg =
-          frame
-          |> Map.put("v", 0)
-          |> Map.put(
-            "id",
-            if(is_binary(Map.get(frame, "id")), do: frame["id"], else: ID.generate("msg"))
-          )
-          |> Map.put("from", state.principal)
-          |> Map.put("kind", kind)
-          |> Map.put("delivery", delivery)
-          |> Map.put("ts_ms", System.system_time(:millisecond))
-
         reply =
-          case OxRuntime.send_message(to, msg) do
-            :ok -> reply_ok(frame, %{"delivered" => true, "id" => msg["id"]})
-            {:error, reason} -> reply_err(frame, inspect(reason))
+          case OxRuntime.resolve_agent(to) do
+            {:ok, %{agent_id: agent_id}} ->
+              msg =
+                frame
+                |> Map.put("v", 0)
+                |> Map.put(
+                  "id",
+                  if(is_binary(Map.get(frame, "id")), do: frame["id"], else: ID.generate("msg"))
+                )
+                |> Map.put("from", state.principal)
+                |> Map.put("to", agent_id)
+                |> Map.put("kind", kind)
+                |> Map.put("delivery", delivery)
+                |> Map.put("ts_ms", System.system_time(:millisecond))
+
+              case OxRuntime.send_message(agent_id, msg) do
+                :ok ->
+                  reply_ok(frame, %{
+                    "delivered" => true,
+                    "id" => msg["id"],
+                    "agent_id" => agent_id
+                  })
+
+                {:error, reason} ->
+                  reply_err(frame, inspect(reason))
+              end
+
+            {:error, :not_found} ->
+              reply_err(frame, "not_found")
           end
 
         {[reply], state}
@@ -354,19 +430,26 @@ defmodule OxRuntime.Gateway.Socket do
   defp handle_frame(
          %{
            "type" => "approval.decision",
-           "agent_id" => agent_id,
+           "agent_id" => id_or_name,
            "effect_id" => effect_id,
            "decision" => decision
          } = frame,
          state
        )
-       when is_binary(agent_id) and is_binary(effect_id) and is_binary(decision) do
+       when is_binary(id_or_name) and is_binary(effect_id) and is_binary(decision) do
     if decision not in ["allow_once", "allow_session", "deny"] do
       {[reply_err(frame, "invalid_decision")], state}
     else
       reply =
-        case OxRuntime.resolve_approval(agent_id, effect_id, decision, state.principal) do
-          :ok -> reply_ok(frame, %{"effect_id" => effect_id, "decision" => decision})
+        with {:ok, %{agent_id: agent_id}} <- OxRuntime.resolve_agent(id_or_name),
+             :ok <- OxRuntime.resolve_approval(agent_id, effect_id, decision, state.principal) do
+          reply_ok(frame, %{
+            "agent_id" => agent_id,
+            "effect_id" => effect_id,
+            "decision" => decision
+          })
+        else
+          {:error, :not_found} -> reply_err(frame, "not_found")
           {:error, :forbidden} -> reply_err(frame, "operator_principal_required")
           {:error, reason} -> reply_err(frame, inspect(reason))
         end
