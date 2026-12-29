@@ -10,8 +10,9 @@ defmodule OxRuntime.Wasm.Runner do
 
   @default_fuel 50_000_000
   @default_timeout_ms 2_000
+  @default_memory_bytes 64 * 1024 * 1024
 
-  defstruct [:pid, :store, :memory, :fuel_limit, :timeout_ms, :sha256]
+  defstruct [:pid, :store, :memory, :fuel_limit, :timeout_ms, :max_memory_bytes, :sha256]
 
   @type t :: %__MODULE__{}
 
@@ -19,11 +20,21 @@ defmodule OxRuntime.Wasm.Runner do
   def start(wasm_bytes, sha256, limits \\ %{}) when is_binary(wasm_bytes) do
     fuel_limit = Map.get(limits, "max_fuel_per_step", @default_fuel)
     timeout_ms = Map.get(limits, "max_step_wall_ms", @default_timeout_ms)
+    max_memory_bytes = Map.get(limits, "max_memory_bytes", @default_memory_bytes)
+
+    store_limits = %Wasmex.StoreLimits{
+      memory_size: max_memory_bytes,
+      table_elements: 100_000,
+      instances: 1,
+      tables: 10,
+      memories: 1
+    }
 
     with {:ok, engine} <- Wasmex.Engine.new(%Wasmex.EngineConfig{consume_fuel: true}),
-         {:ok, store} <- Wasmex.Store.new(nil, engine),
+         {:ok, store} <- Wasmex.Store.new(store_limits, engine),
          {:ok, module} <- Wasmex.Module.compile(store, wasm_bytes),
-         {:ok, pid} <- Wasmex.start_link(%{store: store, module: module}),
+         {:ok, instance} <- Wasmex.Instance.new(store, module, %{}),
+         {:ok, pid} <- Wasmex.start_link(%{store: store, module: module, instance: instance}),
          {:ok, memory} <- Wasmex.memory(pid) do
       {:ok,
        %__MODULE__{
@@ -32,6 +43,7 @@ defmodule OxRuntime.Wasm.Runner do
          memory: memory,
          fuel_limit: fuel_limit,
          timeout_ms: timeout_ms,
+         max_memory_bytes: max_memory_bytes,
          sha256: sha256
        }}
     end

@@ -1,0 +1,51 @@
+# Deploying `ox-runtime` on Kubernetes
+
+This starter deployment runs a single hardened `ox-runtime` pod backed by a PersistentVolumeClaim (SQLite WAL + content-addressed `.wasm` artifacts), with **OpenAI** as the LLM provider and **Pod IAM (IRSA or EKS Pod Identity)** as the ceiling for AWS access.
+
+## Effective Security Boundary
+
+```text
+Effective Agent Permissions  =  Pod IAM Role  ∩  AgentSpec.capabilities
+```
+
+- WASM guests have **no** ambient filesystem, sockets, or WASI imports.
+- Host-side `HttpClient` enforces `allow_hosts`, `allow_methods`, `allow_path_prefixes`, HTTPS-only, `autoredirect: false`, and an SSRF blocklist covering `169.254.0.0/16` (IMDS/Pod Identity), loopback, and RFC1918 ranges.
+- Host-side `AwsClient` signs requests with SigV4 using the pod's IAM role (`OxRuntime.Aws.Credentials`), gated by `allow_services`, `allow_regions`, `allow_methods`, and `allow_path_prefixes`. Credentials never enter WASM memory or return to guests.
+- `OPENAI_API_KEY` lives strictly in the host environment via a Kubernetes Secret.
+
+## Quick Deploy
+
+```bash
+# 1. Build and push the container image
+docker build -t <registry>/ox-runtime:0.1.0 .
+docker push <registry>/ox-runtime:0.1.0
+
+# 2. Create the OpenAI API key secret
+kubectl create secret generic ox-runtime-secrets \
+  --from-literal=OPENAI_API_KEY="sk-..."
+
+# 3. Edit k8s/serviceaccount.yaml (IRSA role ARN or EKS Pod Identity association)
+#    and k8s/deployment.yaml (image name + AWS_REGION)
+
+# 4. Apply manifests
+kubectl apply -f k8s/serviceaccount.yaml
+kubectl apply -f k8s/pvc.yaml
+kubectl apply -f k8s/deployment.yaml
+kubectl apply -f k8s/networkpolicy.yaml
+
+# 5. Verify health probes
+kubectl rollout status deployment/ox-runtime
+```
+
+## Interacting with the Pod (UDS)
+
+Until a remote authenticated WebSocket gateway is enabled, interact via `kubectl exec` against the pod's local Unix socket (`/data/runtime.sock`, mode `0600`) or attach a remote Erlang shell:
+
+```bash
+kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime remote
+```
+
+## Note on EKS Pod Identity / IRSA with `NetworkPolicy`
+
+- **IRSA** fetches tokens from the projected ServiceAccount volume and calls `sts.<region>.amazonaws.com:443` (already allowed by `networkpolicy.yaml`).
+- **EKS Pod Identity** calls `http://169.254.170.23:80` from the **BEAM host**—uncomment the `169.254.170.23/32` rule in `networkpolicy.yaml` if you use Pod Identity. WASM guests still cannot reach it because they have zero socket access and `HttpClient` blocks `169.254.0.0/16`.

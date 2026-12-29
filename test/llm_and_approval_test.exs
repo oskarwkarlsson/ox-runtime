@@ -136,12 +136,46 @@ defmodule OxRuntime.LlmAndApprovalTest do
     :ok = EventBus.subscribe_address("operator:local")
     on_exit(fn -> EventBus.unsubscribe_address("operator:local") end)
 
-    {:ok, agent_id} = OxRuntime.spawn_agent(chat_spec(sha256))
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
+    {:ok, port} = :inet.port(listen)
+
+    server_pid =
+      spawn_link(fn ->
+        case :gen_tcp.accept(listen, 5_000) do
+          {:ok, sock} ->
+            _ = :gen_tcp.recv(sock, 0, 1_000)
+            body = "mock-ok"
+            resp = "HTTP/1.1 200 OK\r\ncontent-length: #{byte_size(body)}\r\nconnection: close\r\n\r\n#{body}"
+            _ = :gen_tcp.send(sock, resp)
+            :gen_tcp.close(sock)
+
+          _ ->
+            :ok
+        end
+
+        :gen_tcp.close(listen)
+      end)
+
+    on_exit(fn ->
+      if Process.alive?(server_pid), do: Process.exit(server_pid, :kill)
+    end)
+
+    spec =
+      put_in(chat_spec(sha256), ["capabilities", "http.request"], %{
+        "allow_hosts" => ["127.0.0.1"],
+        "allow_methods" => ["GET"],
+        "allow_insecure_http" => true,
+        "allow_private_ips" => true
+      })
+
+    {:ok, agent_id} = OxRuntime.spawn_agent(spec)
     {:ok, _} = OxRuntime.subscribe(agent_id)
     on_exit(fn -> OxRuntime.unsubscribe(agent_id) end)
 
     # Approve path
-    assert :ok = OxRuntime.send_message(agent_id, msg(agent_id, "fetch https://example.com/a"))
+    assert :ok = OxRuntime.send_message(agent_id, msg(agent_id, "fetch http://127.0.0.1:#{port}/a"))
 
     assert_receive {:ox_event,
                     %{"kind" => "approval.requested", "payload" => %{"effect_id" => eff_1}}},
@@ -153,7 +187,7 @@ defmodule OxRuntime.LlmAndApprovalTest do
                    2_000
 
     # Deny path
-    assert :ok = OxRuntime.send_message(agent_id, msg(agent_id, "fetch https://example.com/b"))
+    assert :ok = OxRuntime.send_message(agent_id, msg(agent_id, "fetch http://127.0.0.1:#{port}/b"))
 
     assert_receive {:ox_event,
                     %{"kind" => "approval.requested", "payload" => %{"effect_id" => eff_2}}},

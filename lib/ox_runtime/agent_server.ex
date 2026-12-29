@@ -16,6 +16,7 @@ defmodule OxRuntime.AgentServer do
   use GenServer
 
   alias OxRuntime.{ArtifactCache, CapabilityProxy, EventBus, LlmProvider, Store}
+  alias OxRuntime.Egress.{AwsClient, HttpClient}
   alias OxRuntime.Wasm.Runner
 
   defstruct [
@@ -398,6 +399,60 @@ defmodule OxRuntime.AgentServer do
     end
   end
 
+  def handle_info({:egress_completed, effect_id, kind, result}, state) do
+    if Map.has_key?(state.in_flight_tasks, effect_id) do
+      state = %{state | in_flight_tasks: Map.delete(state.in_flight_tasks, effect_id)}
+
+      body =
+        case result do
+          {:ok, res} ->
+            {:ok, _} =
+              emit_event(state.agent_id, "effect.completed", %{
+                "effect_id" => effect_id,
+                "kind" => kind,
+                "http_status" => res["http_status"]
+              })
+
+            res
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", kind)
+
+          {:error, err} ->
+            event_kind = if err["status"] == "denied", do: "capability.denied", else: "effect.completed"
+
+            {:ok, _} =
+              emit_event(state.agent_id, event_kind, %{
+                "effect_id" => effect_id,
+                "kind" => kind,
+                "status" => err["status"],
+                "reason" => err["reason"]
+              })
+
+            err
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", kind)
+        end
+
+      effect_msg = %{
+        "v" => 0,
+        "type" => "message",
+        "id" => "msg_eff_#{effect_id}",
+        "from" => "runtime",
+        "to" => state.agent_id,
+        "kind" => "effect.result",
+        "body" => body,
+        "ts_ms" => System.system_time(:millisecond)
+      }
+
+      case run_step(state, effect_msg) do
+        {:ok, next_state} -> {:noreply, reset_idle_timer(next_state)}
+        {:error, _reason, next_state} -> {:noreply, reset_idle_timer(next_state)}
+      end
+    else
+      {:noreply, state}
+    end
+  end
+
   def handle_info(:idle_hibernate, state) do
     if map_size(state.in_flight_tasks) > 0 or map_size(state.pending_approvals) > 0 do
       {:noreply, state}
@@ -491,7 +546,36 @@ defmodule OxRuntime.AgentServer do
 
       {:llm_invoke, eff}, acc ->
         start_llm_task(acc, eff)
+
+      {:http_request, eff}, acc ->
+        start_egress_task(acc, eff, "http.request", fn input, grant ->
+          HttpClient.execute(input, grant)
+        end)
+
+      {:aws_request, eff}, acc ->
+        start_egress_task(acc, eff, "aws.request", fn input, grant ->
+          AwsClient.execute(input, grant)
+        end)
     end)
+  end
+
+  defp start_egress_task(state, effect, kind, exec_fn) do
+    parent = self()
+    agent_id = state.agent_id
+    effect_id = effect["effect_id"]
+    input = effect["input"]
+    grant = get_in(state.spec, ["capabilities", kind]) || %{}
+
+    {:ok, _} =
+      emit_event(agent_id, "effect.started", %{"effect_id" => effect_id, "kind" => kind})
+
+    {:ok, pid} =
+      Task.start(fn ->
+        result = exec_fn.(input, grant)
+        send(parent, {:egress_completed, effect_id, kind, result})
+      end)
+
+    %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, pid)}
   end
 
   defp start_llm_task(state, effect) do

@@ -2,7 +2,7 @@
 
 A minimal, machine-agnostic runtime for **long-lived, sandboxed LLM agents**, built on **Elixir/OTP (BEAM)** for lifecycle, messaging, and fault tolerance, with **WebAssembly (Wasmtime via Wasmex)** as the security and execution boundary.
 
-> **Status:** v0 vertical slice complete (Milestones 0–3): Elixir/OTP core + Wasmex step runner + SQLite WAL store + Unix Domain Socket NDJSON transport + `mix ox.chat` terminal client + host-proxied `llm.invoke` with streaming deltas, mid-turn interrupt, and inline approval gates. **11/11 ExUnit tests passing.**
+> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + OpenAI SSE streaming `llm.invoke` + `Dockerfile` & `k8s/` starter manifests. **18/18 ExUnit tests passing.**
 
 ---
 

@@ -240,7 +240,7 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                     }))
                 }
                 "http.request" => {
-                    let msg = if status == "completed" {
+                    let msg = if status == "ok" || status == "completed" {
                         "http.request approved and completed".to_string()
                     } else {
                         "http.request was denied by operator".to_string()

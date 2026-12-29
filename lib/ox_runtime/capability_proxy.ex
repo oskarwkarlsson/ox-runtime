@@ -6,18 +6,23 @@ defmodule OxRuntime.CapabilityProxy do
   passes through `execute_effects/3`, which enforces manifest grants, approval
   gates, and child attenuation rules before acting on the host.
 
-  Returns a list of deferred host actions (`{:approval_required, effect}` or
-  `{:llm_invoke, effect}`) for `AgentServer` to supervise asynchronously.
+  Returns deferred host actions (`{:approval_required, effect}`,
+  `{:llm_invoke, effect}`, `{:http_request, effect}`, `{:aws_request, effect}`)
+  for `AgentServer` to supervise asynchronously.
   """
 
   alias OxRuntime.{EventBus, ID, Store, TimerWheel}
+  alias OxRuntime.Egress.{AwsClient, HttpClient}
 
-  @type deferred_action :: {:approval_required, map()} | {:llm_invoke, map()}
+  @type deferred_action ::
+          {:approval_required, map()}
+          | {:llm_invoke, map()}
+          | {:http_request, map()}
+          | {:aws_request, map()}
 
   @spec execute_effects(map(), [map()], (String.t(), map() -> any())) :: [deferred_action()]
   def execute_effects(agent_meta, effects, emit_event_fn) when is_list(effects) do
-    effects
-    |> Enum.flat_map(&execute_one(agent_meta, &1, emit_event_fn))
+    Enum.flat_map(effects, &execute_one(agent_meta, &1, emit_event_fn))
   end
 
   @spec execute_approved(map(), map(), (String.t(), map() -> any())) :: map()
@@ -27,8 +32,72 @@ defmodule OxRuntime.CapabilityProxy do
     kind = Map.get(effect, "kind", "")
     effect_id = Map.get(effect, "effect_id") || ID.generate("eff")
     input = Map.get(effect, "input", %{})
-    run_effect(agent_id, caps, effect_id, kind, input, emit_event_fn)
-    %{"effect_id" => effect_id, "kind" => kind, "status" => "completed", "approved" => true}
+
+    case kind do
+      "http.request" ->
+        grant = Map.get(caps, "http.request", %{})
+
+        case HttpClient.execute(input, grant) do
+          {:ok, res} ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => kind,
+              "http_status" => res["http_status"]
+            })
+
+            res
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", kind)
+            |> Map.put("approved", true)
+
+          {:error, err} ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => kind,
+              "status" => err["status"],
+              "reason" => err["reason"]
+            })
+
+            err
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", kind)
+            |> Map.put("approved", true)
+        end
+
+      "aws.request" ->
+        grant = Map.get(caps, "aws.request", %{})
+
+        case AwsClient.execute(input, grant) do
+          {:ok, res} ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => kind,
+              "http_status" => res["http_status"]
+            })
+
+            res
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", kind)
+            |> Map.put("approved", true)
+
+          {:error, err} ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => kind,
+              "status" => err["status"],
+              "reason" => err["reason"]
+            })
+
+            err
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", kind)
+            |> Map.put("approved", true)
+        end
+
+      _ ->
+        run_effect(agent_id, caps, effect_id, kind, input, emit_event_fn)
+        %{"effect_id" => effect_id, "kind" => kind, "status" => "completed", "approved" => true}
+    end
   end
 
   @spec attenuate_ok?(map(), map()) :: boolean()
@@ -64,6 +133,12 @@ defmodule OxRuntime.CapabilityProxy do
       kind == "llm.invoke" ->
         [{:llm_invoke, normalized}]
 
+      kind == "http.request" ->
+        [{:http_request, normalized}]
+
+      kind == "aws.request" ->
+        [{:aws_request, normalized}]
+
       true ->
         run_effect(agent_id, caps, effect_id, kind, input, emit_event_fn)
         []
@@ -78,6 +153,7 @@ defmodule OxRuntime.CapabilityProxy do
   defp granted?(caps, "kv.delete"), do: Map.has_key?(caps, "kv")
   defp granted?(_caps, "emit_event"), do: true
   defp granted?(caps, "http.request"), do: Map.has_key?(caps, "http.request")
+  defp granted?(caps, "aws.request"), do: Map.has_key?(caps, "aws.request")
   defp granted?(caps, "actor.spawn"), do: Map.has_key?(caps, "actor.spawn")
   defp granted?(caps, "llm.invoke"), do: Map.has_key?(caps, "llm.invoke")
   defp granted?(_caps, _other), do: false

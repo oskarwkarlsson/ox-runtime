@@ -1,0 +1,13 @@
+.git
+_build
+deps
+guests/*/target
+test
+docs
+k8s
+*.sock
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
