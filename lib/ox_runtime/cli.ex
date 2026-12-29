@@ -18,7 +18,9 @@ defmodule OxRuntime.CLI do
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["stop", "<agent_id>"])'
 
   Connects to `OX_RUNTIME_SOCKET_PATH` or `/data/runtime.sock` by default.
-  Override per invocation with `--socket /path/to/runtime.sock`.
+  Override per invocation with `--socket /path/to/runtime.sock`, or talk to a
+  remote HTTP/HTTPS gateway via `--url https://... --token <bearer>` (or
+  `OX_RUNTIME_API_URL` + `OX_RUNTIME_API_TOKEN`).
   """
 
   alias OxRuntime.Transport.Client
@@ -31,6 +33,8 @@ defmodule OxRuntime.CLI do
       OptionParser.parse(argv,
         strict: [
           socket: :string,
+          url: :string,
+          token: :string,
           from: :string,
           spec: :string,
           init: :string,
@@ -39,6 +43,17 @@ defmodule OxRuntime.CLI do
         ]
       )
 
+    api_url = opts[:url] || System.get_env("OX_RUNTIME_API_URL")
+
+    if is_binary(api_url) and String.trim(api_url) != "" do
+      token = opts[:token] || System.get_env("OX_RUNTIME_API_TOKEN") || ""
+      run_http(String.trim_trailing(String.trim(api_url), "/"), token, args, opts)
+    else
+      run_uds(args, opts)
+    end
+  end
+
+  defp run_uds(args, opts) do
     socket_path =
       opts[:socket] ||
         System.get_env("OX_RUNTIME_SOCKET_PATH") ||
@@ -492,7 +507,225 @@ defmodule OxRuntime.CLI do
       stop <agent_id>
     Options:
       --socket PATH   (default: $OX_RUNTIME_SOCKET_PATH or #{@default_socket})
-      --from ADDR     (default: operator:cli)
+      --url URL       talk to remote HTTP/HTTPS gateway (or $OX_RUNTIME_API_URL)
+      --token TOKEN   bearer token for --url (or $OX_RUNTIME_API_TOKEN)
+      --from ADDR     (default: operator:cli, local UDS only)
     """
   end
+
+  # -- Remote HTTP/HTTPS gateway mode --
+
+  defp run_http(base_url, token, args, opts) do
+    case args do
+      ["list"] ->
+        case http_json(:get, "#{base_url}/v0/agents", token, nil) do
+          {:ok, %{"ok" => true, "agents" => agents}} ->
+            print_agents(agents)
+            :ok
+
+          other ->
+            report_error("list", other)
+        end
+
+      ["upload", wasm_path] ->
+        case File.read(wasm_path) do
+          {:ok, bytes} ->
+            case http_raw(:post, "#{base_url}/v0/artifacts", token, "application/wasm", bytes) do
+              {:ok, %{"ok" => true, "sha256" => sha256}} ->
+                IO.puts(sha256)
+                :ok
+
+              other ->
+                report_error("upload", other)
+            end
+
+          {:error, reason} ->
+            IO.puts(:stderr, "Failed to read #{wasm_path}: #{inspect(reason)}")
+            {:error, reason}
+        end
+
+      ["spawn"] ->
+        http_spawn_from_spec(base_url, token, opts)
+
+      ["spawn", sha256, name] ->
+        if opts[:spec] do
+          http_spawn_from_spec(base_url, token, Keyword.put_new(opts, :sha256, sha256))
+        else
+          spec = %{
+            "name" => name,
+            "artifact" => %{"sha256" => sha256, "version" => "0.1.0", "abi" => "ox-step-v0"},
+            "limits" => %{"max_fuel_per_step" => 20_000_000, "max_step_wall_ms" => 5_000},
+            "capabilities" => %{"actor.send" => %{"allow" => ["operator:*"]}}
+          }
+
+          with {:ok, init_config} <- load_optional_json(opts[:init]) do
+            http_do_spawn(base_url, token, spec, init_config)
+          end
+        end
+
+      ["status", agent_id] ->
+        case http_json(:get, "#{base_url}/v0/agents/#{URI.encode(agent_id)}", token, nil) do
+          {:ok, %{"ok" => true} = reply} ->
+            IO.puts(Jason.encode!(Map.delete(reply, "ok"), pretty: true))
+            :ok
+
+          other ->
+            report_error("status", other)
+        end
+
+      ["events", agent_id] ->
+        since_seq = Keyword.get(opts, :since, 0)
+        url = "#{base_url}/v0/agents/#{URI.encode(agent_id)}/events?since_seq=#{since_seq}"
+
+        case http_json(:get, url, token, nil) do
+          {:ok, %{"ok" => true, "events" => events}} ->
+            Enum.each(events, fn ev ->
+              IO.puts("[##{ev["seq"]} #{ev["kind"]}] #{Jason.encode!(ev["payload"])}")
+            end)
+
+            :ok
+
+          other ->
+            report_error("events", other)
+        end
+
+      ["send", agent_id | text_parts] when text_parts != [] ->
+        text = Enum.join(text_parts, " ")
+        url = "#{base_url}/v0/agents/#{URI.encode(agent_id)}/messages"
+
+        case http_json(:post, url, token, %{"text" => text, "delivery" => "queue"}) do
+          {:ok, %{"ok" => true}} ->
+            IO.puts("ok")
+            :ok
+
+          other ->
+            report_error("send", other)
+        end
+
+      ["approve", agent_id, effect_id] ->
+        http_approval(base_url, token, agent_id, effect_id, "allow_once")
+
+      ["deny", agent_id, effect_id] ->
+        http_approval(base_url, token, agent_id, effect_id, "deny")
+
+      ["stop", agent_id] ->
+        url = "#{base_url}/v0/agents/#{URI.encode(agent_id)}/stop"
+
+        case http_json(:post, url, token, %{}) do
+          {:ok, %{"ok" => true}} ->
+            IO.puts("stopped #{agent_id}")
+            :ok
+
+          other ->
+            report_error("stop", other)
+        end
+
+      _ ->
+        IO.puts(:stderr, usage())
+        {:error, :invalid_args}
+    end
+  end
+
+  defp http_spawn_from_spec(base_url, token, opts) do
+    case opts[:spec] do
+      nil ->
+        IO.puts(:stderr, "spawn requires either <sha256> <name> or --spec <spec.json>")
+        {:error, :missing_spec}
+
+      spec_path ->
+        with {:ok, spec} <- load_json_file(spec_path),
+             {:ok, init_config} <- load_optional_json(opts[:init]) do
+          spec =
+            case opts[:sha256] do
+              sha when is_binary(sha) and sha != "" ->
+                put_in(spec, [Access.key("artifact", %{}), "sha256"], sha)
+
+              _ ->
+                spec
+            end
+
+          http_do_spawn(base_url, token, spec, init_config)
+        end
+    end
+  end
+
+  defp http_do_spawn(base_url, token, spec, init_config) do
+    case http_json(:post, "#{base_url}/v0/agents", token, %{"spec" => spec, "init" => init_config}) do
+      {:ok, %{"ok" => true, "agent_id" => agent_id}} ->
+        IO.puts(agent_id)
+        :ok
+
+      other ->
+        report_error("spawn", other)
+    end
+  end
+
+  defp http_approval(base_url, token, agent_id, effect_id, decision) do
+    url =
+      "#{base_url}/v0/agents/#{URI.encode(agent_id)}/approvals/#{URI.encode(effect_id)}"
+
+    case http_json(:post, url, token, %{"decision" => decision}) do
+      {:ok, %{"ok" => true}} ->
+        IO.puts("#{decision} #{effect_id}")
+        :ok
+
+      other ->
+        report_error(decision, other)
+    end
+  end
+
+  defp http_json(:get, url, token, _body) do
+    headers = auth_headers(token)
+    req = {String.to_charlist(url), headers}
+    parse_httpc_response(:httpc.request(:get, req, http_client_opts(url), body_format: :binary))
+  end
+
+  defp http_json(:post, url, token, body_map) do
+    http_raw(:post, url, token, "application/json", Jason.encode!(body_map || %{}))
+  end
+
+  defp http_raw(:post, url, token, content_type, body_bytes) do
+    headers = auth_headers(token)
+    req = {String.to_charlist(url), headers, String.to_charlist(content_type), body_bytes}
+    parse_httpc_response(:httpc.request(:post, req, http_client_opts(url), body_format: :binary))
+  end
+
+  defp auth_headers(token) when is_binary(token) and token != "" do
+    [{~c"authorization", String.to_charlist("Bearer #{token}")}]
+  end
+
+  defp auth_headers(_), do: []
+
+  defp http_client_opts(url) do
+    base = [timeout: 30_000, connect_timeout: 10_000]
+
+    if String.starts_with?(String.downcase(url), "https://") do
+      Keyword.put(base, :ssl,
+        verify: :verify_peer,
+        cacerts: :public_key.cacerts_get(),
+        depth: 3,
+        customize_hostname_check: [
+          match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+        ]
+      )
+    else
+      base
+    end
+  end
+
+  defp parse_httpc_response({:ok, {{_v, status, _reason}, _headers, body}}) do
+    case Jason.decode(body) do
+      {:ok, map} when is_map(map) ->
+        if status in 200..299 do
+          {:ok, map}
+        else
+          {:ok, Map.put_new(map, "ok", false)}
+        end
+
+      _ ->
+        {:error, {:http_status, status, body}}
+    end
+  end
+
+  defp parse_httpc_response({:error, reason}), do: {:error, reason}
 end

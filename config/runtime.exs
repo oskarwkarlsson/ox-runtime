@@ -3,10 +3,10 @@ import Config
 if config_env() == :prod do
   data_dir = System.get_env("OX_RUNTIME_DATA_DIR") || "/data"
 
-  health_port =
-    case System.get_env("OX_RUNTIME_HEALTH_PORT") do
+  parse_port_env = fn name, default ->
+    case System.get_env(name) do
       nil ->
-        8080
+        default
 
       raw ->
         case raw |> String.trim() |> String.downcase() do
@@ -15,6 +15,10 @@ if config_env() == :prod do
           value -> String.to_integer(value)
         end
     end
+  end
+
+  health_port = parse_port_env.("OX_RUNTIME_HEALTH_PORT", 8080)
+  api_port = parse_port_env.("OX_RUNTIME_API_PORT", 4000)
 
   parse_int_env = fn name, default ->
     case System.get_env(name) do
@@ -37,6 +41,9 @@ if config_env() == :prod do
     aws_region: System.get_env("AWS_REGION") || System.get_env("AWS_DEFAULT_REGION"),
     default_llm_provider: System.get_env("OX_RUNTIME_LLM_PROVIDER") || "openai",
     health_port: health_port,
+    api_port: api_port,
+    api_ip: System.get_env("OX_RUNTIME_API_BIND") || "0.0.0.0",
+    api_token: System.get_env("OX_RUNTIME_API_TOKEN"),
     auto_start_timers: true,
     auto_start_transport: true,
     policy: %{

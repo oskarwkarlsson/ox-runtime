@@ -10,10 +10,19 @@ spec:
     - Ingress
     - Egress
   ingress:
-    # Allow only cluster health probe traffic on :8080.
+    # Allow cluster health probe traffic on :8080.
     - ports:
         - protocol: TCP
           port: 8080
+    # Uncomment to allow authenticated HTTP/WS API traffic on :4000 from your
+    # ingress controller or trusted client pods (replace selector as appropriate):
+    # - from:
+    #     - namespaceSelector:
+    #         matchLabels:
+    #           kubernetes.io/metadata.name: ingress-nginx
+    #   ports:
+    #     - protocol: TCP
+    #       port: 4000
   egress:
     # DNS
     - ports:

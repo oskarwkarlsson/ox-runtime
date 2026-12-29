@@ -26,6 +26,10 @@ defmodule OxRuntime.Application do
         Application.get_env(:ox_runtime, :health_port) != nil,
         OxRuntime.HealthServer
       )
+      |> maybe_add(
+        Application.get_env(:ox_runtime, :api_port) != nil,
+        OxRuntime.Gateway.Server
+      )
 
     Supervisor.start_link(children, strategy: :one_for_one, name: OxRuntime.Supervisor)
   end

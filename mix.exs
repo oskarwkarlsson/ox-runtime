@@ -22,7 +22,10 @@ defmodule OxRuntime.MixProject do
     [
       {:wasmex, "~> 0.18"},
       {:exqlite, "~> 0.44"},
-      {:jason, "~> 1.4"}
+      {:jason, "~> 1.4"},
+      {:plug, "~> 1.16"},
+      {:bandit, "~> 1.6"},
+      {:websock_adapter, "~> 0.5"}
     ]
   end
 end

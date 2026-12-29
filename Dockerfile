@@ -72,7 +72,8 @@ ENV LANG=C.UTF-8 \
     RELEASE_TMP=/tmp \
     RELEASE_DISTRIBUTION=none \
     OX_RUNTIME_DATA_DIR=/data \
-    OX_RUNTIME_HEALTH_PORT=8080
+    OX_RUNTIME_HEALTH_PORT=8080 \
+    OX_RUNTIME_API_PORT=4000
 
 WORKDIR /app
 COPY --from=builder --chown=1000:1000 /app/_build/prod/rel/ox_runtime ./
@@ -81,7 +82,7 @@ COPY --from=ftlc-builder --chown=1000:1000 /src/ftlc/build/wasm32-wasi/ftlc.wasm
 
 USER 1000:1000
 VOLUME ["/data"]
-EXPOSE 8080
+EXPOSE 8080 4000
 
 ENTRYPOINT ["/app/bin/ox_runtime"]
 CMD ["start"]

@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ox-runtime
+  labels:
+    app: ox-runtime
+spec:
+  type: ClusterIP
+  selector:
+    app: ox-runtime
+  ports:
+    # Authenticated HTTP/REST + WebSocket API gateway (/v0/...).
+    # Terminate TLS via Ingress, Gateway API, or service mesh in front of this Service.
+    - name: api
+      protocol: TCP
+      port: 4000
+      targetPort: api

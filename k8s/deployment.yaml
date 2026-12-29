@@ -33,6 +33,8 @@ spec:
           ports:
             - name: health
               containerPort: 8080
+            - name: api
+              containerPort: 4000
           env:
             - name: HOME
               value: /tmp
@@ -48,6 +50,23 @@ spec:
               value: /data
             - name: OX_RUNTIME_HEALTH_PORT
               value: "8080"
+            # Authenticated HTTP/REST + WebSocket API gateway (fails closed with 401
+            # unless OX_RUNTIME_API_TOKEN or OX_RUNTIME_API_TOKENS is configured).
+            - name: OX_RUNTIME_API_PORT
+              value: "4000"
+            - name: OX_RUNTIME_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ox-runtime-secrets
+                  key: OX_RUNTIME_API_TOKEN
+                  optional: true
+            # Optional multi-principal token map (JSON: {"tok_alice":"operator:alice"}):
+            # - name: OX_RUNTIME_API_TOKENS
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: ox-runtime-secrets
+            #       key: OX_RUNTIME_API_TOKENS
+            #       optional: true
             - name: AWS_REGION
               value: us-east-1
             # Default LLM provider: "litellm" (also supports "openai" and "anthropic")

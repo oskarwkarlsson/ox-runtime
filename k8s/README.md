@@ -30,18 +30,20 @@ To route LLM calls through a LiteLLM proxy (either in-cluster or external):
 docker build -t <registry>/ox-runtime:0.1.0 .
 docker push <registry>/ox-runtime:0.1.0
 
-# 2. Create the LiteLLM API key secret (omit if your internal LiteLLM proxy is keyless)
+# 2. Create secrets for the authenticated HTTP/WS API gateway + LiteLLM proxy
 kubectl create secret generic ox-runtime-secrets \
+  --from-literal=OX_RUNTIME_API_TOKEN="$(openssl rand -hex 32)" \
   --from-literal=LITELLM_API_KEY="sk-litellm-..."
 
 # 3. Edit k8s/serviceaccount.yaml (IRSA role ARN or EKS Pod Identity association),
 #    k8s/deployment.yaml (image name, LITELLM_BASE_URL, LITELLM_MODEL, AWS_REGION),
-#    and uncomment the in-cluster LiteLLM rule in k8s/networkpolicy.yaml if LiteLLM runs in-cluster.
+#    and uncomment the ingress/LiteLLM rules in k8s/networkpolicy.yaml as needed.
 
 # 4. Apply manifests
 kubectl apply -f k8s/serviceaccount.yaml
 kubectl apply -f k8s/pvc.yaml
 kubectl apply -f k8s/deployment.yaml
+kubectl apply -f k8s/service.yaml
 kubectl apply -f k8s/networkpolicy.yaml
 
 # 5. Verify health probes
@@ -58,9 +60,42 @@ The container runs as non-root (`1000:1000`) with `readOnlyRootFilesystem: true`
 
 If you need `ox_runtime remote` (distributed Erlang), switch `RELEASE_DISTRIBUTION` to `sname` and provide `RELEASE_COOKIE` via a Kubernetes Secret.
 
-## Interacting with the Pod (UDS)
+## Interacting with the Pod (Authenticated HTTP/WS Gateway & Local UDS)
 
-Until a remote authenticated WebSocket gateway is enabled, interact via `kubectl exec` against the pod's local Unix socket (`/data/runtime.sock`, mode `0600`). Mix tasks are not included in releases, so invoke `OxRuntime.CLI.main/1` via `eval`:
+### 1. Authenticated HTTP/REST + WebSocket Gateway (`:4000`, `/v0/...`)
+
+The gateway is **fail-closed**: unless `OX_RUNTIME_API_TOKEN` or `OX_RUNTIME_API_TOKENS` (`{"token":"operator:alice"}`) is configured, every route returns `401 Unauthorized`. Health probes stay isolated on `:8080`. Terminate TLS at your Ingress / Gateway API / service mesh (or use `kubectl port-forward` for local operator access):
+
+```bash
+kubectl port-forward svc/ox-runtime 4000:4000 &
+export OX_TOKEN="<your OX_RUNTIME_API_TOKEN>"
+
+# Upload a WASM guest
+SHA=$(curl -sS -X POST http://127.0.0.1:4000/v0/artifacts \
+  -H "Authorization: Bearer $OX_TOKEN" \
+  -H "Content-Type: application/wasm" \
+  --data-binary @guests/chat_agent/target/wasm32-unknown-unknown/release/chat_agent.wasm \
+  | jq -r .sha256)
+
+# Spawn an agent (capabilities are clamped by host Policy)
+AGENT=$(curl -sS -X POST http://127.0.0.1:4000/v0/agents \
+  -H "Authorization: Bearer $OX_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"spec\":{\"name\":\"analyst\",\"artifact\":{\"sha256\":\"$SHA\",\"abi\":\"ox-step-v0\",\"version\":\"0.1.0\"},\"capabilities\":{\"actor.send\":{\"allow\":[\"operator:*\"]},\"llm.invoke\":{\"providers\":[\"litellm\"],\"models\":[\"*\"]},\"code.eval\":{\"allow_runtimes\":[\"js\",\"cpp\"]}}},\"init\":{\"owner\":\"operator:api\",\"provider\":\"litellm\",\"enable_tools\":true}}" \
+  | jq -r .agent_id)
+
+# Stream live events + send chat/approvals over WebSocket (Authorization: Bearer or Sec-WebSocket-Protocol: ox-v0, bearer.<token>)
+#   ws://127.0.0.1:4000/v0/agents/$AGENT/ws?since_seq=0
+# Or send via REST:
+curl -sS -X POST "http://127.0.0.1:4000/v0/agents/$AGENT/messages" \
+  -H "Authorization: Bearer $OX_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"text":"Compute 17! using C++23 in WASM"}'
+```
+
+### 2. Local Unix Socket via `kubectl exec`
+
+You can also interact directly over the pod's local Unix socket (`/data/runtime.sock`, mode `0600`) using `OxRuntime.CLI`:
 
 ```bash
 # List agents

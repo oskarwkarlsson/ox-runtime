@@ -1,0 +1,441 @@
+defmodule OxRuntime.Gateway.Router do
+  @moduledoc """
+  Authenticated HTTP/REST and WebSocket gateway for `ox-runtime` (`/v0/...`).
+
+  All routes require bearer token authentication via `OxRuntime.Gateway.Auth`.
+  Kubernetes liveness/readiness probes remain isolated on `OxRuntime.HealthServer`.
+  """
+
+  use Plug.Router
+
+  alias OxRuntime.{AgentServer, ArtifactCache, ID, Store}
+
+  @max_wasm_bytes 16 * 1024 * 1024
+  @max_json_bytes 1 * 1024 * 1024
+
+  plug(:security_headers)
+  plug(OxRuntime.Gateway.Auth)
+  plug(:match)
+  plug(:dispatch)
+
+  get "/v0/ping" do
+    send_json(conn, 200, %{
+      "ok" => true,
+      "v" => 0,
+      "principal" => conn.assigns.principal,
+      "ts_ms" => System.system_time(:millisecond)
+    })
+  end
+
+  # -- Artifacts --
+
+  get "/v0/artifacts" do
+    send_json(conn, 200, %{"ok" => true, "artifacts" => ArtifactCache.list()})
+  end
+
+  post "/v0/artifacts" do
+    content_type =
+      conn
+      |> get_req_header("content-type")
+      |> List.first()
+      |> to_string()
+      |> String.downcase()
+
+    with {:ok, raw_body, conn} <- read_bounded_body(conn, @max_wasm_bytes),
+         {:ok, wasm_bytes} <- decode_artifact_payload(content_type, raw_body),
+         :ok <- verify_wasm_magic(wasm_bytes),
+         {:ok, sha256} <- OxRuntime.put_artifact(wasm_bytes) do
+      send_json(conn, 201, %{
+        "ok" => true,
+        "sha256" => sha256,
+        "bytes" => byte_size(wasm_bytes)
+      })
+    else
+      {:error, :payload_too_large} ->
+        send_error(conn, 413, "payload_too_large")
+
+      {:error, reason} when reason in [:invalid_json, :invalid_base64, :invalid_wasm_magic] ->
+        send_error(conn, 400, Atom.to_string(reason))
+
+      {:error, reason} ->
+        send_error(conn, 400, inspect(reason))
+    end
+  end
+
+  # -- Agents --
+
+  get "/v0/agents" do
+    agents = OxRuntime.list_agents() |> Enum.map(&serialize_agent/1)
+    send_json(conn, 200, %{"ok" => true, "agents" => agents})
+  end
+
+  post "/v0/agents" do
+    with {:ok, payload, conn} <- read_json_body(conn, @max_json_bytes),
+         spec when is_map(spec) <- Map.get(payload, "spec"),
+         init_config <- Map.get(payload, "init", %{}),
+         true <- is_map(init_config) || {:error, :invalid_init_config},
+         {:ok, agent_id} <- OxRuntime.spawn_agent(spec, init_config) do
+      send_json(conn, 201, %{"ok" => true, "agent_id" => agent_id})
+    else
+      nil ->
+        send_error(conn, 400, "missing_spec")
+
+      {:error, :payload_too_large} ->
+        send_error(conn, 413, "payload_too_large")
+
+      {:error, :invalid_json} ->
+        send_error(conn, 400, "invalid_json")
+
+      {:error, :invalid_init_config} ->
+        send_error(conn, 400, "invalid_init_config")
+
+      {:error, :not_found} ->
+        send_error(conn, 404, "artifact_not_found")
+
+      {:error, reason} ->
+        send_error(conn, 400, inspect(reason))
+    end
+  end
+
+  get "/v0/agents/:agent_id" do
+    case Registry.lookup(OxRuntime.Registry, agent_id) do
+      [{_pid, _}] ->
+        status = AgentServer.status(agent_id)
+
+        send_json(conn, 200, %{
+          "ok" => true,
+          "agent_id" => status.agent_id,
+          "status" => status.status,
+          "artifact_sha256" => status.artifact_sha256,
+          "artifact_version" => status.artifact_version,
+          "seq" => status.seq,
+          "state" => status.state,
+          "pending_approvals" => status.pending_approvals,
+          "in_flight_effects" => status.in_flight_effects,
+          "queued_messages" => status.queued_messages,
+          "spent_usd" => status.spent_usd
+        })
+
+      [] ->
+        case Store.get_agent(agent_id) do
+          {:ok, agent} ->
+            cp_state =
+              case Store.get_checkpoint(agent_id) do
+                {:ok, cp} ->
+                  case Jason.decode(cp.state_json) do
+                    {:ok, decoded} -> decoded
+                    _ -> nil
+                  end
+
+                _ ->
+                  nil
+              end
+
+            approvals =
+              agent_id
+              |> Store.list_approvals()
+              |> Enum.map(& &1["effect_id"])
+
+            send_json(conn, 200, %{
+              "ok" => true,
+              "agent_id" => agent.agent_id,
+              "name" => agent.name,
+              "status" => agent.status,
+              "artifact_sha256" => agent.artifact_sha256,
+              "artifact_version" => agent.artifact_version,
+              "seq" => agent.last_seq,
+              "state" => cp_state,
+              "pending_approvals" => approvals,
+              "in_flight_effects" => [],
+              "queued_messages" => 0
+            })
+
+          {:error, :not_found} ->
+            send_error(conn, 404, "not_found")
+        end
+    end
+  end
+
+  get "/v0/agents/:agent_id/events" do
+    conn = fetch_query_params(conn)
+    since_seq = parse_non_neg_int(conn.query_params["since_seq"], 0)
+
+    case Store.get_agent(agent_id) do
+      {:ok, _agent} ->
+        events = Store.list_events(agent_id, since_seq)
+        send_json(conn, 200, %{"ok" => true, "agent_id" => agent_id, "events" => events})
+
+      {:error, :not_found} ->
+        send_error(conn, 404, "not_found")
+    end
+  end
+
+  post "/v0/agents/:agent_id/messages" do
+    with {:ok, payload, conn} <- read_json_body(conn, @max_json_bytes),
+         delivery <- Map.get(payload, "delivery", "queue"),
+         true <- delivery in ["queue", "interrupt"] || {:error, :invalid_delivery},
+         {:ok, body} <- extract_message_body(payload) do
+      msg = %{
+        "v" => 0,
+        "type" => "message",
+        "id" => Map.get(payload, "id") || ID.generate("msg"),
+        "from" => conn.assigns.principal,
+        "to" => agent_id,
+        "kind" => Map.get(payload, "kind", "chat.message"),
+        "delivery" => delivery,
+        "body" => body,
+        "ts_ms" => System.system_time(:millisecond)
+      }
+
+      case OxRuntime.send_message(agent_id, msg) do
+        :ok ->
+          send_json(conn, 202, %{"ok" => true, "delivered" => true, "id" => msg["id"]})
+
+        {:error, :not_found} ->
+          send_error(conn, 404, "not_found")
+
+        {:error, :agent_terminated} ->
+          send_error(conn, 409, "agent_terminated")
+
+        {:error, :agent_paused} ->
+          send_error(conn, 409, "agent_paused")
+
+        {:error, reason} ->
+          send_error(conn, 400, inspect(reason))
+      end
+    else
+      {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
+      {:error, :invalid_json} -> send_error(conn, 400, "invalid_json")
+      {:error, :invalid_delivery} -> send_error(conn, 400, "invalid_delivery")
+      {:error, :missing_body} -> send_error(conn, 400, "missing_message_body")
+    end
+  end
+
+  post "/v0/agents/:agent_id/approvals/:effect_id" do
+    with {:ok, payload, conn} <- read_json_body(conn, @max_json_bytes),
+         decision <- Map.get(payload, "decision"),
+         true <-
+           decision in ["allow_once", "allow_session", "deny"] || {:error, :invalid_decision} do
+      case OxRuntime.resolve_approval(agent_id, effect_id, decision, conn.assigns.principal) do
+        :ok ->
+          send_json(conn, 200, %{
+            "ok" => true,
+            "agent_id" => agent_id,
+            "effect_id" => effect_id,
+            "decision" => decision
+          })
+
+        {:error, :approval_not_found} ->
+          send_error(conn, 404, "approval_not_found")
+
+        {:error, :not_found} ->
+          send_error(conn, 404, "not_found")
+
+        {:error, reason} ->
+          send_error(conn, 400, inspect(reason))
+      end
+    else
+      {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
+      {:error, :invalid_json} -> send_error(conn, 400, "invalid_json")
+      {:error, :invalid_decision} -> send_error(conn, 400, "invalid_decision")
+    end
+  end
+
+  post "/v0/agents/:agent_id/pause" do
+    lifecycle_resp(conn, OxRuntime.pause_agent(agent_id), agent_id, "paused")
+  end
+
+  post "/v0/agents/:agent_id/resume" do
+    lifecycle_resp(conn, OxRuntime.resume_agent(agent_id), agent_id, "idle")
+  end
+
+  post "/v0/agents/:agent_id/hibernate" do
+    lifecycle_resp(conn, OxRuntime.hibernate_agent(agent_id), agent_id, "hibernated")
+  end
+
+  post "/v0/agents/:agent_id/stop" do
+    lifecycle_resp(conn, OxRuntime.stop_agent(agent_id), agent_id, "terminated")
+  end
+
+  post "/v0/agents/:agent_id/upgrade" do
+    with {:ok, payload, conn} <- read_json_body(conn, @max_json_bytes),
+         sha256 when is_binary(sha256) and sha256 != "" <- Map.get(payload, "sha256"),
+         version when is_binary(version) and version != "" <- Map.get(payload, "version") do
+      case OxRuntime.upgrade_agent(agent_id, sha256, version) do
+        :ok ->
+          send_json(conn, 200, %{
+            "ok" => true,
+            "agent_id" => agent_id,
+            "sha256" => sha256,
+            "version" => version
+          })
+
+        {:error, :not_found} ->
+          send_error(conn, 404, "not_found")
+
+        {:error, reason} ->
+          send_error(conn, 400, inspect(reason))
+      end
+    else
+      {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
+      {:error, :invalid_json} -> send_error(conn, 400, "invalid_json")
+      _ -> send_error(conn, 400, "missing_sha256_or_version")
+    end
+  end
+
+  # -- WebSocket upgrade --
+
+  get "/v0/ws" do
+    conn
+    |> WebSockAdapter.upgrade(
+      OxRuntime.Gateway.Socket,
+      %{principal: conn.assigns.principal},
+      timeout: 60_000
+    )
+    |> halt()
+  end
+
+  get "/v0/agents/:agent_id/ws" do
+    conn = fetch_query_params(conn)
+    since_seq = parse_non_neg_int(conn.query_params["since_seq"], 0)
+
+    case Store.get_agent(agent_id) do
+      {:ok, _agent} ->
+        conn
+        |> WebSockAdapter.upgrade(
+          OxRuntime.Gateway.Socket,
+          %{
+            principal: conn.assigns.principal,
+            auto_subscribe: agent_id,
+            since_seq: since_seq
+          },
+          timeout: 60_000
+        )
+        |> halt()
+
+      {:error, :not_found} ->
+        send_error(conn, 404, "not_found")
+    end
+  end
+
+  match _ do
+    send_error(conn, 404, "not_found")
+  end
+
+  # -- Helpers --
+
+  defp security_headers(conn, _opts) do
+    conn
+    |> put_resp_header("x-content-type-options", "nosniff")
+    |> put_resp_header("cache-control", "no-store")
+  end
+
+  defp lifecycle_resp(conn, :ok, agent_id, status) do
+    send_json(conn, 200, %{"ok" => true, "agent_id" => agent_id, "status" => status})
+  end
+
+  defp lifecycle_resp(conn, {:error, :not_found}, _agent_id, _status) do
+    send_error(conn, 404, "not_found")
+  end
+
+  defp lifecycle_resp(conn, {:error, :agent_terminated}, _agent_id, _status) do
+    send_error(conn, 409, "agent_terminated")
+  end
+
+  defp lifecycle_resp(conn, {:error, reason}, _agent_id, _status) do
+    send_error(conn, 400, inspect(reason))
+  end
+
+  defp read_bounded_body(conn, max_bytes) do
+    read_bounded_body(conn, max_bytes, [])
+  end
+
+  defp read_bounded_body(conn, remaining, chunks) do
+    case Plug.Conn.read_body(conn, length: min(remaining + 1, 1_048_576), read_length: 262_144) do
+      {:ok, chunk, conn} ->
+        if byte_size(chunk) > remaining do
+          {:error, :payload_too_large}
+        else
+          {:ok, IO.iodata_to_binary(Enum.reverse([chunk | chunks])), conn}
+        end
+
+      {:more, chunk, conn} ->
+        if byte_size(chunk) > remaining do
+          {:error, :payload_too_large}
+        else
+          read_bounded_body(conn, remaining - byte_size(chunk), [chunk | chunks])
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp read_json_body(conn, max_bytes) do
+    with {:ok, raw, conn} <- read_bounded_body(conn, max_bytes),
+         {:ok, decoded} when is_map(decoded) <- Jason.decode(raw) do
+      {:ok, decoded, conn}
+    else
+      {:error, :payload_too_large} -> {:error, :payload_too_large}
+      _ -> {:error, :invalid_json}
+    end
+  end
+
+  defp decode_artifact_payload(content_type, raw_body) do
+    if String.contains?(content_type, "application/json") do
+      case Jason.decode(raw_body) do
+        {:ok, %{"wasm_b64" => b64}} when is_binary(b64) ->
+          case Base.decode64(b64) do
+            {:ok, bytes} -> {:ok, bytes}
+            :error -> {:error, :invalid_base64}
+          end
+
+        _ ->
+          {:error, :invalid_json}
+      end
+    else
+      {:ok, raw_body}
+    end
+  end
+
+  defp verify_wasm_magic(<<0, "asm", _::binary>>), do: :ok
+  defp verify_wasm_magic(_), do: {:error, :invalid_wasm_magic}
+
+  defp extract_message_body(%{"body" => body}) when is_map(body), do: {:ok, body}
+  defp extract_message_body(%{"text" => text}) when is_binary(text), do: {:ok, %{"text" => text}}
+  defp extract_message_body(_), do: {:error, :missing_body}
+
+  defp parse_non_neg_int(nil, default), do: default
+
+  defp parse_non_neg_int(raw, default) when is_binary(raw) do
+    case Integer.parse(raw) do
+      {n, ""} when n >= 0 -> n
+      _ -> default
+    end
+  end
+
+  defp parse_non_neg_int(_, default), do: default
+
+  defp serialize_agent(a) do
+    %{
+      "agent_id" => a.agent_id,
+      "name" => a.name,
+      "status" => a.status,
+      "artifact_sha256" => a.artifact_sha256,
+      "artifact_version" => a.artifact_version,
+      "last_seq" => a.last_seq,
+      "created_at_ms" => a.created_at_ms,
+      "updated_at_ms" => a.updated_at_ms
+    }
+  end
+
+  defp send_json(conn, status, map) do
+    conn
+    |> put_resp_content_type("application/json")
+    |> send_resp(status, Jason.encode!(map))
+  end
+
+  defp send_error(conn, status, error) do
+    send_json(conn, status, %{"ok" => false, "error" => error})
+  end
+end
