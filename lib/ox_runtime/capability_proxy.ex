@@ -12,13 +12,14 @@ defmodule OxRuntime.CapabilityProxy do
   """
 
   alias OxRuntime.{EventBus, ID, LlmProvider, Store, TimerWheel}
-  alias OxRuntime.Egress.{AwsClient, HttpClient}
+  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, HttpClient}
 
   @type deferred_action ::
           {:approval_required, map()}
           | {:llm_invoke, map()}
           | {:http_request, map()}
           | {:aws_request, map()}
+          | {:code_eval, map()}
           | {:immediate_result, String.t(), String.t(), map()}
 
   @spec execute_effects(map(), [map()], (String.t(), map() -> any())) :: [deferred_action()]
@@ -74,6 +75,36 @@ defmodule OxRuntime.CapabilityProxy do
               "effect_id" => effect_id,
               "kind" => kind,
               "http_status" => res["http_status"]
+            })
+
+            res
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", kind)
+            |> Map.put("approved", true)
+
+          {:error, err} ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => kind,
+              "status" => err["status"],
+              "reason" => err["reason"]
+            })
+
+            err
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", kind)
+            |> Map.put("approved", true)
+        end
+
+      "code.eval" ->
+        grant = Map.get(caps, "code.eval", %{})
+
+        case CodeEvaluator.execute(input, grant) do
+          {:ok, res} ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => kind,
+              "fuel_used" => res["fuel_used"]
             })
 
             res
@@ -177,13 +208,27 @@ defmodule OxRuntime.CapabilityProxy do
 
     cond do
       not granted?(caps, kind) ->
+        reason = "capability not granted in agent manifest"
+
         emit_event_fn.("capability.denied", %{
           "effect_id" => effect_id,
           "kind" => kind,
-          "reason" => "capability not granted in agent manifest"
+          "reason" => reason
         })
 
-        []
+        if expects_effect_result?(kind) do
+          [
+            {:immediate_result, effect_id, kind,
+             %{
+               "effect_id" => effect_id,
+               "kind" => kind,
+               "status" => "denied",
+               "reason" => reason
+             }}
+          ]
+        else
+          []
+        end
 
       kind == "llm.invoke" and match?({:error, _}, check_llm_grant(caps, input)) ->
         {:error, reason} = check_llm_grant(caps, input)
@@ -194,7 +239,15 @@ defmodule OxRuntime.CapabilityProxy do
           "reason" => reason
         })
 
-        []
+        [
+          {:immediate_result, effect_id, kind,
+           %{
+             "effect_id" => effect_id,
+             "kind" => kind,
+             "status" => "denied",
+             "reason" => reason
+           }}
+        ]
 
       kind in approval_required ->
         emit_event_fn.("approval.requested", normalized)
@@ -209,6 +262,9 @@ defmodule OxRuntime.CapabilityProxy do
       kind == "aws.request" ->
         [{:aws_request, normalized}]
 
+      kind == "code.eval" ->
+        [{:code_eval, normalized}]
+
       kind == "kv.get" ->
         result_body = execute_kv_get(agent_meta.agent_id, caps, effect_id, input, emit_event_fn)
         [{:immediate_result, effect_id, "kv.get", result_body}]
@@ -218,6 +274,12 @@ defmodule OxRuntime.CapabilityProxy do
         []
     end
   end
+
+  defp expects_effect_result?(kind)
+       when kind in ["llm.invoke", "http.request", "aws.request", "code.eval", "kv.get"],
+       do: true
+
+  defp expects_effect_result?(_), do: false
 
   defp check_llm_grant(caps, input) do
     grant = Map.get(caps, "llm.invoke", %{})
@@ -282,6 +344,7 @@ defmodule OxRuntime.CapabilityProxy do
   defp granted?(_caps, "emit_event"), do: true
   defp granted?(caps, "http.request"), do: Map.has_key?(caps, "http.request")
   defp granted?(caps, "aws.request"), do: Map.has_key?(caps, "aws.request")
+  defp granted?(caps, "code.eval"), do: Map.has_key?(caps, "code.eval")
   defp granted?(caps, "actor.spawn"), do: Map.has_key?(caps, "actor.spawn")
   defp granted?(caps, "llm.invoke"), do: Map.has_key?(caps, "llm.invoke")
   defp granted?(_caps, _other), do: false
@@ -579,6 +642,7 @@ defmodule OxRuntime.CapabilityProxy do
       "allow_regions",
       "allow_methods",
       "allow_path_prefixes",
+      "allow_runtimes",
       "models",
       "providers",
       "allow"
@@ -588,7 +652,12 @@ defmodule OxRuntime.CapabilityProxy do
       "max_tokens_per_call",
       "max_bytes",
       "max_response_bytes",
-      "max_timeout_ms"
+      "max_timeout_ms",
+      "max_fuel",
+      "max_memory_bytes",
+      "max_wall_ms",
+      "max_output_bytes",
+      "max_code_bytes"
     ]
 
     bool_safety_keys = [

@@ -34,6 +34,15 @@ migrate(from_version_bytes, state_bytes) -> Result<state_bytes, Error>
 - **Payload encoding:** UTF-8 JSON bytes in v0 for maximal inspectability and trivial tooling across languages. The ABI is designed so MessagePack or WIT/Component Model canonical ABI can be introduced as `ox-step-v1` later without changing actor lifecycle semantics.
 - **No ambient WASI I/O in v0:** Do not grant `wasi:filesystem`, `wasi:sockets`, or `wasi:http` directly to guests. Time (`ts_ms`), randomness if needed (`seed`), and all external effects flow explicitly through the host envelope.
 
+### Ephemeral Code Sandbox ABI (`code.eval`)
+
+When an LLM harness needs to execute dynamically generated code to compute, transform, or derive results, it emits a `code.eval` effect rather than touching the host OS. `OxRuntime.Egress.CodeEvaluator` spawns a **fresh, zero-import ephemeral Wasmtime Store + Instance** per call using the `ox_eval` ABI:
+
+- Exports: `memory`, `ox_alloc(size: i32) -> i32`, `ox_free(ptr: i32, size: i32)`, `ox_eval(ptr: i32, len: i32) -> i64`
+- Imports: **`%{}` (zero imports)** — no WASI, no sockets, no filesystem, no host env/secrets, deterministic clock injected via request JSON
+- Built-in evaluator: `guests/eval_js` (pure-Rust ES2023+ JS via `boa_engine`, compiled to `wasm32-unknown-unknown`, baked into `/app/priv/evaluators/eval_js.wasm` in the container image)
+- Guardrails: `allow_runtimes`, `max_fuel` (kills infinite loops deterministically), `max_memory_bytes` (`StoreLimits`), `max_wall_ms`, `max_output_bytes`, `max_code_bytes`, plus full support for inline `approval.required_for: ["code.eval"]` and child attenuation.
+
 ## 3. Resource Limits (Per-Step & Per-Agent)
 
 Enforced by Wasmex / Wasmtime and `CapabilityProxy`:

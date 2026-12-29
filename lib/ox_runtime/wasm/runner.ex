@@ -192,6 +192,36 @@ defmodule OxRuntime.Wasm.Runner do
     end
   end
 
+  @spec eval_guest(t(), map()) ::
+          {:ok, %{result: term(), logs: [String.t()], fuel_used: non_neg_integer()}}
+          | {:error, term()}
+  def eval_guest(%__MODULE__{} = runner, request_map) when is_map(request_map) do
+    request_json = Jason.encode!(request_map)
+
+    with :ok <- reset_fuel(runner),
+         {:ok, ptr, len} <- alloc_and_write(runner, request_json),
+         {:ok, packed} <- call_with_timeout(runner, "ox_eval", [ptr, len]),
+         _ <- safe_free(runner, ptr, len),
+         {:ok, decoded} <- read_and_decode_output(runner, packed),
+         {:ok, fuel_used} <- measure_fuel_used(runner) do
+      case decoded do
+        %{"ok" => %{"result" => result} = ok_payload} ->
+          {:ok,
+           %{
+             result: result,
+             logs: Map.get(ok_payload, "logs", []),
+             fuel_used: fuel_used
+           }}
+
+        %{"err" => reason} = err_payload ->
+          {:error, {:eval_error, reason, Map.get(err_payload, "logs", [])}}
+
+        other ->
+          {:error, {:invalid_guest_output, other}}
+      end
+    end
+  end
+
   # -- Helpers --
 
   defp reset_fuel(%__MODULE__{store: store, fuel_limit: limit}) do

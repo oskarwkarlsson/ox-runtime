@@ -6,7 +6,7 @@
 
 A minimal, machine-agnostic runtime for **long-lived, sandboxed LLM agents**, built on **Elixir/OTP (BEAM)** for lifecycle, messaging, and fault tolerance, with **WebAssembly (Wasmtime via Wasmex)** as the security and execution boundary.
 
-> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + multi-provider SSE streaming `llm.invoke` (`OpenAI`, `LiteLLM` proxy, `Anthropic`, custom OpenAI-compatible) + `Dockerfile` & `k8s/` starter manifests. **33/33 ExUnit tests passing.**
+> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + multi-provider SSE streaming `llm.invoke` (`OpenAI`, `LiteLLM` proxy, `Anthropic`) with unified structured tool calling + zero-import ephemeral WASM code sandbox (`code.eval` / ES2023 JS) + `Dockerfile` & `k8s/` starter manifests. **40/40 ExUnit tests passing.**
 
 ---
 
@@ -40,9 +40,10 @@ ox-runtime/
 ├── assets/                # README header artwork
 ├── config/                # Mix configuration (config.exs, test.exs, runtime.exs)
 ├── docs/                  # v0 architecture, lifecycle, protocol, WASM ABI specs
-├── guests/                # Reference WASM guest agents (Rust -> wasm32-unknown-unknown)
-│   ├── chat_agent/        # OpenAI SSE streaming chat guest
-│   └── echo_agent/        # Minimal echo guest
+├── guests/                # Reference WASM guests & evaluators (Rust -> wasm32-unknown-unknown)
+│   ├── chat_agent/        # Multi-step tool-calling & SSE streaming LLM harness guest
+│   ├── echo_agent/        # Minimal echo guest
+│   └── eval_js/           # Zero-import ES2023 JS evaluator WASM module for `code.eval`
 ├── k8s/                   # Hardened Kubernetes starter manifests and deploy guide
 ├── lib/                   # Elixir/OTP runtime (OxRuntime.*) and Mix tasks
 └── test/                  # ExUnit test suite

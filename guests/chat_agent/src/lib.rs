@@ -1,16 +1,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::alloc::{alloc, dealloc, Layout};
+use std::collections::BTreeMap;
 use std::slice;
 
 const SCHEMA_VERSION: u32 = 1;
-const MAX_HISTORY: usize = 40;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ChatTurn {
-    role: String,
-    content: String,
-}
+const MAX_HISTORY: usize = 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct State {
@@ -21,7 +16,17 @@ struct State {
     provider: Option<String>,
     owner: String,
     turn: u64,
-    messages: Vec<ChatTurn>,
+    #[serde(default)]
+    enable_tools: bool,
+    #[serde(default)]
+    enabled_tools: Option<Vec<String>>,
+    #[serde(default = "default_max_tool_rounds")]
+    max_tool_rounds: u32,
+    #[serde(default)]
+    tool_round: u32,
+    #[serde(default)]
+    pending_tools: BTreeMap<String, String>,
+    messages: Vec<Value>,
     pending_reply_to: Option<String>,
 }
 
@@ -35,16 +40,25 @@ struct InitConfig {
     model: String,
     #[serde(default)]
     provider: Option<String>,
+    #[serde(default)]
+    enable_tools: bool,
+    #[serde(default)]
+    enabled_tools: Option<Vec<String>>,
+    #[serde(default = "default_max_tool_rounds")]
+    max_tool_rounds: u32,
 }
 
 fn default_owner() -> String {
     "operator:local".to_string()
 }
 fn default_system() -> String {
-    "You are a concise, helpful assistant running inside ox-runtime.".to_string()
+    "You are a concise, accurate agent running inside ox-runtime. When computation or data processing is needed, use eval_code.".to_string()
 }
 fn default_model() -> String {
     "default".to_string()
+}
+fn default_max_tool_rounds() -> u32 {
+    8
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,6 +114,139 @@ fn err_json(msg: &str) -> i64 {
     write_output(json!({ "err": msg }).to_string().as_bytes())
 }
 
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "eval_code",
+                "description": "Execute JavaScript (ES2023) inside a zero-capability WebAssembly sandbox to compute, parse, filter, or derive answers. Use `return <value>;` to return a JSON result; optional `input` is bound to global `input`, and `console.log(...)` is captured.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": { "type": "string", "description": "JavaScript function body to evaluate (use `return ...;`)" },
+                        "input": { "description": "Optional JSON input data bound to global `input`" },
+                        "runtime": { "type": "string", "enum": ["js"], "default": "js" }
+                    },
+                    "required": ["code"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "http_get",
+                "description": "Send an allowlisted HTTPS GET request through the host egress proxy.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string" }
+                    },
+                    "required": ["url"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "aws_request",
+                "description": "Call an allowlisted AWS service endpoint signed with the pod IAM role.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "service": { "type": "string" },
+                        "region": { "type": "string" },
+                        "method": { "type": "string", "default": "GET" },
+                        "path": { "type": "string", "default": "/" },
+                        "query": { "type": "object" },
+                        "headers": { "type": "object" },
+                        "body": { "type": "string" }
+                    },
+                    "required": ["service"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "kv_get",
+                "description": "Read a JSON value from this agent's scoped key-value store.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "key": { "type": "string" } },
+                    "required": ["key"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "kv_put",
+                "description": "Write a JSON value to this agent's scoped key-value store.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string" },
+                        "value": {}
+                    },
+                    "required": ["key", "value"]
+                }
+            }
+        }
+    ])
+}
+
+fn build_llm_effect(state: &State, suffix: &str) -> Value {
+    let mut llm_messages = vec![json!({
+        "role": "system",
+        "content": state.system_prompt
+    })];
+    llm_messages.extend(state.messages.iter().cloned());
+
+    let mut llm_input = json!({
+        "model": state.model,
+        "messages": llm_messages,
+        "stream": true,
+        "max_tokens": 1024
+    });
+
+    if let Some(ref prov) = state.provider {
+        llm_input["provider"] = json!(prov);
+    }
+
+    if state.enable_tools {
+        let defs = match &state.enabled_tools {
+            Some(allowed) => {
+                let filtered: Vec<Value> = tool_definitions()
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|d| {
+                        d.get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|n| n.as_str())
+                            .map(|name| allowed.iter().any(|a| a == name))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                Value::Array(filtered)
+            }
+            None => tool_definitions(),
+        };
+        if defs.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+            llm_input["tools"] = defs;
+            llm_input["tool_choice"] = json!("auto");
+        }
+    }
+
+    json!({
+        "effect_id": format!("eff_llm_{}_{}", state.turn, suffix),
+        "kind": "llm.invoke",
+        "input": llm_input
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn ox_init(ptr: i32, len: i32) -> i64 {
     let raw = read_bytes(ptr, len);
@@ -109,6 +256,9 @@ pub extern "C" fn ox_init(ptr: i32, len: i32) -> i64 {
             system_prompt: default_system(),
             model: default_model(),
             provider: None,
+            enable_tools: false,
+            enabled_tools: None,
+            max_tool_rounds: default_max_tool_rounds(),
         }
     } else {
         match serde_json::from_slice(raw) {
@@ -124,6 +274,11 @@ pub extern "C" fn ox_init(ptr: i32, len: i32) -> i64 {
         provider: cfg.provider,
         owner: cfg.owner,
         turn: 0,
+        enable_tools: cfg.enable_tools,
+        enabled_tools: cfg.enabled_tools,
+        max_tool_rounds: cfg.max_tool_rounds,
+        tool_round: 0,
+        pending_tools: BTreeMap::new(),
         messages: Vec::new(),
         pending_reply_to: None,
     };
@@ -131,11 +286,104 @@ pub extern "C" fn ox_init(ptr: i32, len: i32) -> i64 {
     ok_json(json!({ "state": state, "effects": [] }))
 }
 
-fn trim_history(messages: &mut Vec<ChatTurn>) {
+fn trim_history(messages: &mut Vec<Value>) {
     if messages.len() > MAX_HISTORY {
         let drop_count = messages.len() - MAX_HISTORY;
         messages.drain(0..drop_count);
     }
+}
+
+fn translate_tool_call(
+    state: &mut State,
+    idx: usize,
+    tc: &Value,
+) -> Result<Value, String> {
+    let tc_id = tc
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("call_0")
+        .to_string();
+    let func = tc.get("function").unwrap_or(&Value::Null);
+    let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_args = func.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+    let args: Value = serde_json::from_str(raw_args)
+        .map_err(|e| format!("invalid JSON arguments for tool {name}: {e}"))?;
+
+    let eff_id = format!("eff_tc_{}_{}_{}", state.turn, state.tool_round, idx);
+
+    let effect = match name {
+        "eval_code" => {
+            let code = args
+                .get("code")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "eval_code requires string 'code'".to_string())?;
+            let runtime = args
+                .get("runtime")
+                .and_then(|v| v.as_str())
+                .unwrap_or("js");
+            let input = args.get("input").cloned().unwrap_or(Value::Null);
+            json!({
+                "effect_id": eff_id,
+                "kind": "code.eval",
+                "input": { "runtime": runtime, "code": code, "input": input }
+            })
+        }
+        "http_get" => {
+            let url = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "http_get requires string 'url'".to_string())?;
+            json!({
+                "effect_id": eff_id,
+                "kind": "http.request",
+                "input": { "method": "GET", "url": url }
+            })
+        }
+        "aws_request" => {
+            json!({
+                "effect_id": eff_id,
+                "kind": "aws.request",
+                "input": args
+            })
+        }
+        "kv_get" => {
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "kv_get requires string 'key'".to_string())?;
+            json!({
+                "effect_id": eff_id,
+                "kind": "kv.get",
+                "input": { "key": key }
+            })
+        }
+        "kv_put" => {
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "kv_put requires string 'key'".to_string())?;
+            let val = args.get("value").cloned().unwrap_or(Value::Null);
+            json!({
+                "effect_id": eff_id,
+                "kind": "kv.put",
+                "input": { "key": key, "value": val }
+            })
+        }
+        other => return Err(format!("unknown tool: {other}")),
+    };
+
+    // kv.put completes synchronously without an effect.result callback; record immediate ack.
+    if name != "kv_put" {
+        state.pending_tools.insert(eff_id, tc_id);
+    } else {
+        state.messages.push(json!({
+            "role": "tool",
+            "tool_call_id": tc_id,
+            "content": "{\"status\":\"ok\"}"
+        }));
+    }
+
+    Ok(effect)
 }
 
 #[no_mangle]
@@ -165,6 +413,8 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                 .to_string();
 
             state.turn += 1;
+            state.tool_round = 0;
+            state.pending_tools.clear();
             state.pending_reply_to = Some(reply_to);
 
             if let Some(url) = text.strip_prefix("fetch ") {
@@ -188,6 +438,17 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                         "effect_id": format!("eff_aws_{}", state.turn),
                         "kind": "aws.request",
                         "input": { "service": service, "method": "GET", "path": path }
+                    }]
+                }));
+            }
+
+            if let Some(code) = text.strip_prefix("eval ") {
+                return ok_json(json!({
+                    "state": state,
+                    "effects": [{
+                        "effect_id": format!("eff_eval_{}", state.turn),
+                        "kind": "code.eval",
+                        "input": { "runtime": "js", "code": code }
                     }]
                 }));
             }
@@ -228,49 +489,53 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                 }));
             }
 
-            state.messages.push(ChatTurn {
-                role: "user".to_string(),
-                content: text,
-            });
+            state.messages.push(json!({
+                "role": "user",
+                "content": text
+            }));
             trim_history(&mut state.messages);
 
-            let mut llm_messages = vec![json!({
-                "role": "system",
-                "content": state.system_prompt
-            })];
-            for m in &state.messages {
-                llm_messages.push(json!({
-                    "role": m.role,
-                    "content": m.content
-                }));
-            }
-
-            let mut llm_input = json!({
-                "model": state.model,
-                "messages": llm_messages,
-                "stream": true,
-                "max_tokens": 1024
-            });
-            if let Some(ref prov) = state.provider {
-                llm_input["provider"] = json!(prov);
-            }
-
+            let llm_effect = build_llm_effect(&state, "0");
             ok_json(json!({
                 "state": state,
-                "effects": [{
-                    "effect_id": format!("eff_llm_{}", state.turn),
-                    "kind": "llm.invoke",
-                    "input": llm_input
-                }]
+                "effects": [llm_effect]
             }))
         }
         "effect.result" => {
+            let effect_id = event
+                .body
+                .get("effect_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let kind = event.body.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             let status = event.body.get("status").and_then(|v| v.as_str()).unwrap_or("");
             let to = state
                 .pending_reply_to
                 .clone()
                 .unwrap_or_else(|| state.owner.clone());
+
+            // If this effect was part of an active LLM tool-calling round, feed it back to the LLM.
+            if let Some(tool_call_id) = state.pending_tools.remove(&effect_id) {
+                let tool_payload = serde_json::to_string(&event.body).unwrap_or_else(|_| "{}".to_string());
+                state.messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "content": tool_payload
+                }));
+                trim_history(&mut state.messages);
+
+                if state.pending_tools.is_empty() {
+                    let round_tag = state.tool_round.to_string();
+                    let next_llm = build_llm_effect(&state, &round_tag);
+                    return ok_json(json!({
+                        "state": state,
+                        "effects": [next_llm]
+                    }));
+                } else {
+                    return ok_json(json!({ "state": state, "effects": [] }));
+                }
+            }
 
             match kind {
                 "llm.invoke" if status == "ok" => {
@@ -280,11 +545,56 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
+                    let tool_calls = event
+                        .body
+                        .get("tool_calls")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
 
-                    state.messages.push(ChatTurn {
-                        role: "assistant".to_string(),
-                        content: reply.clone(),
-                    });
+                    if !tool_calls.is_empty() && state.tool_round < state.max_tool_rounds {
+                        state.tool_round += 1;
+                        state.messages.push(json!({
+                            "role": "assistant",
+                            "content": reply,
+                            "tool_calls": tool_calls
+                        }));
+
+                        let mut effects = Vec::new();
+                        for (idx, tc) in tool_calls.iter().enumerate() {
+                            match translate_tool_call(&mut state, idx, tc) {
+                                Ok(eff) => effects.push(eff),
+                                Err(err_msg) => {
+                                    let tc_id = tc
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("call_0");
+                                    state.messages.push(json!({
+                                        "role": "tool",
+                                        "tool_call_id": tc_id,
+                                        "content": json!({ "status": "error", "error": err_msg }).to_string()
+                                    }));
+                                }
+                            }
+                        }
+                        trim_history(&mut state.messages);
+
+                        if state.pending_tools.is_empty() {
+                            let round_tag = state.tool_round.to_string();
+                            effects.push(build_llm_effect(&state, &round_tag));
+                        }
+
+                        return ok_json(json!({
+                            "state": state,
+                            "effects": effects
+                        }));
+                    }
+
+                    state.tool_round = 0;
+                    state.messages.push(json!({
+                        "role": "assistant",
+                        "content": reply.clone()
+                    }));
                     trim_history(&mut state.messages);
 
                     ok_json(json!({
@@ -296,6 +606,32 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                                 "to": to,
                                 "kind": "chat.message",
                                 "body": { "text": reply }
+                            }
+                        }]
+                    }))
+                }
+                "code.eval" => {
+                    let msg = if status == "ok" {
+                        let res = event.body.get("result").cloned().unwrap_or(Value::Null);
+                        format!("eval ok: {}", res)
+                    } else {
+                        let reason = event
+                            .body
+                            .get("reason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("error");
+                        format!("eval err: {reason}")
+                    };
+
+                    ok_json(json!({
+                        "state": state,
+                        "effects": [{
+                            "effect_id": format!("eff_eval_note_{}", state.turn),
+                            "kind": "send_message",
+                            "input": {
+                                "to": to,
+                                "kind": "chat.message",
+                                "body": { "text": msg }
                             }
                         }]
                     }))

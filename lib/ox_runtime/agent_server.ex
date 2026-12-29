@@ -16,7 +16,7 @@ defmodule OxRuntime.AgentServer do
   use GenServer
 
   alias OxRuntime.{ArtifactCache, CapabilityProxy, EventBus, LlmProvider, Store}
-  alias OxRuntime.Egress.{AwsClient, HttpClient}
+  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, HttpClient}
   alias OxRuntime.Wasm.Runner
 
   @default_max_state_bytes 2 * 1024 * 1024
@@ -382,6 +382,18 @@ defmodule OxRuntime.AgentServer do
 
               {:reply, :ok, reset_idle_timer(state)}
 
+            "code.eval" ->
+              state =
+                start_egress_task(
+                  state,
+                  effect,
+                  "code.eval",
+                  &CodeEvaluator.execute/2,
+                  %{"approved" => true}
+                )
+
+              {:reply, :ok, reset_idle_timer(state)}
+
             "llm.invoke" ->
               state = start_llm_task(state, effect, %{"approved" => true})
               {:reply, :ok, reset_idle_timer(state)}
@@ -522,6 +534,8 @@ defmodule OxRuntime.AgentServer do
                   "kind" => "llm.invoke",
                   "status" => "ok",
                   "text" => completion.text,
+                  "tool_calls" => Map.get(completion, :tool_calls, []),
+                  "finish_reason" => Map.get(completion, :finish_reason),
                   "model" => completion.model
                 })
 
@@ -831,6 +845,11 @@ defmodule OxRuntime.AgentServer do
       {:aws_request, eff}, acc ->
         dispatch_async_if_allowed(acc, eff, "aws.request", fn s ->
           start_egress_task(s, eff, "aws.request", &AwsClient.execute/2)
+        end)
+
+      {:code_eval, eff}, acc ->
+        dispatch_async_if_allowed(acc, eff, "code.eval", fn s ->
+          start_egress_task(s, eff, "code.eval", &CodeEvaluator.execute/2)
         end)
     end)
   end

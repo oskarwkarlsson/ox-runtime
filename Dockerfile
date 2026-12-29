@@ -1,4 +1,13 @@
-# Multi-stage build for ox-runtime Kubernetes pod (Mix release, non-root, minimal runtime).
+# Multi-stage build for ox-runtime Kubernetes pod (Mix release + zero-import WASM evaluator, non-root, minimal runtime).
+FROM rust:1.93-slim-bookworm AS wasm-builder
+
+RUN rustup target add wasm32-unknown-unknown
+
+WORKDIR /src/guests/eval_js
+COPY guests/eval_js ./
+RUN cargo build --release --target wasm32-unknown-unknown
+
+# --- Elixir release stage ---
 FROM hexpm/elixir:1.18.3-erlang-27.3-debian-bookworm-20250317-slim AS builder
 
 ENV MIX_ENV=prod
@@ -39,6 +48,7 @@ ENV LANG=C.UTF-8 \
 
 WORKDIR /app
 COPY --from=builder --chown=1000:1000 /app/_build/prod/rel/ox_runtime ./
+COPY --from=wasm-builder --chown=1000:1000 /src/guests/eval_js/target/wasm32-unknown-unknown/release/eval_js.wasm /app/priv/evaluators/eval_js.wasm
 
 USER 1000:1000
 VOLUME ["/data"]

@@ -1,7 +1,7 @@
 defmodule OxRuntime.LlmProvider.OpenAICompat do
   @moduledoc """
   Shared OpenAI-compatible Chat Completions engine with Server-Sent Events (SSE)
-  streaming using Erlang's built-in `:httpc`.
+  streaming and unified structured tool calling using Erlang's built-in `:httpc`.
 
   Used by `OxRuntime.LlmProvider.OpenAI`, `OxRuntime.LlmProvider.LiteLLM`, and
   any custom OpenAI-compatible backend (vLLM, Ollama, OpenRouter, Together, etc.).
@@ -41,6 +41,8 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
             max_tokens: Map.get(input, "max_tokens", 1024),
             stream: stream?
           }
+          |> maybe_put_tools(Map.get(input, "tools"))
+          |> maybe_put_tool_choice(Map.get(input, "tool_choice"))
           |> maybe_put_stream_options(stream?, Keyword.get(opts, :include_usage, true))
           |> maybe_put_user(Keyword.get(opts, :agent_id))
           |> maybe_put_extra_body(Keyword.get(opts, :extra_body))
@@ -110,6 +112,16 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
       "gpt-4o-mini"
   end
 
+  defp maybe_put_tools(payload, tools) when is_list(tools) and tools != [],
+    do: Map.put(payload, :tools, tools)
+
+  defp maybe_put_tools(payload, _), do: payload
+
+  defp maybe_put_tool_choice(payload, choice) when not is_nil(choice),
+    do: Map.put(payload, :tool_choice, choice)
+
+  defp maybe_put_tool_choice(payload, _), do: payload
+
   defp maybe_put_stream_options(payload, true, true),
     do: Map.put(payload, :stream_options, %{include_usage: true})
 
@@ -141,13 +153,18 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
     case :httpc.request(:post, req, http_opts, [{:body_format, :binary}]) do
       {:ok, {{_http, status, _reason}, _resp_headers, resp_body}} when status in 200..299 ->
         case Jason.decode(resp_body) do
-          {:ok, %{"choices" => [%{"message" => %{"content" => text}} | _]} = parsed} ->
+          {:ok, %{"choices" => [%{"message" => msg} = choice | _]} = parsed} ->
+            text = Map.get(msg, "content") || ""
+            tool_calls = normalize_sync_tool_calls(Map.get(msg, "tool_calls"))
+            finish_reason = Map.get(choice, "finish_reason")
             if is_binary(text) and text != "", do: emit_delta_fn.(text)
             usage = Map.get(parsed, "usage", %{})
 
             {:ok,
              %{
-               text: text || "",
+               text: text,
+               tool_calls: tool_calls,
+               finish_reason: finish_reason,
                model: Map.get(parsed, "model", model),
                input_tokens: Map.get(usage, "prompt_tokens", 0),
                output_tokens: Map.get(usage, "completion_tokens", 0)
@@ -178,6 +195,8 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
         acc = %{
           buffer: "",
           text_parts: [],
+          tool_calls: %{},
+          finish_reason: nil,
           model: model,
           input_tokens: 0,
           output_tokens: 0
@@ -214,6 +233,8 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
         {:ok,
          %{
            text: final_acc.text_parts |> Enum.reverse() |> IO.iodata_to_binary(),
+           tool_calls: finalize_stream_tool_calls(Map.get(final_acc, :tool_calls, %{})),
+           finish_reason: Map.get(final_acc, :finish_reason),
            model: final_acc.model,
            input_tokens: final_acc.input_tokens,
            output_tokens: final_acc.output_tokens
@@ -244,16 +265,35 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
 
         case Jason.decode(json) do
           {:ok, parsed} ->
-            delta = get_in(parsed, ["choices", Access.at(0), "delta", "content"])
+            choice = get_in(parsed, ["choices", Access.at(0)]) || %{}
+            delta = Map.get(choice, "delta") || %{}
+            text_delta = Map.get(delta, "content")
+            tc_deltas = Map.get(delta, "tool_calls")
+            finish_reason = Map.get(choice, "finish_reason")
             usage = Map.get(parsed, "usage")
             model = Map.get(parsed, "model") || acc.model
 
             acc = %{acc | model: model}
 
             acc =
-              if is_binary(delta) and delta != "" do
-                emit_delta_fn.(delta)
-                %{acc | text_parts: [delta | acc.text_parts]}
+              if is_binary(finish_reason) do
+                Map.put(acc, :finish_reason, finish_reason)
+              else
+                acc
+              end
+
+            acc =
+              if is_binary(text_delta) and text_delta != "" do
+                emit_delta_fn.(text_delta)
+                %{acc | text_parts: [text_delta | acc.text_parts]}
+              else
+                acc
+              end
+
+            acc =
+              if is_list(tc_deltas) and tc_deltas != [] do
+                existing = Map.get(acc, :tool_calls, %{})
+                Map.put(acc, :tool_calls, merge_tool_call_deltas(existing, tc_deltas))
               else
                 acc
               end
@@ -276,6 +316,73 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
         acc
     end
   end
+
+  defp merge_tool_call_deltas(acc_map, deltas) do
+    Enum.reduce(deltas, acc_map, fn tc, acc ->
+      idx = Map.get(tc, "index", map_size(acc))
+
+      cur =
+        Map.get(acc, idx, %{
+          id: nil,
+          type: "function",
+          name: "",
+          args_parts: []
+        })
+
+      func = Map.get(tc, "function") || %{}
+      id = Map.get(tc, "id") || cur.id
+      type = Map.get(tc, "type") || cur.type
+
+      name =
+        case Map.get(func, "name") do
+          n when is_binary(n) and n != "" -> cur.name <> n
+          _ -> cur.name
+        end
+
+      args_parts =
+        case Map.get(func, "arguments") do
+          a when is_binary(a) and a != "" -> [a | cur.args_parts]
+          _ -> cur.args_parts
+        end
+
+      Map.put(acc, idx, %{id: id, type: type, name: name, args_parts: args_parts})
+    end)
+  end
+
+  defp finalize_stream_tool_calls(tc_map) when is_map(tc_map) do
+    tc_map
+    |> Enum.sort_by(fn {idx, _} -> idx end)
+    |> Enum.map(fn {idx, tc} ->
+      args = tc.args_parts |> Enum.reverse() |> IO.iodata_to_binary()
+
+      %{
+        "id" => tc.id || "call_#{idx}",
+        "type" => tc.type || "function",
+        "function" => %{
+          "name" => tc.name,
+          "arguments" => if(args == "", do: "{}", else: args)
+        }
+      }
+    end)
+  end
+
+  defp normalize_sync_tool_calls(list) when is_list(list) do
+    Enum.with_index(list)
+    |> Enum.map(fn {tc, idx} ->
+      func = Map.get(tc, "function") || %{}
+
+      %{
+        "id" => Map.get(tc, "id") || "call_#{idx}",
+        "type" => Map.get(tc, "type") || "function",
+        "function" => %{
+          "name" => Map.get(func, "name", ""),
+          "arguments" => Map.get(func, "arguments", "{}")
+        }
+      }
+    end)
+  end
+
+  defp normalize_sync_tool_calls(_), do: []
 
   defp extract_lines(data) do
     parts = String.split(data, "\n")

@@ -9,6 +9,7 @@ Effective Agent Permissions  =  Pod IAM Role  ∩  AgentSpec.capabilities
 ```
 
 - WASM guests have **no** ambient filesystem, sockets, or WASI imports.
+- Host-side `CodeEvaluator` (`code.eval`) executes LLM-generated JavaScript inside a **zero-import ephemeral Wasmtime sandbox** (`/app/priv/evaluators/eval_js.wasm`, pre-built into the image) with strict fuel, linear memory, wall-time, code-size, and output caps—zero host shell/subprocess execution.
 - Host-side `HttpClient` enforces `allow_hosts`, `allow_methods`, `allow_path_prefixes`, HTTPS-only, `autoredirect: false`, and an SSRF blocklist covering `169.254.0.0/16` (IMDS/Pod Identity), loopback, and RFC1918 ranges.
 - Host-side `AwsClient` signs requests with SigV4 using the pod's IAM role (`OxRuntime.Aws.Credentials`), gated by `allow_services`, `allow_regions`, `allow_methods`, and `allow_path_prefixes`. Credentials never enter WASM memory or return to guests.
 - LLM API keys (`OPENAI_API_KEY`, `LITELLM_API_KEY`, `ANTHROPIC_API_KEY`) and proxy URLs (`LITELLM_BASE_URL`) live strictly in the host environment—guests only reference logical provider names (`"litellm"`, `"openai"`, `"anthropic"`) and model aliases.

@@ -1,6 +1,7 @@
 defmodule OxRuntime.LlmProvider.Anthropic do
   @moduledoc """
-  Native Anthropic Messages API provider with Server-Sent Events (SSE) streaming.
+  Native Anthropic Messages API provider with Server-Sent Events (SSE) streaming
+  and transparent bidirectional translation of unified OpenAI-style `tools` / `tool_calls`.
 
   Host environment variables (never exposed to WASM):
   - `ANTHROPIC_API_KEY` (required)
@@ -37,7 +38,7 @@ defmodule OxRuntime.LlmProvider.Anthropic do
         end
 
       stream? = Map.get(input, "stream", true)
-      {system_prompt, messages} = split_system_messages(Map.get(input, "messages", []))
+      {system_prompt, messages} = translate_messages(Map.get(input, "messages", []))
       url = build_messages_url(base_url) |> String.to_charlist()
 
       payload =
@@ -48,6 +49,8 @@ defmodule OxRuntime.LlmProvider.Anthropic do
           stream: stream?
         }
         |> maybe_put_system(system_prompt)
+        |> maybe_put_tools(Map.get(input, "tools"))
+        |> maybe_put_tool_choice(Map.get(input, "tool_choice"))
 
       headers = [
         {~c"x-api-key", String.to_charlist(api_key)},
@@ -86,7 +89,7 @@ defmodule OxRuntime.LlmProvider.Anthropic do
     end
   end
 
-  defp split_system_messages(messages) when is_list(messages) do
+  defp translate_messages(messages) when is_list(messages) do
     {sys_msgs, conv_msgs} =
       Enum.split_with(messages, fn m -> Map.get(m, "role") == "system" end)
 
@@ -96,21 +99,114 @@ defmodule OxRuntime.LlmProvider.Anthropic do
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n\n")
 
-    normalized =
-      Enum.map(conv_msgs, fn m ->
-        %{
-          role: Map.get(m, "role", "user"),
-          content: Map.get(m, "content", "")
-        }
-      end)
+    translated =
+      conv_msgs
+      |> Enum.reduce([], fn m, acc ->
+        case Map.get(m, "role") do
+          "tool" ->
+            block = %{
+              type: "tool_result",
+              tool_use_id: Map.get(m, "tool_call_id", ""),
+              content: to_string(Map.get(m, "content", ""))
+            }
 
-    {system_text, normalized}
+            # Merge consecutive tool results into a single user message for Anthropic.
+            case acc do
+              [%{role: "user", content: blocks} | rest] when is_list(blocks) ->
+                [%{role: "user", content: blocks ++ [block]} | rest]
+
+              _ ->
+                [%{role: "user", content: [block]} | acc]
+            end
+
+          "assistant" ->
+            tool_calls = Map.get(m, "tool_calls")
+
+            if is_list(tool_calls) and tool_calls != [] do
+              text_blocks =
+                case Map.get(m, "content") do
+                  t when is_binary(t) and t != "" -> [%{type: "text", text: t}]
+                  _ -> []
+                end
+
+              tc_blocks =
+                Enum.map(tool_calls, fn tc ->
+                  func = Map.get(tc, "function") || %{}
+                  raw_args = Map.get(func, "arguments", "{}")
+
+                  parsed_input =
+                    case raw_args do
+                      a when is_map(a) ->
+                        a
+
+                      a when is_binary(a) ->
+                        case Jason.decode(a) do
+                          {:ok, map} when is_map(map) -> map
+                          _ -> %{}
+                        end
+
+                      _ ->
+                        %{}
+                    end
+
+                  %{
+                    type: "tool_use",
+                    id: Map.get(tc, "id", ""),
+                    name: Map.get(func, "name", ""),
+                    input: parsed_input
+                  }
+                end)
+
+              [%{role: "assistant", content: text_blocks ++ tc_blocks} | acc]
+            else
+              [%{role: "assistant", content: Map.get(m, "content", "")} | acc]
+            end
+
+          role ->
+            [%{role: role || "user", content: Map.get(m, "content", "")} | acc]
+        end
+      end)
+      |> Enum.reverse()
+
+    {system_text, translated}
   end
 
-  defp split_system_messages(_), do: {"", []}
+  defp translate_messages(_), do: {"", []}
 
   defp maybe_put_system(payload, ""), do: payload
   defp maybe_put_system(payload, sys), do: Map.put(payload, :system, sys)
+
+  defp maybe_put_tools(payload, tools) when is_list(tools) and tools != [] do
+    translated =
+      Enum.map(tools, fn
+        %{"type" => "function", "function" => f} ->
+          %{
+            name: Map.get(f, "name", ""),
+            description: Map.get(f, "description", ""),
+            input_schema: Map.get(f, "parameters") || %{type: "object", properties: %{}}
+          }
+
+        other ->
+          other
+      end)
+
+    Map.put(payload, :tools, translated)
+  end
+
+  defp maybe_put_tools(payload, _), do: payload
+
+  defp maybe_put_tool_choice(payload, "auto"), do: Map.put(payload, :tool_choice, %{type: "auto"})
+
+  defp maybe_put_tool_choice(payload, "required"),
+    do: Map.put(payload, :tool_choice, %{type: "any"})
+
+  defp maybe_put_tool_choice(payload, "none"), do: Map.put(payload, :tool_choice, %{type: "none"})
+
+  defp maybe_put_tool_choice(payload, %{"type" => "function", "function" => %{"name" => name}}) do
+    Map.put(payload, :tool_choice, %{type: "tool", name: name})
+  end
+
+  defp maybe_put_tool_choice(payload, _), do: payload
 
   defp do_sync(req, http_opts, model, emit_delta_fn) do
     case :httpc.request(:post, req, http_opts, [{:body_format, :binary}]) do
@@ -122,12 +218,28 @@ defmodule OxRuntime.LlmProvider.Anthropic do
               |> Enum.filter(&(Map.get(&1, "type") == "text"))
               |> Enum.map_join("", &Map.get(&1, "text", ""))
 
+            tool_calls =
+              blocks
+              |> Enum.filter(&(Map.get(&1, "type") == "tool_use"))
+              |> Enum.map(fn b ->
+                %{
+                  "id" => Map.get(b, "id", ""),
+                  "type" => "function",
+                  "function" => %{
+                    "name" => Map.get(b, "name", ""),
+                    "arguments" => Jason.encode!(Map.get(b, "input", %{}))
+                  }
+                }
+              end)
+
             if text != "", do: emit_delta_fn.(text)
             usage = Map.get(parsed, "usage", %{})
 
             {:ok,
              %{
                text: text,
+               tool_calls: tool_calls,
+               finish_reason: normalize_stop_reason(Map.get(parsed, "stop_reason")),
                model: Map.get(parsed, "model", model),
                input_tokens: Map.get(usage, "input_tokens", 0),
                output_tokens: Map.get(usage, "output_tokens", 0)
@@ -158,6 +270,8 @@ defmodule OxRuntime.LlmProvider.Anthropic do
         acc = %{
           buffer: "",
           text_parts: [],
+          tool_blocks: %{},
+          finish_reason: nil,
           model: model,
           input_tokens: 0,
           output_tokens: 0
@@ -194,6 +308,8 @@ defmodule OxRuntime.LlmProvider.Anthropic do
         {:ok,
          %{
            text: final_acc.text_parts |> Enum.reverse() |> IO.iodata_to_binary(),
+           tool_calls: finalize_tool_blocks(Map.get(final_acc, :tool_blocks, %{})),
+           finish_reason: Map.get(final_acc, :finish_reason),
            model: final_acc.model,
            input_tokens: final_acc.input_tokens,
            output_tokens: final_acc.output_tokens
@@ -229,13 +345,60 @@ defmodule OxRuntime.LlmProvider.Anthropic do
           }
 
         {:ok,
-         %{"type" => "content_block_delta", "delta" => %{"type" => "text_delta", "text" => delta}}}
+         %{
+           "type" => "content_block_start",
+           "index" => idx,
+           "content_block" => %{"type" => "tool_use", "id" => id, "name" => name}
+         }} ->
+          blocks =
+            Map.get(acc, :tool_blocks, %{})
+            |> Map.put(idx, %{id: id, name: name, args_parts: []})
+
+          Map.put(acc, :tool_blocks, blocks)
+
+        {:ok,
+         %{
+           "type" => "content_block_delta",
+           "delta" => %{"type" => "text_delta", "text" => delta}
+         }}
         when is_binary(delta) and delta != "" ->
           emit_delta_fn.(delta)
           %{acc | text_parts: [delta | acc.text_parts]}
 
-        {:ok, %{"type" => "message_delta", "usage" => usage}} when is_map(usage) ->
-          %{acc | output_tokens: Map.get(usage, "output_tokens", acc.output_tokens)}
+        {:ok,
+         %{
+           "type" => "content_block_delta",
+           "index" => idx,
+           "delta" => %{"type" => "input_json_delta", "partial_json" => frag}
+         }}
+        when is_binary(frag) ->
+          blocks = Map.get(acc, :tool_blocks, %{})
+
+          case Map.get(blocks, idx) do
+            nil ->
+              acc
+
+            block ->
+              updated = %{block | args_parts: [frag | block.args_parts]}
+              Map.put(acc, :tool_blocks, Map.put(blocks, idx, updated))
+          end
+
+        {:ok, %{"type" => "message_delta"} = parsed} ->
+          usage = Map.get(parsed, "usage")
+          stop_reason = get_in(parsed, ["delta", "stop_reason"])
+
+          acc =
+            if is_binary(stop_reason) do
+              Map.put(acc, :finish_reason, normalize_stop_reason(stop_reason))
+            else
+              acc
+            end
+
+          if is_map(usage) do
+            %{acc | output_tokens: Map.get(usage, "output_tokens", acc.output_tokens)}
+          else
+            acc
+          end
 
         _ ->
           acc
@@ -244,6 +407,28 @@ defmodule OxRuntime.LlmProvider.Anthropic do
       acc
     end
   end
+
+  defp finalize_tool_blocks(blocks) when is_map(blocks) do
+    blocks
+    |> Enum.sort_by(fn {idx, _} -> idx end)
+    |> Enum.map(fn {_idx, b} ->
+      args = b.args_parts |> Enum.reverse() |> IO.iodata_to_binary()
+
+      %{
+        "id" => b.id,
+        "type" => "function",
+        "function" => %{
+          "name" => b.name,
+          "arguments" => if(args == "", do: "{}", else: args)
+        }
+      }
+    end)
+  end
+
+  defp normalize_stop_reason("tool_use"), do: "tool_calls"
+  defp normalize_stop_reason("end_turn"), do: "stop"
+  defp normalize_stop_reason("max_tokens"), do: "length"
+  defp normalize_stop_reason(other), do: other
 
   defp extract_lines(data) do
     parts = String.split(data, "\n")
