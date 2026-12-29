@@ -657,7 +657,9 @@ defmodule OxRuntime.CapabilityProxy do
       "max_memory_bytes",
       "max_wall_ms",
       "max_output_bytes",
-      "max_code_bytes"
+      "max_code_bytes",
+      "max_compile_fuel",
+      "max_compile_wall_ms"
     ]
 
     bool_safety_keys = [

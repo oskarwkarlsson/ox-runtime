@@ -12,6 +12,7 @@ defmodule OxRuntime.Egress.CodeEvaluator do
   """
 
   alias OxRuntime.ArtifactCache
+  alias OxRuntime.Egress.FtlcCompiler
   alias OxRuntime.Wasm.Runner
 
   @default_runtime "js"
@@ -29,33 +30,55 @@ defmodule OxRuntime.Egress.CodeEvaluator do
       |> to_string()
       |> String.trim()
       |> String.downcase()
+      |> normalize_runtime()
 
     code = Map.get(input, "code")
     eval_input = Map.get(input, "input")
     max_code_bytes = positive_int(Map.get(grant, "max_code_bytes"), @default_max_code_bytes)
 
     with :ok <- check_runtime(runtime, grant),
-         :ok <- check_code(code, max_code_bytes),
-         {:ok, %{sha256: sha256, bytes: bytes}} <- load_evaluator_wasm(runtime) do
+         :ok <- check_code(code, max_code_bytes) do
       limits = build_limits(grant)
 
-      run_ephemeral(bytes, sha256, limits, %{
-        "code" => code,
-        "input" => eval_input,
-        "now_ms" => System.system_time(:millisecond)
-      })
+      case runtime do
+        lang when lang in ["cpp", "c"] ->
+          FtlcCompiler.execute(lang, code, eval_input, limits, grant)
+
+        _ ->
+          case load_evaluator_wasm(runtime) do
+            {:ok, %{sha256: sha256, bytes: bytes}} ->
+              run_ephemeral(bytes, sha256, limits, %{
+                "code" => code,
+                "input" => eval_input,
+                "now_ms" => System.system_time(:millisecond)
+              })
+
+            {:error, reason} ->
+              {:error, %{"status" => "error", "reason" => inspect(reason)}}
+          end
+      end
     else
       {:error, reason} when is_binary(reason) ->
         {:error, %{"status" => "denied", "reason" => reason}}
-
-      {:error, reason} ->
-        {:error, %{"status" => "error", "reason" => inspect(reason)}}
     end
   end
 
+  defp normalize_runtime("c++"), do: "cpp"
+  defp normalize_runtime("cxx"), do: "cpp"
+  defp normalize_runtime("javascript"), do: "js"
+  defp normalize_runtime(other), do: other
+
   defp check_runtime(runtime, grant) do
     allowed =
-      grant |> Map.get("allow_runtimes", [@default_runtime]) |> Enum.map(&String.downcase/1)
+      grant
+      |> Map.get("allow_runtimes", [@default_runtime])
+      |> Enum.map(
+        &(&1
+          |> to_string()
+          |> String.trim()
+          |> String.downcase()
+          |> normalize_runtime())
+      )
 
     if "*" in allowed or runtime in allowed do
       :ok

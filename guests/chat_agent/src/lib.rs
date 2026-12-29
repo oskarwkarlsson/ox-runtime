@@ -120,13 +120,13 @@ fn tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "eval_code",
-                "description": "Execute JavaScript (ES2023) inside a zero-capability WebAssembly sandbox to compute, parse, filter, or derive answers. Use `return <value>;` to return a JSON result; optional `input` is bound to global `input`, and `console.log(...)` is captured.",
+                "description": "Execute code inside an isolated WebAssembly sandbox to compute, parse, filter, or derive answers. Supports runtime=\"js\" (ES2023 JavaScript, use `return <value>;` or expression; global `input` holds JSON input) and runtime=\"cpp\" or \"c\" (C++23/C23 compiled by sandboxed ftlc.wasm to WASM and executed in Wasmtime; print JSON or text to stdout, `input` std::string holds JSON input).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "code": { "type": "string", "description": "JavaScript function body to evaluate (use `return ...;`)" },
-                        "input": { "description": "Optional JSON input data bound to global `input`" },
-                        "runtime": { "type": "string", "enum": ["js"], "default": "js" }
+                        "code": { "type": "string", "description": "Source code to evaluate in the chosen runtime" },
+                        "input": { "description": "Optional JSON input passed to the sandbox" },
+                        "runtime": { "type": "string", "enum": ["js", "cpp", "c"], "default": "js" }
                     },
                     "required": ["code"]
                 }
@@ -438,6 +438,17 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                         "effect_id": format!("eff_aws_{}", state.turn),
                         "kind": "aws.request",
                         "input": { "service": service, "method": "GET", "path": path }
+                    }]
+                }));
+            }
+
+            if let Some(code) = text.strip_prefix("evalcpp ") {
+                return ok_json(json!({
+                    "state": state,
+                    "effects": [{
+                        "effect_id": format!("eff_eval_{}", state.turn),
+                        "kind": "code.eval",
+                        "input": { "runtime": "cpp", "code": code }
                     }]
                 }));
             }

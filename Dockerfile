@@ -7,6 +7,34 @@ WORKDIR /src/guests/eval_js
 COPY guests/eval_js ./
 RUN cargo build --release --target wasm32-unknown-unknown
 
+# --- Self-hosted FTLC WASM compiler stage (ftlc.wasm: C23/C++23 -> wasm32-wasi) ---
+FROM debian:bookworm-20250317-slim AS ftlc-builder
+
+ARG FTLC_VERSION=0.5.4
+RUN apt-get update -y && \
+    apt-get install -y --no-install-recommends curl git ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src/ftlc
+RUN set -eux; \
+    ARCH="$(uname -m)"; \
+    case "$ARCH" in \
+      x86_64)  ASSET="ftlc-x64-linux"; SHA="34b5bee74a1f50a0aeea374d0bfaa38757973dea15dae98f3fb5132285d7d3f7" ;; \
+      aarch64) ASSET="ftlc-a64-linux"; SHA="1e63ac208841fcfb80c8973afe1ff97ba67f9b5726decf472aec80c090d60ac5" ;; \
+      *) echo "Unsupported arch: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/rysana-os/ftlc/releases/download/${FTLC_VERSION}/${ASSET}" -o /usr/local/bin/ftlc; \
+    echo "${SHA}  /usr/local/bin/ftlc" | sha256sum -c -; \
+    chmod +x /usr/local/bin/ftlc; \
+    git clone --depth 1 --branch "${FTLC_VERSION}" https://github.com/rysana-os/ftlc.git /src/ftlc; \
+    mkdir -p build/gen/wasm32-wasi build/wasm32-wasi; \
+    ftlc -std=c++23 -O3 src/tools/mkembed.cpp -o build/mkembed; \
+    build/mkembed src build/gen/wasm32-wasi wasm32-wasi; \
+    ftlc -std=c++23 -O3 -DFTL_ARCH_WASM32 -DFTL_OS_WASI -Isrc -Ibuild/gen/wasm32-wasi src/tools/mkimage.cpp -o build/mkimage-wasm32-wasi; \
+    build/mkimage-wasm32-wasi build/gen/wasm32-wasi/libimage.bin build/gen/wasm32-wasi/libimage_embed.cpp; \
+    ftlc -std=c++23 -O3 -Wall -Wextra -Wno-unused-parameter -DFTL_ARCH_WASM32 -DFTL_OS_WASI -Isrc -Ibuild/gen/wasm32-wasi src/unity.cpp -static -o build/cross-wasm32-wasi; \
+    ./build/cross-wasm32-wasi -std=c++23 -O3 -Wall -Wextra -Wno-unused-parameter -DFTL_ARCH_WASM32 -DFTL_OS_WASI -Isrc -Ibuild/gen/wasm32-wasi src/unity.cpp -o build/wasm32-wasi/ftlc.wasm
+
 # --- Elixir release stage ---
 FROM hexpm/elixir:1.18.3-erlang-27.3-debian-bookworm-20250317-slim AS builder
 
@@ -49,6 +77,7 @@ ENV LANG=C.UTF-8 \
 WORKDIR /app
 COPY --from=builder --chown=1000:1000 /app/_build/prod/rel/ox_runtime ./
 COPY --from=wasm-builder --chown=1000:1000 /src/guests/eval_js/target/wasm32-unknown-unknown/release/eval_js.wasm /app/priv/evaluators/eval_js.wasm
+COPY --from=ftlc-builder --chown=1000:1000 /src/ftlc/build/wasm32-wasi/ftlc.wasm /app/priv/evaluators/ftlc.wasm
 
 USER 1000:1000
 VOLUME ["/data"]

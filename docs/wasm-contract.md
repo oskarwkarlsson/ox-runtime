@@ -34,14 +34,18 @@ migrate(from_version_bytes, state_bytes) -> Result<state_bytes, Error>
 - **Payload encoding:** UTF-8 JSON bytes in v0 for maximal inspectability and trivial tooling across languages. The ABI is designed so MessagePack or WIT/Component Model canonical ABI can be introduced as `ox-step-v1` later without changing actor lifecycle semantics.
 - **No ambient WASI I/O in v0:** Do not grant `wasi:filesystem`, `wasi:sockets`, or `wasi:http` directly to guests. Time (`ts_ms`), randomness if needed (`seed`), and all external effects flow explicitly through the host envelope.
 
-### Ephemeral Code Sandbox ABI (`code.eval`)
+### Ephemeral Code Sandbox (`code.eval`)
 
-When an LLM harness needs to execute dynamically generated code to compute, transform, or derive results, it emits a `code.eval` effect rather than touching the host OS. `OxRuntime.Egress.CodeEvaluator` spawns a **fresh, zero-import ephemeral Wasmtime Store + Instance** per call using the `ox_eval` ABI:
+When an LLM harness needs to execute dynamically generated code to compute, transform, or derive results, it emits a `code.eval` effect rather than touching the host OS. `OxRuntime.Egress.CodeEvaluator` supports two fully sandboxed execution engines with **zero host subprocesses**:
 
-- Exports: `memory`, `ox_alloc(size: i32) -> i32`, `ox_free(ptr: i32, size: i32)`, `ox_eval(ptr: i32, len: i32) -> i64`
-- Imports: **`%{}` (zero imports)** — no WASI, no sockets, no filesystem, no host env/secrets, deterministic clock injected via request JSON
-- Built-in evaluator: `guests/eval_js` (pure-Rust ES2023+ JS via `boa_engine`, compiled to `wasm32-unknown-unknown`, baked into `/app/priv/evaluators/eval_js.wasm` in the container image)
-- Guardrails: `allow_runtimes`, `max_fuel` (kills infinite loops deterministically), `max_memory_bytes` (`StoreLimits`), `max_wall_ms`, `max_output_bytes`, `max_code_bytes`, plus full support for inline `approval.required_for: ["code.eval"]` and child attenuation.
+1. **ES2023 JavaScript (`runtime: "js"` — zero-import `ox_eval` ABI):**
+   - Exports: `memory`, `ox_alloc`, `ox_free`, `ox_eval(ptr, len) -> i64`; Imports: **`%{}` (zero imports)**
+   - Built-in evaluator: `guests/eval_js` (`boa_engine 0.22` + deterministic `FixedClock` + custom `getrandom`), baked into `/app/priv/evaluators/eval_js.wasm`
+2. **Double-Sandboxed C23 / C++23 Code Mode (`runtime: "cpp"` / `"c"` — WASM compiles WASM):**
+   - **Sandbox 1 (Compiler):** Self-hosted `ftlc.wasm` (built from `rysana-os/ftlc` `wasm32-wasi`, baked into `/app/priv/evaluators/ftlc.wasm`) compiles C23/C++23 snippets into standalone `cell.wasm` modules *inside Wasmtime* (~65–95 ms cold, 0 ms on `ArtifactCache` hit). Its only WASI preopen is an ephemeral empty `/work` dir containing the snippet, with `env: %{}`, Wasmtime fuel/memory caps, structured JSON diagnostics remapped to line 1, and pre-validation blocking host `#include` paths, `.incbin`, and `#embed`.
+   - **Sandbox 2 (Execution):** The freshly compiled `cell.wasm` runs inside a second Wasmtime WASI instance with **`preopen: []` (zero filesystem)**, **`env: %{}`**, in-memory stdio pipes, fuel cap, and `StoreLimits` memory cap.
+
+Guardrails across all runtimes: `allow_runtimes` (default `["js"]`), `max_fuel`, `max_memory_bytes`, `max_wall_ms`, `max_output_bytes`, `max_code_bytes`, `max_compile_fuel`, `max_compile_wall_ms`, plus inline `approval.required_for: ["code.eval"]` and child attenuation.
 
 ## 3. Resource Limits (Per-Step & Per-Agent)
 

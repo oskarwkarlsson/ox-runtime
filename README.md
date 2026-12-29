@@ -6,7 +6,7 @@
 
 A minimal, machine-agnostic runtime for **long-lived, sandboxed LLM agents**, built on **Elixir/OTP (BEAM)** for lifecycle, messaging, and fault tolerance, with **WebAssembly (Wasmtime via Wasmex)** as the security and execution boundary.
 
-> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + multi-provider SSE streaming `llm.invoke` (`OpenAI`, `LiteLLM` proxy, `Anthropic`) with unified structured tool calling + zero-import ephemeral WASM code sandbox (`code.eval` / ES2023 JS) + `Dockerfile` & `k8s/` starter manifests. **40/40 ExUnit tests passing.**
+> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + multi-provider SSE streaming `llm.invoke` (`OpenAI`, `LiteLLM` proxy, `Anthropic`) with unified structured tool calling + ephemeral WASM code sandbox (`code.eval`: zero-import ES2023 JS + double-sandboxed `ftlc.wasm` C23/C++23-to-WASM Code Mode) + `Dockerfile` & `k8s/` starter manifests. **44/44 ExUnit tests passing.**
 
 ---
 
@@ -46,6 +46,7 @@ ox-runtime/
 │   └── eval_js/           # Zero-import ES2023 JS evaluator WASM module for `code.eval`
 ├── k8s/                   # Hardened Kubernetes starter manifests and deploy guide
 ├── lib/                   # Elixir/OTP runtime (OxRuntime.*) and Mix tasks
+├── scripts/               # Local evaluator build helper (`build_evaluators.sh`)
 └── test/                  # ExUnit test suite
 ```
 

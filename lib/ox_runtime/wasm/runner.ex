@@ -222,6 +222,164 @@ defmodule OxRuntime.Wasm.Runner do
     end
   end
 
+  @doc """
+  Executes a WASI command module (`_start`) inside an isolated, fuel- and
+  memory-bounded Wasmtime store with in-memory piped stdio and explicit WASI
+  capabilities (zero ambient env, zero preopened dirs unless explicitly passed).
+  """
+  @spec run_wasi(binary(), String.t(), map(), keyword()) ::
+          {:ok,
+           %{
+             stdout: binary(),
+             stderr: binary(),
+             fuel_used: non_neg_integer(),
+             status:
+               :ok
+               | :wasi_exit
+               | :fuel_exhausted
+               | :out_of_memory
+               | :stack_overflow
+               | :wasm_trap
+               | :wall_timeout
+               | {:wasm_error, term()},
+             truncated_stdout: boolean(),
+             truncated_stderr: boolean()
+           }}
+          | {:error, term()}
+  def run_wasi(wasm_bytes, sha256, limits \\ %{}, wasi_opts \\ [])
+      when is_binary(wasm_bytes) do
+    fuel_limit = Map.get(limits, "max_fuel_per_step", @default_fuel)
+    timeout_ms = Map.get(limits, "max_step_wall_ms", @default_timeout_ms)
+    max_memory_bytes = Map.get(limits, "max_memory_bytes", @default_memory_bytes)
+    max_output_bytes = normalize_max_output_bytes(Map.get(limits, "max_output_bytes"))
+
+    stdin_data = Keyword.get(wasi_opts, :stdin, "")
+    args = Keyword.get(wasi_opts, :args, ["cell"])
+    env = Keyword.get(wasi_opts, :env, %{})
+    preopen = Keyword.get(wasi_opts, :preopen, [])
+
+    store_limits = %Wasmex.StoreLimits{
+      memory_size: max_memory_bytes,
+      table_elements: 100_000,
+      instances: 1,
+      tables: 10,
+      memories: 1
+    }
+
+    with {:ok, stdin_pipe} <- Wasmex.Pipe.new(),
+         {:ok, stdout_pipe} <- Wasmex.Pipe.new(),
+         {:ok, stderr_pipe} <- Wasmex.Pipe.new(),
+         :ok <- write_stdin_pipe(stdin_pipe, stdin_data),
+         wasi = %Wasmex.Wasi.WasiOptions{
+           stdin: stdin_pipe,
+           stdout: stdout_pipe,
+           stderr: stderr_pipe,
+           args: args,
+           env: env,
+           preopen: preopen
+         },
+         {:ok, _engine, store, module} <-
+           load_wasi_store_and_module(wasm_bytes, sha256, store_limits, wasi),
+         :ok <- Wasmex.StoreOrCaller.set_fuel(store, fuel_limit),
+         {:ok, instance} <- Wasmex.Instance.new(store, module, %{}),
+         {:ok, pid} <- Wasmex.start_link(%{store: store, module: module, instance: instance}) do
+      try do
+        status =
+          case call_wasi_start(pid, timeout_ms) do
+            :ok -> :ok
+            {:error, reason} -> reason
+          end
+
+        fuel_used =
+          case Wasmex.StoreOrCaller.get_fuel(store) do
+            {:ok, remaining} -> max(0, fuel_limit - remaining)
+            _ -> 0
+          end
+
+        {stdout, trunc_out} = read_pipe_bounded(stdout_pipe, max_output_bytes)
+        {stderr, trunc_err} = read_pipe_bounded(stderr_pipe, max_output_bytes)
+
+        {:ok,
+         %{
+           stdout: stdout,
+           stderr: stderr,
+           fuel_used: fuel_used,
+           status: status,
+           truncated_stdout: trunc_out,
+           truncated_stderr: trunc_err
+         }}
+      after
+        stop_pid(pid)
+      end
+    end
+  end
+
+  defp load_wasi_store_and_module(wasm_bytes, sha256, store_limits, wasi) do
+    case fetch_cached_artifact(sha256) do
+      {:ok, %{engine: engine, serialized: serialized}} ->
+        with {:ok, store} <- Wasmex.Store.new_wasi(wasi, store_limits, engine),
+             {:ok, module} <- Wasmex.Module.unsafe_deserialize(serialized, engine) do
+          {:ok, engine, store, module}
+        end
+
+      :miss ->
+        with {:ok, engine} <- Wasmex.Engine.new(%Wasmex.EngineConfig{consume_fuel: true}),
+             {:ok, store} <- Wasmex.Store.new_wasi(wasi, store_limits, engine),
+             {:ok, module} <- Wasmex.Module.compile(store, wasm_bytes) do
+          {:ok, engine, store, module}
+        end
+    end
+  end
+
+  defp write_stdin_pipe(_pipe, ""), do: :ok
+
+  defp write_stdin_pipe(pipe, data) when is_binary(data) do
+    _ = Wasmex.Pipe.write(pipe, data)
+    _ = Wasmex.Pipe.seek(pipe, 0)
+    :ok
+  end
+
+  defp read_pipe_bounded(pipe, max_bytes) do
+    _ = Wasmex.Pipe.seek(pipe, 0)
+    raw = Wasmex.Pipe.read(pipe) || ""
+
+    if byte_size(raw) > max_bytes do
+      {binary_part(raw, 0, max_bytes), true}
+    else
+      {raw, false}
+    end
+  end
+
+  defp call_wasi_start(pid, timeout_ms) do
+    case Wasmex.call_function(pid, "_start", [], timeout_ms) do
+      {:ok, _} -> :ok
+      {:error, reason} -> {:error, classify_wasm_error(reason)}
+    end
+  catch
+    :exit, {:timeout, _} ->
+      {:error, :wall_timeout}
+
+    :exit, reason ->
+      {:error, {:wasm_exit, reason}}
+  end
+
+  defp stop_pid(pid) when is_pid(pid) do
+    if Process.alive?(pid) do
+      try do
+        GenServer.stop(pid, :normal, 500)
+      catch
+        :exit, {:timeout, _} ->
+          Process.exit(pid, :kill)
+          :ok
+
+        :exit, _ ->
+          :ok
+      end
+    else
+      :ok
+    end
+  end
+
   # -- Helpers --
 
   defp reset_fuel(%__MODULE__{store: store, fuel_limit: limit}) do
@@ -313,6 +471,15 @@ defmodule OxRuntime.Wasm.Runner do
     cond do
       String.contains?(reason, "all fuel consumed") or String.contains?(reason, "fuel") ->
         :fuel_exhausted
+
+      String.contains?(reason, "__ftl_out_of_memory") ->
+        :out_of_memory
+
+      String.contains?(reason, "call stack exhausted") ->
+        :stack_overflow
+
+      String.contains?(reason, "__ftl_exit") ->
+        :wasi_exit
 
       String.contains?(reason, "unreachable") ->
         :wasm_trap
