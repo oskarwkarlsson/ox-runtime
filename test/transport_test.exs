@@ -17,6 +17,7 @@ defmodule OxRuntime.TransportTest do
 
     {:ok, c1} = Client.connect(sock_path)
     {:ok, c2} = Client.connect(sock_path)
+
     on_exit(fn ->
       Client.close(c1)
       Client.close(c2)
@@ -93,6 +94,28 @@ defmodule OxRuntime.TransportTest do
              ev["type"] == "event" and ev["kind"] == "chat.message" and
                get_in(ev, ["payload", "body", "text"]) == "[turn 2] echo: while detached"
            end)
+
+    # Large frame (> 80 KB) round-trip over raw buffered Transport.Client
+    big_text = String.duplicate("x", 80_000)
+
+    assert {:ok, %{"ok" => true}} =
+             Client.request(c2, %{
+               "type" => "message",
+               "from" => "operator:local",
+               "to" => agent_id,
+               "kind" => "chat.message",
+               "delivery" => "queue",
+               "body" => %{"text" => big_text}
+             })
+
+    assert eventually_receive_event(c3, fn ev ->
+             ev["type"] == "event" and ev["kind"] == "chat.message" and
+               get_in(ev, ["payload", "body", "text"]) == "[turn 3] echo: " <> big_text
+           end)
+
+    # Stop agent via UDS
+    assert {:ok, %{"ok" => true, "status" => "terminated"}} =
+             Client.request(c2, %{"type" => "agent.stop", "agent_id" => agent_id})
   end
 
   defp eventually_receive_event(sock, pred, attempts \\ 20)

@@ -34,6 +34,16 @@ spec:
             - name: health
               containerPort: 8080
           env:
+            - name: HOME
+              value: /tmp
+            - name: RELEASE_TMP
+              value: /tmp
+            # Disable Erlang distribution by default so the release never writes
+            # an .erlang.cookie on the read-only root filesystem.
+            # To enable `ox_runtime remote` (distributed Erlang), set
+            # RELEASE_DISTRIBUTION=sname and mount/inject RELEASE_COOKIE from a Secret.
+            - name: RELEASE_DISTRIBUTION
+              value: none
             - name: OX_RUNTIME_DATA_DIR
               value: /data
             - name: OX_RUNTIME_HEALTH_PORT

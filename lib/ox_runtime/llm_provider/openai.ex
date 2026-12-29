@@ -48,9 +48,15 @@ defmodule OxRuntime.LlmProvider.OpenAI do
 
       http_opts = [
         timeout: 60_000,
-        connect_timeout: 10_000,
-        ssl: ssl_opts()
+        connect_timeout: 10_000
       ]
+
+      http_opts =
+        if String.starts_with?(String.downcase(base_url), "https://") do
+          Keyword.put(http_opts, :ssl, ssl_opts())
+        else
+          http_opts
+        end
 
       req = {url, headers, ~c"application/json", Jason.encode!(payload)}
 
@@ -94,7 +100,11 @@ defmodule OxRuntime.LlmProvider.OpenAI do
   end
 
   defp do_stream(req, http_opts, model, emit_delta_fn) do
-    case :httpc.request(:post, req, http_opts, [{:sync, false}, {:stream, :self}, {:body_format, :binary}]) do
+    case :httpc.request(:post, req, http_opts, [
+           {:sync, false},
+           {:stream, :self},
+           {:body_format, :binary}
+         ]) do
       {:ok, req_id} ->
         acc = %{
           buffer: "",
@@ -118,7 +128,10 @@ defmodule OxRuntime.LlmProvider.OpenAI do
 
       {:http, {^req_id, :stream, chunk}} ->
         {lines, rest} = extract_lines(acc.buffer <> chunk)
-        next_acc = Enum.reduce(lines, %{acc | buffer: rest}, &process_sse_line(&1, &2, emit_delta_fn))
+
+        next_acc =
+          Enum.reduce(lines, %{acc | buffer: rest}, &process_sse_line(&1, &2, emit_delta_fn))
+
         consume_sse(req_id, next_acc, emit_delta_fn)
 
       {:http, {^req_id, :stream_end, _headers}} ->

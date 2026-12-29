@@ -37,9 +37,25 @@ kubectl apply -f k8s/networkpolicy.yaml
 kubectl rollout status deployment/ox-runtime
 ```
 
+## Read-Only Root Filesystem (`RELEASE_*` Env Vars)
+
+The container runs as non-root (`1000:1000`) with `readOnlyRootFilesystem: true` and an `emptyDir` mounted at `/tmp`. Both `Dockerfile` and `k8s/deployment.yaml` configure:
+
+- `RELEASE_TMP=/tmp` — Mix release runtime config (`config/runtime.exs`) evaluates into `/tmp` instead of `/app/tmp`.
+- `RELEASE_DISTRIBUTION=none` — disables Erlang distribution so startup never attempts to write `.erlang.cookie` or bind EPMD.
+- `HOME=/tmp` — ensures any tool or library resolving `$HOME` uses a writable directory.
+
+If you need `ox_runtime remote` (distributed Erlang), switch `RELEASE_DISTRIBUTION` to `sname` and provide `RELEASE_COOKIE` via a Kubernetes Secret.
+
 ## Interacting with the Pod (UDS)
 
-Until a remote authenticated WebSocket gateway is enabled, interact via `kubectl exec` against the pod's local Unix socket (`/data/runtime.sock`, mode `0600`) or attach a remote Erlang shell:
+Until a remote authenticated WebSocket gateway is enabled, interact via `kubectl exec` against the pod's local Unix socket (`/data/runtime.sock`, mode `0600`). Mix tasks are not included in releases, so invoke `OxRuntime.CLI.main/1` via `eval`:
+
+```bash
+kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["list"])'
+```
+
+If you have enabled distributed Erlang (`RELEASE_DISTRIBUTION=sname` and `RELEASE_COOKIE`), you can also attach a remote Erlang shell:
 
 ```bash
 kubectl exec -it deploy/ox-runtime -- /app/bin/ox_runtime remote

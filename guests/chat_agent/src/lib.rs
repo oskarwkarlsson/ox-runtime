@@ -172,6 +172,56 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                 }));
             }
 
+            if let Some(rest) = text.strip_prefix("aws ") {
+                let mut parts = rest.splitn(2, ' ');
+                let service = parts.next().unwrap_or("s3").trim();
+                let path = parts.next().unwrap_or("/").trim();
+                return ok_json(json!({
+                    "state": state,
+                    "effects": [{
+                        "effect_id": format!("eff_aws_{}", state.turn),
+                        "kind": "aws.request",
+                        "input": { "service": service, "method": "GET", "path": path }
+                    }]
+                }));
+            }
+
+            if let Some(rest) = text.strip_prefix("kvput ") {
+                let mut parts = rest.splitn(2, ' ');
+                let key = parts.next().unwrap_or("").trim();
+                let val = parts.next().unwrap_or("").trim();
+                return ok_json(json!({
+                    "state": state,
+                    "effects": [{
+                        "effect_id": format!("eff_kvput_{}", state.turn),
+                        "kind": "kv.put",
+                        "input": { "key": key, "value": val }
+                    }]
+                }));
+            }
+
+            if let Some(key) = text.strip_prefix("kvget ") {
+                return ok_json(json!({
+                    "state": state,
+                    "effects": [{
+                        "effect_id": format!("eff_kvget_{}", state.turn),
+                        "kind": "kv.get",
+                        "input": { "key": key.trim() }
+                    }]
+                }));
+            }
+
+            if text == "badkv" {
+                return ok_json(json!({
+                    "state": state,
+                    "effects": [{
+                        "effect_id": format!("eff_badkv_{}", state.turn),
+                        "kind": "kv.put",
+                        "input": {}
+                    }]
+                }));
+            }
+
             state.messages.push(ChatTurn {
                 role: "user".to_string(),
                 content: text,
@@ -241,7 +291,12 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                 }
                 "http.request" => {
                     let msg = if status == "ok" || status == "completed" {
-                        "http.request approved and completed".to_string()
+                        if event.body.get("approved").and_then(|v| v.as_bool()) == Some(true) {
+                            "http.request approved and completed".to_string()
+                        } else {
+                            let body = event.body.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                            format!("http ok: {body}")
+                        }
                     } else {
                         "http.request was denied by operator".to_string()
                     };
@@ -255,6 +310,48 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                                 "to": to,
                                 "kind": "chat.message",
                                 "body": { "text": msg }
+                            }
+                        }]
+                    }))
+                }
+                "aws.request" => {
+                    let msg = if status == "ok" {
+                        let body = event.body.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                        format!("aws ok: {body}")
+                    } else {
+                        let reason = event.body.get("reason").and_then(|v| v.as_str()).unwrap_or("error");
+                        format!("aws err: {reason}")
+                    };
+
+                    ok_json(json!({
+                        "state": state,
+                        "effects": [{
+                            "effect_id": format!("eff_aws_note_{}", state.turn),
+                            "kind": "send_message",
+                            "input": {
+                                "to": to,
+                                "kind": "chat.message",
+                                "body": { "text": msg }
+                            }
+                        }]
+                    }))
+                }
+                "kv.get" => {
+                    let val = event
+                        .body
+                        .get("value")
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "null".to_string());
+
+                    ok_json(json!({
+                        "state": state,
+                        "effects": [{
+                            "effect_id": format!("eff_kv_note_{}", state.turn),
+                            "kind": "send_message",
+                            "input": {
+                                "to": to,
+                                "kind": "chat.message",
+                                "body": { "text": format!("kv={val}") }
                             }
                         }]
                     }))

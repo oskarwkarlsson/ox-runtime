@@ -6,11 +6,13 @@ defmodule OxRuntime.Egress.HttpClient do
   - Explicit host allowlist (exact match or `*.domain.com`; no implicit wildcard).
   - Explicit HTTP method allowlist (defaults to `["GET", "HEAD"]`).
   - Optional path prefix allowlist.
-  - HTTPS-only by default (plain HTTP requires `allow_insecure_http: true` in manifest).
+  - HTTPS-only by default (plain HTTP requires host env `:allow_insecure_http`).
   - DNS resolution + private/link-local/loopback IP blocklist (blocks `169.254.169.254`
-    and `169.254.170.23` IMDS / EKS Pod Identity endpoints).
+    and `169.254.170.23` IMDS / EKS Pod Identity endpoints), pinning the validated IP
+    to mitigate DNS rebinding TOCTOU.
+  - Path traversal validation before prefix allowlist checks.
   - `autoredirect: false` so remote servers cannot bounce requests onto internal IPs.
-  - Response size cap and bounded timeouts.
+  - Streaming response size cap and bounded timeouts.
   """
 
   import Bitwise
@@ -33,15 +35,82 @@ defmodule OxRuntime.Egress.HttpClient do
     max_bytes = Map.get(grant, "max_response_bytes", @default_max_bytes)
 
     with {:ok, uri} <- parse_url(url_str),
-         :ok <- check_scheme(uri, grant),
+         :ok <- check_scheme(uri),
+         {:ok, _method_atom} <- parse_method(method),
          :ok <- check_method(method, grant),
          :ok <- check_host_allowlist(uri.host, grant),
-         :ok <- check_path_allowlist(uri.path || "/", grant),
-         :ok <- check_ssrf(uri.host, grant) do
-      perform_request(method, uri, headers, body, timeout_ms, max_bytes)
+         {:ok, normalized_path} <- validate_path(uri.path || "/"),
+         :ok <- check_path_allowlist(normalized_path, grant),
+         {:ok, req_opts} <- check_ssrf_opts(uri.host) do
+      normalized_uri = %{uri | path: normalized_path}
+      perform_request(method, normalized_uri, headers, body, timeout_ms, max_bytes, req_opts)
     else
       {:error, reason} ->
         {:error, %{"status" => "denied", "reason" => reason}}
+    end
+  end
+
+  @doc false
+  def validate_path(nil), do: {:ok, "/"}
+
+  def validate_path(""), do: {:ok, "/"}
+
+  def validate_path(path) when is_binary(path) do
+    cond do
+      String.contains?(path, <<0>>) ->
+        {:error, "path contains null byte"}
+
+      String.contains?(path, "\\") ->
+        {:error, "path contains backslash"}
+
+      String.contains?(path, "..") ->
+        {:error, "path contains traversal sequence"}
+
+      Regex.match?(~r/%2e|%2f|%5c/i, path) ->
+        {:error, "path contains forbidden percent-encoded sequence"}
+
+      not String.starts_with?(path, "/") ->
+        {:error, "path must start with /"}
+
+      true ->
+        {:ok, String.replace(path, ~r"/+", "/")}
+    end
+  end
+
+  def validate_path(_), do: {:error, "invalid path"}
+
+  @doc false
+  def resolve_and_check_ssrf(host) when is_binary(host) do
+    allow_private = Application.get_env(:ox_runtime, :allow_private_ips, false)
+    host_cl = String.to_charlist(host)
+
+    case :inet.parse_address(host_cl) do
+      {:ok, ip} ->
+        if not allow_private and blocked_ip?(ip) do
+          {:error, "ip #{host} blocked by SSRF policy"}
+        else
+          {:ok, ip}
+        end
+
+      {:error, _} ->
+        if allow_private do
+          :ok
+        else
+          v4 = resolve_ips(host_cl, :inet)
+          v6 = resolve_ips(host_cl, :inet6)
+          all = v4 ++ v6
+
+          cond do
+            all == [] ->
+              {:error, "could not resolve host #{host}"}
+
+            Enum.any?(all, &blocked_ip?/1) ->
+              {:error, "host #{host} resolves to a blocked internal/link-local IP"}
+
+            true ->
+              {:ok, hd(all)}
+          end
+        end
     end
   end
 
@@ -111,13 +180,26 @@ defmodule OxRuntime.Egress.HttpClient do
 
   defp parse_url(_), do: {:error, "missing url"}
 
-  defp check_scheme(%URI{scheme: "https"}, _grant), do: :ok
+  defp check_scheme(%URI{scheme: "https"}), do: :ok
 
-  defp check_scheme(%URI{scheme: "http"}, grant) do
-    if Map.get(grant, "allow_insecure_http", false) do
+  defp check_scheme(%URI{scheme: "http"}) do
+    if Application.get_env(:ox_runtime, :allow_insecure_http, false) do
       :ok
     else
       {:error, "plain http is disallowed; use https"}
+    end
+  end
+
+  defp parse_method(method) do
+    case String.upcase(to_string(method)) do
+      "GET" -> {:ok, :get}
+      "HEAD" -> {:ok, :head}
+      "POST" -> {:ok, :post}
+      "PUT" -> {:ok, :put}
+      "PATCH" -> {:ok, :patch}
+      "DELETE" -> {:ok, :delete}
+      "OPTIONS" -> {:ok, :options}
+      other -> {:error, "unsupported http method #{other}"}
     end
   end
 
@@ -155,32 +237,11 @@ defmodule OxRuntime.Egress.HttpClient do
     end
   end
 
-  defp check_ssrf(host, grant) do
-    if Map.get(grant, "allow_private_ips", false) do
-      :ok
-    else
-      host_cl = String.to_charlist(host)
-
-      case :inet.parse_address(host_cl) do
-        {:ok, ip} ->
-          if blocked_ip?(ip), do: {:error, "ip #{host} blocked by SSRF policy"}, else: :ok
-
-        {:error, _} ->
-          v4 = resolve_ips(host_cl, :inet)
-          v6 = resolve_ips(host_cl, :inet6)
-          all = v4 ++ v6
-
-          cond do
-            all == [] ->
-              {:error, "could not resolve host #{host}"}
-
-            Enum.any?(all, &blocked_ip?/1) ->
-              {:error, "host #{host} resolves to a blocked internal/link-local IP"}
-
-            true ->
-              :ok
-          end
-      end
+  defp check_ssrf_opts(host) do
+    case resolve_and_check_ssrf(host) do
+      {:ok, ip} -> {:ok, [connect_ip: ip, sni_host: host]}
+      :ok -> {:ok, []}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -194,60 +255,205 @@ defmodule OxRuntime.Egress.HttpClient do
   # -- Request execution --
 
   @doc false
-  def perform_request(method, %URI{} = uri, headers, body, timeout_ms, max_bytes) do
-    url_cl = uri |> URI.to_string() |> String.to_charlist()
-    req_headers = sanitize_req_headers(headers)
+  def perform_request(method, %URI{} = uri, headers, body, timeout_ms, max_bytes, opts \\ []) do
+    max_bytes =
+      if is_integer(max_bytes) and max_bytes > 0, do: max_bytes, else: @default_max_bytes
 
-    http_opts = [
-      timeout: timeout_ms,
-      connect_timeout: min(timeout_ms, 5_000),
-      autoredirect: false
-    ]
+    case parse_method(method) do
+      {:error, reason} ->
+        {:error, %{"status" => "denied", "reason" => reason}}
 
-    http_opts =
-      if uri.scheme == "https" do
-        Keyword.put(http_opts, :ssl, ssl_opts())
-      else
-        http_opts
-      end
+      {:ok, method_atom} ->
+        connect_ip = Keyword.get(opts, :connect_ip)
+        sni_host = Keyword.get(opts, :sni_host) || uri.host
 
-    method_atom = method |> String.downcase() |> String.to_atom()
+        url_cl = uri |> build_request_url(connect_ip) |> String.to_charlist()
+        base_headers = sanitize_req_headers(headers)
 
-    req =
-      if method_atom in [:get, :head, :delete, :options] and body == "" do
-        {url_cl, req_headers}
-      else
-        content_type = find_content_type(req_headers)
-        {url_cl, req_headers, String.to_charlist(content_type), body}
-      end
+        req_headers =
+          if is_tuple(connect_ip) do
+            base_headers ++ [{~c"host", String.to_charlist(host_header(uri))}]
+          else
+            base_headers
+          end
 
-    case :httpc.request(method_atom, req, http_opts, [{:body_format, :binary}]) do
-      {:ok, {{_http, status, _reason}, resp_headers, resp_body}} ->
-        if byte_size(resp_body) > max_bytes do
-          {:error,
-           %{
-             "status" => "error",
-             "reason" => "response exceeded max_response_bytes (#{max_bytes})"
-           }}
+        http_opts = [
+          timeout: timeout_ms,
+          connect_timeout: min(timeout_ms, 5_000),
+          autoredirect: false
+        ]
+
+        http_opts =
+          if uri.scheme == "https" do
+            Keyword.put(http_opts, :ssl, ssl_opts(sni_host))
+          else
+            http_opts
+          end
+
+        req =
+          if method_atom in [:get, :head, :delete, :options] and body == "" do
+            {url_cl, req_headers}
+          else
+            content_type = find_content_type(req_headers)
+            headers_without_ct = reject_content_type(req_headers)
+            {url_cl, headers_without_ct, String.to_charlist(content_type), body}
+          end
+
+        case :httpc.request(
+               method_atom,
+               req,
+               http_opts,
+               [{:sync, false}, {:stream, :self}, {:body_format, :binary}]
+             ) do
+          {:ok, req_id} ->
+            deadline = System.monotonic_time(:millisecond) + timeout_ms
+            collect_stream(req_id, method_atom, max_bytes, deadline, [], 0, [])
+
+          {:error, reason} ->
+            {:error, %{"status" => "error", "reason" => inspect(reason)}}
+        end
+    end
+  end
+
+  defp collect_stream(req_id, method_atom, max_bytes, deadline, resp_headers, acc_bytes, chunks) do
+    remaining = max(0, deadline - System.monotonic_time(:millisecond))
+
+    receive do
+      {:http, {^req_id, :stream_start, headers}} ->
+        if method_atom != :head and content_length_exceeds?(headers, max_bytes) do
+          :httpc.cancel_request(req_id)
+          drain_req(req_id)
+          size_exceeded_error(max_bytes)
+        else
+          collect_stream(req_id, method_atom, max_bytes, deadline, headers, acc_bytes, chunks)
+        end
+
+      {:http, {^req_id, :stream, chunk}} ->
+        next_bytes = acc_bytes + byte_size(chunk)
+
+        if next_bytes > max_bytes do
+          :httpc.cancel_request(req_id)
+          drain_req(req_id)
+          size_exceeded_error(max_bytes)
+        else
+          collect_stream(
+            req_id,
+            method_atom,
+            max_bytes,
+            deadline,
+            resp_headers,
+            next_bytes,
+            [chunk | chunks]
+          )
+        end
+
+      {:http, {^req_id, :stream_end, end_headers}} ->
+        {:ok,
+         %{
+           "status" => "ok",
+           "http_status" => 200,
+           "headers" => sanitize_resp_headers(resp_headers ++ end_headers),
+           "body" => chunks |> Enum.reverse() |> IO.iodata_to_binary()
+         }}
+
+      {:http, {^req_id, {{_http, status, _reason}, headers, body}}} ->
+        bin = IO.iodata_to_binary(body)
+
+        if byte_size(bin) > max_bytes do
+          size_exceeded_error(max_bytes)
         else
           {:ok,
            %{
              "status" => "ok",
              "http_status" => status,
-             "headers" => sanitize_resp_headers(resp_headers),
-             "body" => resp_body
+             "headers" => sanitize_resp_headers(headers),
+             "body" => bin
            }}
         end
 
-      {:error, reason} ->
+      {:http, {^req_id, {:error, reason}}} ->
         {:error, %{"status" => "error", "reason" => inspect(reason)}}
+    after
+      remaining ->
+        :httpc.cancel_request(req_id)
+        drain_req(req_id)
+        {:error, %{"status" => "error", "reason" => "request timeout"}}
     end
+  end
+
+  defp content_length_exceeds?(headers, max_bytes) do
+    case Enum.find_value(headers, fn {k, v} ->
+           if String.downcase(to_string(k)) == "content-length", do: to_string(v)
+         end) do
+      nil ->
+        false
+
+      val ->
+        case Integer.parse(String.trim(val)) do
+          {len, ""} when len > max_bytes -> true
+          _ -> false
+        end
+    end
+  end
+
+  defp size_exceeded_error(max_bytes) do
+    {:error,
+     %{
+       "status" => "error",
+       "reason" => "response exceeded max_response_bytes (#{max_bytes})"
+     }}
+  end
+
+  defp drain_req(req_id) do
+    receive do
+      {:http, {^req_id, _}} -> drain_req(req_id)
+    after
+      0 -> :ok
+    end
+  end
+
+  defp build_request_url(%URI{} = uri, nil), do: URI.to_string(uri)
+
+  defp build_request_url(%URI{} = uri, ip) when is_tuple(ip) do
+    host_str =
+      case tuple_size(ip) do
+        4 -> :inet.ntoa(ip) |> to_string()
+        8 -> "[#{:inet.ntoa(ip)}]"
+      end
+
+    port_str =
+      cond do
+        uri.scheme == "https" and uri.port in [nil, 443] -> ""
+        uri.scheme == "http" and uri.port in [nil, 80] -> ""
+        is_integer(uri.port) -> ":#{uri.port}"
+        true -> ""
+      end
+
+    path_str = if uri.path in [nil, ""], do: "/", else: uri.path
+    query_str = if uri.query in [nil, ""], do: "", else: "?#{uri.query}"
+
+    "#{uri.scheme}://#{host_str}#{port_str}#{path_str}#{query_str}"
+  end
+
+  defp host_header(%URI{scheme: "https", port: p, host: h}) when p in [nil, 443],
+    do: format_host_only(h)
+
+  defp host_header(%URI{scheme: "http", port: p, host: h}) when p in [nil, 80],
+    do: format_host_only(h)
+
+  defp host_header(%URI{port: nil, host: h}), do: format_host_only(h)
+  defp host_header(%URI{port: p, host: h}), do: "#{format_host_only(h)}:#{p}"
+
+  defp format_host_only(h) do
+    if String.contains?(h, ":") and not String.starts_with?(h, "["), do: "[#{h}]", else: h
   end
 
   defp sanitize_req_headers(headers) when is_map(headers) do
     headers
     |> Enum.reject(fn {k, _} -> String.downcase(to_string(k)) in @blocked_req_headers end)
-    |> Enum.map(fn {k, v} -> {String.to_charlist(to_string(k)), String.to_charlist(to_string(v))} end)
+    |> Enum.map(fn {k, v} ->
+      {String.to_charlist(to_string(k)), String.to_charlist(to_string(v))}
+    end)
   end
 
   defp sanitize_req_headers(_), do: []
@@ -265,6 +471,12 @@ defmodule OxRuntime.Egress.HttpClient do
     end)
   end
 
+  defp reject_content_type(req_headers) do
+    Enum.reject(req_headers, fn {k, _v} ->
+      String.downcase(to_string(k)) == "content-type"
+    end)
+  end
+
   defp normalize_body(nil), do: ""
   defp normalize_body(b) when is_binary(b), do: b
   defp normalize_body(b), do: Jason.encode!(b)
@@ -272,8 +484,11 @@ defmodule OxRuntime.Egress.HttpClient do
   defp clamp_timeout(ms) when is_integer(ms) and ms > 0, do: min(ms, @max_timeout_ms)
   defp clamp_timeout(_), do: @default_timeout_ms
 
-  defp ssl_opts do
-    [
+  defp ssl_opts(sni_host) when is_binary(sni_host) do
+    host_cl = String.to_charlist(sni_host)
+    is_ip = match?({:ok, _}, :inet.parse_address(host_cl))
+
+    base = [
       verify: :verify_peer,
       cacerts: :public_key.cacerts_get(),
       depth: 3,
@@ -281,5 +496,11 @@ defmodule OxRuntime.Egress.HttpClient do
         match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
       ]
     ]
+
+    if is_ip do
+      base
+    else
+      Keyword.put(base, :server_name_indication, host_cl)
+    end
   end
 end

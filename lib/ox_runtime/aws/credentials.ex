@@ -13,6 +13,7 @@ defmodule OxRuntime.Aws.Credentials do
   use GenServer
 
   @refresh_buffer_sec 120
+  @negative_cache_sec 10
 
   def start_link(opts \\ []) do
     name = Keyword.get(opts, :name, __MODULE__)
@@ -39,25 +40,42 @@ defmodule OxRuntime.Aws.Credentials do
 
   @impl true
   def init(_opts) do
-    {:ok, %{creds: nil, expires_at: 0}}
+    {:ok, %{creds: nil, expires_at: 0, last_error: nil, retry_after: 0}}
   end
 
   @impl true
   def handle_call(:fetch, _from, %{creds: creds, expires_at: exp} = state) do
     now = System.system_time(:second)
 
-    if creds != nil and (exp == :never or exp - @refresh_buffer_sec > now) do
-      {:reply, {:ok, creds}, state}
-    else
-      case resolve_chain() do
-        {:ok, new_creds, new_exp} ->
-          {:reply, {:ok, new_creds}, %{state | creds: new_creds, expires_at: new_exp}}
+    cond do
+      creds != nil and (exp == :never or exp - @refresh_buffer_sec > now) ->
+        {:reply, {:ok, creds}, state}
 
-        {:error, reason} ->
-          {:reply, {:error, reason}, state}
-      end
+      state.last_error != nil and now < state.retry_after ->
+        {:reply, {:error, state.last_error}, state}
+
+      true ->
+        case resolve_chain() do
+          {:ok, new_creds, new_exp} ->
+            {:reply, {:ok, new_creds},
+             %{state | creds: new_creds, expires_at: new_exp, last_error: nil, retry_after: 0}}
+
+          {:error, reason} ->
+            next_state =
+              if imds_failure?(reason) do
+                %{state | last_error: reason, retry_after: now + @negative_cache_sec}
+              else
+                state
+              end
+
+            {:reply, {:error, reason}, next_state}
+        end
     end
   end
+
+  defp imds_failure?({:imds_unavailable, _}), do: true
+  defp imds_failure?({:imds_error, _}), do: true
+  defp imds_failure?(_), do: false
 
   defp resolve_chain do
     cond do
@@ -95,35 +113,42 @@ defmodule OxRuntime.Aws.Credentials do
   end
 
   defp from_container_uri(uri) do
-    headers =
-      cond do
-        token_file = System.get_env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") ->
-          case File.read(token_file) do
-            {:ok, tok} -> [{~c"authorization", String.to_charlist(String.trim(tok))}]
-            _ -> []
-          end
+    with {:ok, headers} <- container_auth_headers() do
+      http_opts = [timeout: 5_000, connect_timeout: 3_000]
 
-        tok = System.get_env("AWS_CONTAINER_AUTHORIZATION_TOKEN") ->
-          [{~c"authorization", String.to_charlist(tok)}]
+      http_opts =
+        if String.starts_with?(uri, "https://") do
+          Keyword.put(http_opts, :ssl, ssl_opts())
+        else
+          http_opts
+        end
 
-        true ->
-          []
+      case :httpc.request(:get, {String.to_charlist(uri), headers}, http_opts, []) do
+        {:ok, {{_, 200, _}, _hdrs, body}} ->
+          parse_creds_json(IO.iodata_to_binary(body))
+
+        {:ok, {{_, status, _}, _hdrs, body}} ->
+          {:error, {:container_creds_http_error, status, IO.iodata_to_binary(body)}}
+
+        {:error, reason} ->
+          {:error, {:container_creds_error, reason}}
       end
+    end
+  end
 
-    case :httpc.request(
-           :get,
-           {String.to_charlist(uri), headers},
-           [timeout: 5_000, connect_timeout: 3_000],
-           []
-         ) do
-      {:ok, {{_, 200, _}, _hdrs, body}} ->
-        parse_creds_json(IO.iodata_to_binary(body))
+  defp container_auth_headers do
+    cond do
+      token_file = System.get_env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") ->
+        case File.read(token_file) do
+          {:ok, tok} -> {:ok, [{~c"authorization", String.to_charlist(String.trim(tok))}]}
+          {:error, reason} -> {:error, {:token_file_read_error, reason}}
+        end
 
-      {:ok, {{_, status, _}, _hdrs, body}} ->
-        {:error, {:container_creds_http_error, status, IO.iodata_to_binary(body)}}
+      tok = System.get_env("AWS_CONTAINER_AUTHORIZATION_TOKEN") ->
+        {:ok, [{~c"authorization", String.to_charlist(tok)}]}
 
-      {:error, reason} ->
-        {:error, {:container_creds_error, reason}}
+      true ->
+        {:ok, []}
     end
   end
 
@@ -150,7 +175,8 @@ defmodule OxRuntime.Aws.Credentials do
 
       case :httpc.request(
              :post,
-             {String.to_charlist(endpoint), headers, ~c"application/x-www-form-urlencoded", query},
+             {String.to_charlist(endpoint), headers, ~c"application/x-www-form-urlencoded",
+              query},
              http_opts,
              []
            ) do
@@ -178,7 +204,8 @@ defmodule OxRuntime.Aws.Credentials do
          {:ok, {{_, 200, _}, _h2, role_body}} <-
            :httpc.request(
              :get,
-             {~c"http://169.254.169.254/latest/meta-data/iam/security-credentials/", meta_headers},
+             {~c"http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+              meta_headers},
              opts,
              []
            ),

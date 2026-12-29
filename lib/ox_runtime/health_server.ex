@@ -52,7 +52,7 @@ defmodule OxRuntime.HealthServer do
   defp accept_loop(listen_socket) do
     case :gen_tcp.accept(listen_socket) do
       {:ok, sock} ->
-        spawn(fn -> handle_conn(sock) end)
+        Task.start(fn -> handle_conn(sock) end)
         accept_loop(listen_socket)
 
       {:error, :closed} ->
@@ -66,26 +66,28 @@ defmodule OxRuntime.HealthServer do
   end
 
   defp handle_conn(sock) do
-    case :gen_tcp.recv(sock, 0, 2_000) do
-      {:ok, req} ->
-        {status, body} = route(req)
+    try do
+      case :gen_tcp.recv(sock, 0, 2_000) do
+        {:ok, req} ->
+          {status, body} = route(req)
 
-        resp = [
-          "HTTP/1.1 ",
-          status,
-          "\r\ncontent-type: application/json\r\ncontent-length: ",
-          Integer.to_string(byte_size(body)),
-          "\r\nconnection: close\r\n\r\n",
-          body
-        ]
+          resp = [
+            "HTTP/1.1 ",
+            status,
+            "\r\ncontent-type: application/json\r\ncontent-length: ",
+            Integer.to_string(byte_size(body)),
+            "\r\nconnection: close\r\n\r\n",
+            body
+          ]
 
-        _ = :gen_tcp.send(sock, resp)
+          _ = :gen_tcp.send(sock, resp)
 
-      _ ->
-        :ok
+        _ ->
+          :ok
+      end
+    after
+      :gen_tcp.close(sock)
     end
-
-    :gen_tcp.close(sock)
   end
 
   defp route(req) do
@@ -108,8 +110,34 @@ defmodule OxRuntime.HealthServer do
   end
 
   defp ready? do
-    is_pid(Process.whereis(OxRuntime.Store)) and
-      is_pid(Process.whereis(OxRuntime.ArtifactCache)) and
-      is_pid(Process.whereis(OxRuntime.AgentSupervisor))
+    base_alive? =
+      Enum.all?(
+        [
+          OxRuntime.Store,
+          OxRuntime.ArtifactCache,
+          OxRuntime.AgentSupervisor,
+          OxRuntime.Aws.Credentials
+        ],
+        fn name -> is_pid(Process.whereis(name)) end
+      )
+
+    transport_ok? =
+      if Application.get_env(:ox_runtime, :auto_start_transport, true) do
+        is_pid(Process.whereis(OxRuntime.Transport.UnixSocket))
+      else
+        true
+      end
+
+    base_alive? and transport_ok? and store_responsive?()
+  end
+
+  defp store_responsive? do
+    try do
+      is_list(OxRuntime.Store.list_agents())
+    rescue
+      _ -> false
+    catch
+      _, _ -> false
+    end
   end
 end

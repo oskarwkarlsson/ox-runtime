@@ -29,7 +29,13 @@ defmodule OxRuntime.Aws.SigV4 do
       headers
       |> Enum.map(fn {k, v} -> {String.downcase(k), String.trim(to_string(v))} end)
       |> Enum.reject(fn {k, _} ->
-        k in ["host", "x-amz-date", "x-amz-content-sha256", "x-amz-security-token", "authorization"]
+        k in [
+          "host",
+          "x-amz-date",
+          "x-amz-content-sha256",
+          "x-amz-security-token",
+          "authorization"
+        ]
       end)
 
     extra_headers =
@@ -52,7 +58,7 @@ defmodule OxRuntime.Aws.SigV4 do
       all_headers
       |> Enum.map_join(";", fn {k, _} -> k end)
 
-    canonical_uri = encode_canonical_path(uri.path || "/")
+    canonical_uri = encode_canonical_path(uri.path || "/", service)
     canonical_query = encode_canonical_query(uri.query || "")
 
     canonical_request =
@@ -106,13 +112,44 @@ defmodule OxRuntime.Aws.SigV4 do
     val |> String.trim() |> String.replace(~r/\s+/, " ")
   end
 
-  defp encode_canonical_path(""), do: "/"
+  defp encode_canonical_path("", _service), do: "/"
 
-  defp encode_canonical_path(path) do
+  defp encode_canonical_path(path, "s3") do
+    path
+    |> String.split("/", trim: false)
+    |> Enum.map_join("/", &encode_s3_segment/1)
+  end
+
+  defp encode_canonical_path(path, _service) do
     path
     |> String.split("/", trim: false)
     |> Enum.map_join("/", &uri_encode_rfc3986/1)
   end
+
+  defp encode_s3_segment(segment), do: do_encode_s3_segment(segment, "")
+
+  defp do_encode_s3_segment("", acc), do: acc
+
+  defp do_encode_s3_segment(<<"%", h1, h2, rest::binary>>, acc) do
+    if hex_digit?(h1) and hex_digit?(h2) do
+      do_encode_s3_segment(rest, acc <> <<"%", h1, h2>>)
+    else
+      do_encode_s3_segment(<<h1, h2, rest::binary>>, acc <> "%25")
+    end
+  end
+
+  defp do_encode_s3_segment(<<byte, rest::binary>>, acc) do
+    encoded =
+      if URI.char_unreserved?(byte) do
+        <<byte>>
+      else
+        "%" <> Base.encode16(<<byte>>, case: :upper)
+      end
+
+    do_encode_s3_segment(rest, acc <> encoded)
+  end
+
+  defp hex_digit?(c), do: c in ?0..?9 or c in ?A..?F or c in ?a..?f
 
   defp encode_canonical_query(""), do: ""
 

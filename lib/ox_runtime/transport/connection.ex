@@ -7,6 +7,8 @@ defmodule OxRuntime.Transport.Connection do
 
   alias OxRuntime.{EventBus, Store}
 
+  @max_buffer_bytes 16 * 1024 * 1024
+
   def start(socket) do
     GenServer.start(__MODULE__, socket)
   end
@@ -31,34 +33,45 @@ defmodule OxRuntime.Transport.Connection do
   end
 
   def handle_info({:tcp, socket, chunk}, state) do
-    {lines, rest} = extract_lines(state.buffer <> chunk)
+    if byte_size(state.buffer) + byte_size(chunk) > @max_buffer_bytes do
+      send_frame(socket, %{
+        "v" => 0,
+        "type" => "error",
+        "error" => "frame_too_large",
+        "detail" => "buffer exceeded #{@max_buffer_bytes} bytes"
+      })
 
-    next_state =
-      Enum.reduce(lines, %{state | buffer: rest}, fn line, acc ->
-        trimmed = String.trim(line)
+      {:stop, :normal, state}
+    else
+      {lines, rest} = extract_lines(state.buffer <> chunk)
 
-        if trimmed == "" do
-          acc
-        else
-          case Jason.decode(trimmed) do
-            {:ok, frame} when is_map(frame) ->
-              handle_frame(frame, acc)
+      next_state =
+        Enum.reduce(lines, %{state | buffer: rest}, fn line, acc ->
+          trimmed = String.trim(line)
 
-            {:error, reason} ->
-              send_frame(socket, %{
-                "v" => 0,
-                "type" => "error",
-                "error" => "invalid_json",
-                "detail" => Exception.message(reason)
-              })
+          if trimmed == "" do
+            acc
+          else
+            case Jason.decode(trimmed) do
+              {:ok, frame} when is_map(frame) ->
+                handle_frame(frame, acc)
 
-              acc
+              {:error, reason} ->
+                send_frame(socket, %{
+                  "v" => 0,
+                  "type" => "error",
+                  "error" => "invalid_json",
+                  "detail" => Exception.message(reason)
+                })
+
+                acc
+            end
           end
-        end
-      end)
+        end)
 
-    :inet.setopts(socket, active: :once)
-    {:noreply, next_state}
+      :inet.setopts(socket, active: :once)
+      {:noreply, next_state}
+    end
   end
 
   def handle_info({:tcp_closed, _socket}, state) do
@@ -176,6 +189,15 @@ defmodule OxRuntime.Transport.Connection do
   defp handle_frame(%{"type" => "agent.hibernate", "agent_id" => agent_id} = frame, state) do
     case OxRuntime.hibernate_agent(agent_id) do
       :ok -> reply_ok(state.socket, frame, %{"agent_id" => agent_id, "status" => "hibernated"})
+      {:error, reason} -> reply_err(state.socket, frame, inspect(reason))
+    end
+
+    state
+  end
+
+  defp handle_frame(%{"type" => "agent.stop", "agent_id" => agent_id} = frame, state) do
+    case OxRuntime.stop_agent(agent_id) do
+      :ok -> reply_ok(state.socket, frame, %{"agent_id" => agent_id, "status" => "terminated"})
       {:error, reason} -> reply_err(state.socket, frame, inspect(reason))
     end
 

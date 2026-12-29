@@ -25,4 +25,8 @@ defmodule OxRuntime.StoreBehaviour do
   @callback kv_get(String.t(), String.t()) :: {:ok, String.t() | nil} | {:error, term()}
   @callback kv_put(String.t(), String.t(), String.t()) :: :ok | {:error, term()}
   @callback kv_delete(String.t(), String.t()) :: :ok | {:error, term()}
+
+  @callback put_approval(String.t(), map()) :: :ok | {:error, term()}
+  @callback delete_approval(String.t()) :: :ok | {:error, term()}
+  @callback list_approvals(String.t()) :: [map()]
 end

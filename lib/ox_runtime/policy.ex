@@ -1,0 +1,125 @@
+defmodule OxRuntime.Policy do
+  @moduledoc """
+  Host-side policy ceiling enforcement for incoming `AgentSpec` manifests.
+
+  Ensures untrusted agent specs can never exceed operator-configured resource
+  ceilings, inject host-only egress toggles, or claim disallowed capabilities.
+  """
+
+  @default_ceilings %{
+    max_memory_bytes: 134_217_728,
+    max_fuel_per_step: 200_000_000,
+    max_step_wall_ms: 5_000,
+    max_state_bytes: 2_097_152,
+    max_output_bytes: 4 * 1024 * 1024,
+    max_in_flight_effects: 16
+  }
+
+  @ceiling_keys [
+    {"max_memory_bytes", :max_memory_bytes},
+    {"max_fuel_per_step", :max_fuel_per_step},
+    {"max_step_wall_ms", :max_step_wall_ms},
+    {"max_state_bytes", :max_state_bytes},
+    {"max_output_bytes", :max_output_bytes},
+    {"max_in_flight_effects", :max_in_flight_effects}
+  ]
+
+  @host_only_http_keys [
+    "allow_private_ips",
+    "allow_insecure_http",
+    :allow_private_ips,
+    :allow_insecure_http
+  ]
+
+  @spec clamp_spec(map()) :: {:ok, map()} | {:error, term()}
+  def clamp_spec(spec) when is_map(spec) do
+    policy = load_policy()
+
+    with {:ok, limits} <- clamp_limits(Map.get(spec, "limits"), policy),
+         {:ok, capabilities} <- sanitize_capabilities(Map.get(spec, "capabilities"), policy) do
+      updated =
+        spec
+        |> Map.put("limits", limits)
+        |> maybe_put_capabilities(capabilities, Map.has_key?(spec, "capabilities"))
+
+      {:ok, updated}
+    end
+  end
+
+  def clamp_spec(other), do: {:error, {:invalid_spec, other}}
+
+  defp load_policy do
+    raw = Application.get_env(:ox_runtime, :policy, %{})
+
+    cond do
+      is_map(raw) -> raw
+      Keyword.keyword?(raw) -> Map.new(raw)
+      true -> %{}
+    end
+  end
+
+  defp ceiling_for(policy, string_key, atom_key) do
+    Map.get(policy, atom_key) ||
+      Map.get(policy, string_key) ||
+      Map.fetch!(@default_ceilings, atom_key)
+  end
+
+  defp clamp_limits(nil, policy), do: clamp_limits(%{}, policy)
+
+  defp clamp_limits(limits, policy) when is_map(limits) do
+    Enum.reduce_while(@ceiling_keys, {:ok, limits}, fn {str_key, atom_key}, {:ok, acc} ->
+      ceiling = ceiling_for(policy, str_key, atom_key)
+
+      case Map.get(acc, str_key) do
+        nil ->
+          {:cont, {:ok, Map.put(acc, str_key, ceiling)}}
+
+        val when is_integer(val) and val > 0 ->
+          {:cont, {:ok, Map.put(acc, str_key, min(val, ceiling))}}
+
+        bad ->
+          {:halt, {:error, {:invalid_limit, str_key, bad}}}
+      end
+    end)
+  end
+
+  defp clamp_limits(other, _policy), do: {:error, {:invalid_limits, other}}
+
+  defp sanitize_capabilities(nil, _policy), do: {:ok, %{}}
+
+  defp sanitize_capabilities(caps, policy) when is_map(caps) do
+    allowed = Map.get(policy, :allowed_capabilities, Map.get(policy, "allowed_capabilities"))
+
+    with :ok <- check_allowed_capabilities(caps, allowed) do
+      sanitized =
+        case Map.get(caps, "http.request") do
+          http_grant when is_map(http_grant) ->
+            Map.put(caps, "http.request", Map.drop(http_grant, @host_only_http_keys))
+
+          _ ->
+            caps
+        end
+
+      {:ok, sanitized}
+    end
+  end
+
+  defp sanitize_capabilities(other, _policy), do: {:error, {:invalid_capabilities, other}}
+
+  defp check_allowed_capabilities(_caps, nil), do: :ok
+
+  defp check_allowed_capabilities(caps, allowed) when is_list(allowed) do
+    allowed_set = MapSet.new(allowed, &to_string/1)
+
+    case Enum.find(Map.keys(caps), fn key -> not MapSet.member?(allowed_set, to_string(key)) end) do
+      nil -> :ok
+      disallowed -> {:error, {:disallowed_capability, disallowed}}
+    end
+  end
+
+  defp check_allowed_capabilities(_caps, other),
+    do: {:error, {:invalid_allowed_capabilities, other}}
+
+  defp maybe_put_capabilities(spec, caps, true), do: Map.put(spec, "capabilities", caps)
+  defp maybe_put_capabilities(spec, _caps, false), do: spec
+end

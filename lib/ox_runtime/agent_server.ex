@@ -19,6 +19,11 @@ defmodule OxRuntime.AgentServer do
   alias OxRuntime.Egress.{AwsClient, HttpClient}
   alias OxRuntime.Wasm.Runner
 
+  @default_max_state_bytes 2 * 1024 * 1024
+  @default_max_in_flight_effects 16
+  @input_usd_per_token 3.0e-6
+  @output_usd_per_token 15.0e-6
+
   defstruct [
     :agent_id,
     :spec,
@@ -29,8 +34,10 @@ defmodule OxRuntime.AgentServer do
     :seq,
     :runner,
     :idle_timer_ref,
+    spent_usd: 0.0,
     pending_approvals: %{},
-    in_flight_tasks: %{}
+    in_flight_tasks: %{},
+    pending_messages: :queue.new()
   ]
 
   # -- Client API --
@@ -55,6 +62,16 @@ defmodule OxRuntime.AgentServer do
   @spec hibernate(String.t()) :: :ok
   def hibernate(agent_id) do
     GenServer.call(via_tuple(agent_id), :hibernate, 5_000)
+  end
+
+  @spec drain(String.t()) :: :ok
+  def drain(agent_id) do
+    GenServer.call(via_tuple(agent_id), :drain, 5_000)
+  end
+
+  @spec stop(String.t()) :: :ok
+  def stop(agent_id) do
+    GenServer.call(via_tuple(agent_id), :stop, 5_000)
   end
 
   @spec pause(String.t()) :: :ok
@@ -134,6 +151,7 @@ defmodule OxRuntime.AgentServer do
 
   def init({agent_id, :rehydrate}) do
     with {:ok, agent} <- Store.get_agent(agent_id),
+         :ok <- ensure_not_terminated(agent.status),
          {:ok, cp} <- Store.get_checkpoint(agent_id),
          {:ok, %{bytes: bytes}} <- ArtifactCache.get_bytes(agent.artifact_sha256),
          {:ok, runner} <-
@@ -141,11 +159,29 @@ defmodule OxRuntime.AgentServer do
       now = System.system_time(:millisecond)
       :ok = Store.update_agent_status(agent_id, "idle", now)
 
+      pending_approvals =
+        agent_id
+        |> Store.list_approvals()
+        |> Map.new(fn eff -> {eff["effect_id"], eff} end)
+
+      spent_usd =
+        agent_id
+        |> Store.list_events(0)
+        |> Enum.reduce(0.0, fn
+          %{"kind" => "usage.recorded", "payload" => %{"estimated_usd" => usd}}, acc
+          when is_number(usd) ->
+            acc + usd
+
+          _, acc ->
+            acc
+        end)
+
       {:ok, woken_event} =
         emit_event(agent_id, "lifecycle.woken", %{
           "from_status" => agent.status,
           "checkpoint_seq" => cp.seq,
-          "artifact_version" => agent.artifact_version
+          "artifact_version" => agent.artifact_version,
+          "pending_approvals" => map_size(pending_approvals)
         })
 
       state = %__MODULE__{
@@ -156,7 +192,9 @@ defmodule OxRuntime.AgentServer do
         artifact_version: agent.artifact_version,
         state_json: cp.state_json,
         seq: woken_event["seq"],
-        runner: runner
+        runner: runner,
+        spent_usd: spent_usd,
+        pending_approvals: pending_approvals
       }
 
       {:ok, reset_idle_timer(state)}
@@ -167,11 +205,12 @@ defmodule OxRuntime.AgentServer do
 
   @impl true
   def terminate(_reason, %__MODULE__{runner: runner, in_flight_tasks: tasks}) do
-    Enum.each(tasks, fn {_eff_id, pid} ->
-      if Process.alive?(pid), do: Process.exit(pid, :kill)
+    Enum.each(tasks, fn {_eff_id, %{pid: pid, ref: ref}} ->
+      Process.demonitor(ref, [:flush])
+      terminate_task(pid)
     end)
 
-    Runner.stop(runner)
+    if runner != nil, do: Runner.stop(runner)
     :ok
   end
 
@@ -185,7 +224,9 @@ defmodule OxRuntime.AgentServer do
       seq: state.seq,
       state: Jason.decode!(state.state_json),
       pending_approvals: Map.keys(state.pending_approvals),
-      in_flight_effects: Map.keys(state.in_flight_tasks)
+      in_flight_effects: Map.keys(state.in_flight_tasks),
+      queued_messages: :queue.len(state.pending_messages),
+      spent_usd: state.spent_usd
     }
 
     {:reply, info, state}
@@ -194,24 +235,57 @@ defmodule OxRuntime.AgentServer do
   def handle_call(:pause, _from, state) do
     now = System.system_time(:millisecond)
     :ok = Store.update_agent_status(state.agent_id, "paused", now)
-    {:ok, ev} = emit_event(state.agent_id, "lifecycle.paused", %{})
-    {:reply, :ok, cancel_idle_timer(%{state | status: "paused", seq: ev["seq"]})}
+    {_ev, state} = emit_and_track(state, "lifecycle.paused", %{})
+    {:reply, :ok, cancel_idle_timer(%{state | status: "paused"})}
   end
 
   def handle_call(:resume, _from, state) do
     now = System.system_time(:millisecond)
     :ok = Store.update_agent_status(state.agent_id, "idle", now)
-    {:ok, ev} = emit_event(state.agent_id, "lifecycle.resumed", %{})
-    {:reply, :ok, reset_idle_timer(%{state | status: "idle", seq: ev["seq"]})}
+    {_ev, state} = emit_and_track(state, "lifecycle.resumed", %{})
+    state = %{state | status: "idle"}
+    state = maybe_drain_pending_messages(state)
+    {:reply, :ok, reset_idle_timer(state)}
   end
 
   def handle_call(:hibernate, _from, state) do
     now = System.system_time(:millisecond)
-    :ok = Store.put_checkpoint(state.agent_id, state.seq, state.artifact_version, state.state_json)
+
+    :ok =
+      Store.put_checkpoint(state.agent_id, state.seq, state.artifact_version, state.state_json)
+
     :ok = Store.update_agent_status(state.agent_id, "hibernated", now)
-    {:ok, _} = emit_event(state.agent_id, "lifecycle.hibernated", %{"checkpoint_seq" => state.seq})
+    {_ev, state} = emit_and_track(state, "lifecycle.hibernated", %{"checkpoint_seq" => state.seq})
     Registry.unregister(OxRuntime.Registry, state.agent_id)
     {:stop, :normal, :ok, cancel_idle_timer(state)}
+  end
+
+  def handle_call(:drain, _from, state) do
+    state = cancel_in_flight(state, "runtime_drain")
+    now = System.system_time(:millisecond)
+
+    :ok =
+      Store.put_checkpoint(state.agent_id, state.seq, state.artifact_version, state.state_json)
+
+    :ok = Store.update_agent_status(state.agent_id, "hibernated", now)
+
+    {_ev, state} =
+      emit_and_track(state, "lifecycle.hibernated", %{
+        "checkpoint_seq" => state.seq,
+        "reason" => "drain"
+      })
+
+    Registry.unregister(OxRuntime.Registry, state.agent_id)
+    {:stop, :normal, :ok, cancel_idle_timer(state)}
+  end
+
+  def handle_call(:stop, _from, state) do
+    state = cancel_in_flight(state, "agent_stopped")
+    now = System.system_time(:millisecond)
+    :ok = Store.update_agent_status(state.agent_id, "terminated", now)
+    {_ev, state} = emit_and_track(state, "lifecycle.terminated", %{})
+    Registry.unregister(OxRuntime.Registry, state.agent_id)
+    {:stop, :normal, :ok, cancel_idle_timer(%{state | status: "terminated"})}
   end
 
   def handle_call({:upgrade, new_sha256, new_version}, _from, state) do
@@ -229,8 +303,8 @@ defmodule OxRuntime.AgentServer do
         |> put_in(["artifact", "sha256"], new_sha256)
         |> put_in(["artifact", "version"], new_version)
 
-      {:ok, ev} =
-        emit_event(state.agent_id, "lifecycle.upgraded", %{
+      {ev, state} =
+        emit_and_track(state, "lifecycle.upgraded", %{
           "from_version" => state.artifact_version,
           "to_version" => new_version,
           "from_sha256" => state.artifact_sha256,
@@ -240,7 +314,7 @@ defmodule OxRuntime.AgentServer do
 
       :ok = Store.put_checkpoint(state.agent_id, ev["seq"], new_version, new_state_json)
       :ok = Store.update_agent_artifact(state.agent_id, new_sha256, new_version, now)
-      Runner.stop(state.runner)
+      if state.runner != nil, do: Runner.stop(state.runner)
 
       next_state = %{
         state
@@ -248,20 +322,19 @@ defmodule OxRuntime.AgentServer do
           artifact_sha256: new_sha256,
           artifact_version: new_version,
           state_json: new_state_json,
-          seq: ev["seq"],
           runner: new_runner
       }
 
       {:reply, :ok, reset_idle_timer(next_state)}
     else
       {:error, reason} ->
-        {:ok, ev} =
-          emit_event(state.agent_id, "lifecycle.upgrade_failed", %{
+        {_ev, state} =
+          emit_and_track(state, "lifecycle.upgrade_failed", %{
             "target_version" => new_version,
             "reason" => inspect(reason)
           })
 
-        {:reply, {:error, reason}, %{state | seq: ev["seq"]}}
+        {:reply, {:error, reason}, state}
     end
   end
 
@@ -271,46 +344,88 @@ defmodule OxRuntime.AgentServer do
         {:reply, {:error, :approval_not_found}, state}
 
       {effect, remaining} ->
-        {:ok, ev} =
-          emit_event(state.agent_id, "approval.resolved", %{
+        :ok = Store.delete_approval(effect_id)
+
+        {_ev, state} =
+          emit_and_track(state, "approval.resolved", %{
             "effect_id" => effect_id,
             "kind" => effect["kind"],
             "decision" => decision,
             "from" => from
           })
 
-        state = %{state | pending_approvals: remaining, seq: ev["seq"]}
+        state = %{state | pending_approvals: remaining}
 
-        result_body =
-          if decision in ["allow_once", "allow_session"] do
-            meta = %{agent_id: state.agent_id, spec: state.spec}
+        if decision in ["allow_once", "allow_session"] do
+          case effect["kind"] do
+            "http.request" ->
+              state =
+                start_egress_task(
+                  state,
+                  effect,
+                  "http.request",
+                  &HttpClient.execute/2,
+                  %{"approved" => true}
+                )
 
-            CapabilityProxy.execute_approved(meta, effect, fn kind, payload ->
-              {:ok, _} = emit_event(state.agent_id, kind, payload)
-            end)
-          else
-            %{
-              "effect_id" => effect_id,
-              "kind" => effect["kind"],
-              "status" => "denied",
-              "approved" => false
-            }
+              {:reply, :ok, reset_idle_timer(state)}
+
+            "aws.request" ->
+              state =
+                start_egress_task(
+                  state,
+                  effect,
+                  "aws.request",
+                  &AwsClient.execute/2,
+                  %{"approved" => true}
+                )
+
+              {:reply, :ok, reset_idle_timer(state)}
+
+            "llm.invoke" ->
+              state = start_llm_task(state, effect, %{"approved" => true})
+              {:reply, :ok, reset_idle_timer(state)}
+
+            _other ->
+              meta = %{agent_id: state.agent_id, spec: state.spec}
+              seq_key = {__MODULE__, :last_seq}
+              Process.put(seq_key, state.seq)
+
+              result_body =
+                CapabilityProxy.execute_approved(meta, effect, fn kind, payload ->
+                  {:ok, ev} = emit_event(state.agent_id, kind, payload)
+                  Process.put(seq_key, ev["seq"])
+                  ev
+                end)
+
+              state = %{state | seq: Process.delete(seq_key) || state.seq}
+              effect_msg = effect_result_message(state.agent_id, effect_id, result_body)
+
+              case run_step(state, effect_msg) do
+                {:ok, next_state} ->
+                  {:reply, :ok, reset_idle_timer(next_state)}
+
+                {:error, reason, next_state} ->
+                  {:reply, {:error, reason}, reset_idle_timer(next_state)}
+              end
           end
+        else
+          result_body = %{
+            "effect_id" => effect_id,
+            "kind" => effect["kind"],
+            "status" => "denied",
+            "approved" => false
+          }
 
-        effect_msg = %{
-          "v" => 0,
-          "type" => "message",
-          "id" => "msg_eff_#{effect_id}",
-          "from" => "runtime",
-          "to" => state.agent_id,
-          "kind" => "effect.result",
-          "body" => result_body,
-          "ts_ms" => System.system_time(:millisecond)
-        }
+          effect_msg = effect_result_message(state.agent_id, effect_id, result_body)
 
-        case run_step(state, effect_msg) do
-          {:ok, next_state} -> {:reply, :ok, reset_idle_timer(next_state)}
-          {:error, reason, next_state} -> {:reply, {:error, reason}, reset_idle_timer(next_state)}
+          case run_step(state, effect_msg) do
+            {:ok, next_state} ->
+              {:reply, :ok, reset_idle_timer(next_state)}
+
+            {:error, reason, next_state} ->
+              {:reply, {:error, reason}, reset_idle_timer(next_state)}
+          end
         end
     end
   end
@@ -320,210 +435,359 @@ defmodule OxRuntime.AgentServer do
   end
 
   def handle_call({:deliver, message}, _from, state) do
-    state =
-      if Map.get(message, "delivery") == "interrupt" and map_size(state.in_flight_tasks) > 0 do
-        cancel_in_flight(state)
-      else
-        state
-      end
+    delivery = Map.get(message, "delivery", "queue")
 
-    case run_step(state, message) do
-      {:ok, next_state} -> {:reply, :ok, reset_idle_timer(next_state)}
-      {:error, reason, next_state} -> {:reply, {:error, reason}, reset_idle_timer(next_state)}
+    cond do
+      delivery == "interrupt" ->
+        state =
+          if map_size(state.in_flight_tasks) > 0 do
+            cancel_in_flight(state, "interrupted_by_message")
+          else
+            state
+          end
+
+        case run_step(state, message) do
+          {:ok, next_state} -> {:reply, :ok, reset_idle_timer(next_state)}
+          {:error, reason, next_state} -> {:reply, {:error, reason}, reset_idle_timer(next_state)}
+        end
+
+      map_size(state.in_flight_tasks) > 0 ->
+        queue = :queue.in(message, state.pending_messages)
+
+        {_ev, state} =
+          emit_and_track(%{state | pending_messages: queue}, "message.queued", %{
+            "from" => Map.get(message, "from"),
+            "kind" => Map.get(message, "kind"),
+            "queue_depth" => :queue.len(queue)
+          })
+
+        {:reply, :ok, reset_idle_timer(state)}
+
+      true ->
+        case run_step(state, message) do
+          {:ok, next_state} -> {:reply, :ok, reset_idle_timer(next_state)}
+          {:error, reason, next_state} -> {:reply, {:error, reason}, reset_idle_timer(next_state)}
+        end
     end
   end
 
   @impl true
   def handle_info({:llm_completed, effect_id, result}, state) do
-    if Map.has_key?(state.in_flight_tasks, effect_id) do
-      state = %{state | in_flight_tasks: Map.delete(state.in_flight_tasks, effect_id)}
+    handle_info({:llm_completed, effect_id, result, %{}}, state)
+  end
 
-      EventBus.publish(state.agent_id, %{
-        "v" => 0,
-        "type" => "event",
-        "agent_id" => state.agent_id,
-        "seq" => state.seq,
-        "stream_id" => effect_id,
-        "persisted" => false,
-        "kind" => "stream.end",
-        "payload" => %{},
-        "ts_ms" => System.system_time(:millisecond)
-      })
+  def handle_info({:llm_completed, effect_id, result, extra_fields}, state) do
+    case Map.pop(state.in_flight_tasks, effect_id) do
+      {nil, _} ->
+        # Already cancelled via interrupt; ignore stale completion.
+        {:noreply, state}
 
-      body =
-        case result do
-          {:ok, completion} ->
-            {:ok, _} =
-              emit_event(state.agent_id, "usage.recorded", %{
-                "effect_id" => effect_id,
-                "model" => completion.model,
-                "input_tokens" => completion.input_tokens,
-                "output_tokens" => completion.output_tokens
-              })
+      {%{ref: ref}, remaining_tasks} ->
+        Process.demonitor(ref, [:flush])
+        state = %{state | in_flight_tasks: remaining_tasks}
 
-            %{
-              "effect_id" => effect_id,
-              "kind" => "llm.invoke",
-              "status" => "ok",
-              "text" => completion.text,
-              "model" => completion.model
-            }
+        EventBus.publish(state.agent_id, %{
+          "v" => 0,
+          "type" => "event",
+          "agent_id" => state.agent_id,
+          "seq" => state.seq,
+          "stream_id" => effect_id,
+          "persisted" => false,
+          "kind" => "stream.end",
+          "payload" => %{},
+          "ts_ms" => System.system_time(:millisecond)
+        })
 
-          {:error, reason} ->
-            %{
-              "effect_id" => effect_id,
-              "kind" => "llm.invoke",
-              "status" => "error",
-              "error" => inspect(reason)
-            }
-        end
+        {body, state} =
+          case result do
+            {:ok, completion} ->
+              cost = estimate_llm_cost(completion.input_tokens, completion.output_tokens)
 
-      effect_msg = %{
-        "v" => 0,
-        "type" => "message",
-        "id" => "msg_eff_#{effect_id}",
-        "from" => "runtime",
-        "to" => state.agent_id,
-        "kind" => "effect.result",
-        "body" => body,
-        "ts_ms" => System.system_time(:millisecond)
-      }
+              {_ev, state} =
+                emit_and_track(state, "usage.recorded", %{
+                  "effect_id" => effect_id,
+                  "model" => completion.model,
+                  "input_tokens" => completion.input_tokens,
+                  "output_tokens" => completion.output_tokens,
+                  "estimated_usd" => cost
+                })
 
-      case run_step(state, effect_msg) do
-        {:ok, next_state} -> {:noreply, reset_idle_timer(next_state)}
-        {:error, _reason, next_state} -> {:noreply, reset_idle_timer(next_state)}
-      end
-    else
-      # Already cancelled via interrupt; ignore stale completion.
-      {:noreply, state}
+              state = %{state | spent_usd: state.spent_usd + cost}
+
+              result_body =
+                extra_fields
+                |> Map.merge(%{
+                  "effect_id" => effect_id,
+                  "kind" => "llm.invoke",
+                  "status" => "ok",
+                  "text" => completion.text,
+                  "model" => completion.model
+                })
+
+              {result_body, state}
+
+            {:error, reason} ->
+              result_body =
+                extra_fields
+                |> Map.merge(%{
+                  "effect_id" => effect_id,
+                  "kind" => "llm.invoke",
+                  "status" => "error",
+                  "error" => inspect(reason)
+                })
+
+              {result_body, state}
+          end
+
+        effect_msg = effect_result_message(state.agent_id, effect_id, body)
+
+        state =
+          case run_step(state, effect_msg) do
+            {:ok, next_state} -> next_state
+            {:error, _reason, next_state} -> next_state
+          end
+
+        state = maybe_drain_pending_messages(state)
+        {:noreply, reset_idle_timer(state)}
     end
   end
 
   def handle_info({:egress_completed, effect_id, kind, result}, state) do
-    if Map.has_key?(state.in_flight_tasks, effect_id) do
-      state = %{state | in_flight_tasks: Map.delete(state.in_flight_tasks, effect_id)}
+    handle_info({:egress_completed, effect_id, kind, result, %{}}, state)
+  end
 
-      body =
-        case result do
-          {:ok, res} ->
-            {:ok, _} =
-              emit_event(state.agent_id, "effect.completed", %{
-                "effect_id" => effect_id,
-                "kind" => kind,
-                "http_status" => res["http_status"]
-              })
+  def handle_info({:egress_completed, effect_id, kind, result, extra_fields}, state) do
+    case Map.pop(state.in_flight_tasks, effect_id) do
+      {nil, _} ->
+        {:noreply, state}
 
-            res
-            |> Map.put("effect_id", effect_id)
-            |> Map.put("kind", kind)
+      {%{ref: ref}, remaining_tasks} ->
+        Process.demonitor(ref, [:flush])
+        state = %{state | in_flight_tasks: remaining_tasks}
 
-          {:error, err} ->
-            event_kind = if err["status"] == "denied", do: "capability.denied", else: "effect.completed"
+        {body, state} =
+          case result do
+            {:ok, res} ->
+              {_ev, state} =
+                emit_and_track(state, "effect.completed", %{
+                  "effect_id" => effect_id,
+                  "kind" => kind,
+                  "http_status" => res["http_status"]
+                })
 
-            {:ok, _} =
-              emit_event(state.agent_id, event_kind, %{
-                "effect_id" => effect_id,
-                "kind" => kind,
-                "status" => err["status"],
-                "reason" => err["reason"]
-              })
+              result_body =
+                res
+                |> Map.merge(extra_fields)
+                |> Map.put("effect_id", effect_id)
+                |> Map.put("kind", kind)
 
-            err
-            |> Map.put("effect_id", effect_id)
-            |> Map.put("kind", kind)
-        end
+              {result_body, state}
 
-      effect_msg = %{
-        "v" => 0,
-        "type" => "message",
-        "id" => "msg_eff_#{effect_id}",
-        "from" => "runtime",
-        "to" => state.agent_id,
-        "kind" => "effect.result",
-        "body" => body,
-        "ts_ms" => System.system_time(:millisecond)
-      }
+            {:error, err} ->
+              event_kind =
+                if err["status"] == "denied", do: "capability.denied", else: "effect.completed"
 
+              {_ev, state} =
+                emit_and_track(state, event_kind, %{
+                  "effect_id" => effect_id,
+                  "kind" => kind,
+                  "status" => err["status"],
+                  "reason" => err["reason"]
+                })
+
+              result_body =
+                err
+                |> Map.merge(extra_fields)
+                |> Map.put("effect_id", effect_id)
+                |> Map.put("kind", kind)
+
+              {result_body, state}
+          end
+
+        effect_msg = effect_result_message(state.agent_id, effect_id, body)
+
+        state =
+          case run_step(state, effect_msg) do
+            {:ok, next_state} -> next_state
+            {:error, _reason, next_state} -> next_state
+          end
+
+        state = maybe_drain_pending_messages(state)
+        {:noreply, reset_idle_timer(state)}
+    end
+  end
+
+  def handle_info({:immediate_effect_result, effect_id, _kind, result_body}, state) do
+    effect_msg = effect_result_message(state.agent_id, effect_id, result_body)
+
+    state =
       case run_step(state, effect_msg) do
-        {:ok, next_state} -> {:noreply, reset_idle_timer(next_state)}
-        {:error, _reason, next_state} -> {:noreply, reset_idle_timer(next_state)}
+        {:ok, next_state} -> next_state
+        {:error, _reason, next_state} -> next_state
       end
-    else
-      {:noreply, state}
+
+    state = maybe_drain_pending_messages(state)
+    {:noreply, reset_idle_timer(state)}
+  end
+
+  def handle_info({:DOWN, _ref, :process, _pid, :normal}, state) do
+    {:noreply, state}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
+    case find_task_by_ref(state.in_flight_tasks, ref) do
+      nil ->
+        {:noreply, state}
+
+      {effect_id, %{kind: kind}} ->
+        state = %{state | in_flight_tasks: Map.delete(state.in_flight_tasks, effect_id)}
+        reason_str = inspect(reason)
+
+        {_ev, state} =
+          emit_and_track(state, "effect.completed", %{
+            "effect_id" => effect_id,
+            "kind" => kind,
+            "status" => "error",
+            "reason" => reason_str
+          })
+
+        effect_msg =
+          effect_result_message(state.agent_id, effect_id, %{
+            "effect_id" => effect_id,
+            "kind" => kind,
+            "status" => "error",
+            "reason" => reason_str
+          })
+
+        state =
+          case run_step(state, effect_msg) do
+            {:ok, next_state} -> next_state
+            {:error, _reason, next_state} -> next_state
+          end
+
+        state = maybe_drain_pending_messages(state)
+        {:noreply, reset_idle_timer(state)}
     end
   end
 
   def handle_info(:idle_hibernate, state) do
-    if map_size(state.in_flight_tasks) > 0 or map_size(state.pending_approvals) > 0 do
+    if map_size(state.in_flight_tasks) > 0 or map_size(state.pending_approvals) > 0 or
+         not :queue.is_empty(state.pending_messages) do
       {:noreply, state}
     else
       now = System.system_time(:millisecond)
-      :ok = Store.put_checkpoint(state.agent_id, state.seq, state.artifact_version, state.state_json)
+
+      :ok =
+        Store.put_checkpoint(state.agent_id, state.seq, state.artifact_version, state.state_json)
+
       :ok = Store.update_agent_status(state.agent_id, "hibernated", now)
-      {:ok, _} = emit_event(state.agent_id, "lifecycle.hibernated", %{"checkpoint_seq" => state.seq})
-      {:stop, :normal, state}
+
+      {_ev, state} =
+        emit_and_track(state, "lifecycle.hibernated", %{"checkpoint_seq" => state.seq})
+
+      Registry.unregister(OxRuntime.Registry, state.agent_id)
+      {:stop, :normal, cancel_idle_timer(state)}
     end
   end
 
   # -- Helpers --
 
+  defp ensure_not_terminated("terminated"), do: {:error, :agent_terminated}
+  defp ensure_not_terminated(_status), do: :ok
+
   defp run_step(state, message) do
-    {:ok, in_ev} =
-      emit_event(state.agent_id, "message.received", %{
-        "from" => Map.get(message, "from"),
-        "kind" => Map.get(message, "kind"),
-        "body" => Map.get(message, "body")
-      })
+    case ensure_runner(state) do
+      {:error, :runner_unavailable, state} ->
+        {_ev, state} = emit_and_track(state, "step.faulted", %{"reason" => "runner_unavailable"})
+        {:error, :runner_unavailable, state}
 
-    case Runner.step(state.runner, state.state_json, message) do
-      {:ok, %{state: next_guest_state, effects: effects, fuel_used: fuel_used}} ->
-        next_state_json = Jason.encode!(next_guest_state)
-
-        # Commit checkpoint BEFORE dispatching side effects (no phantom actions on crash).
-        :ok =
-          Store.put_checkpoint(
-            state.agent_id,
-            in_ev["seq"],
-            state.artifact_version,
-            next_state_json
-          )
-
-        {:ok, _} =
-          emit_event(state.agent_id, "usage.recorded", %{
-            "fuel_used" => fuel_used,
-            "seq" => in_ev["seq"]
+      {:ok, state} ->
+        {in_ev, state} =
+          emit_and_track(state, "message.received", %{
+            "from" => Map.get(message, "from"),
+            "kind" => Map.get(message, "kind"),
+            "body" => Map.get(message, "body")
           })
 
-        next_state = %{state | state_json: next_state_json, seq: in_ev["seq"]}
-        {:ok, dispatch_effects(next_state, effects)}
+        case Runner.step(state.runner, state.state_json, message) do
+          {:ok, %{state: next_guest_state, effects: effects, fuel_used: fuel_used}} ->
+            next_state_json = Jason.encode!(next_guest_state)
+            max_bytes = max_state_bytes(state.spec)
 
-      {:error, reason} ->
-        # Step failed/trapped/fuel exhausted: keep previous committed checkpoint intact.
-        {:ok, fault_ev} =
-          emit_event(state.agent_id, "step.faulted", %{
-            "reason" => inspect(reason),
-            "event_seq" => in_ev["seq"]
-          })
+            if byte_size(next_state_json) > max_bytes do
+              {_ev, state} =
+                emit_and_track(state, "step.faulted", %{
+                  "reason" => "state_too_large",
+                  "state_bytes" => byte_size(next_state_json),
+                  "max_state_bytes" => max_bytes,
+                  "event_seq" => in_ev["seq"]
+                })
 
-        next_runner = rebuild_runner(state)
-        {:error, reason, %{state | runner: next_runner, seq: fault_ev["seq"]}}
+              {:error, :state_too_large, state}
+            else
+              # Commit checkpoint BEFORE dispatching side effects (no phantom actions on crash).
+              :ok =
+                Store.put_checkpoint(
+                  state.agent_id,
+                  in_ev["seq"],
+                  state.artifact_version,
+                  next_state_json
+                )
+
+              {_ev, state} =
+                emit_and_track(state, "usage.recorded", %{
+                  "fuel_used" => fuel_used,
+                  "seq" => in_ev["seq"]
+                })
+
+              next_state = %{state | state_json: next_state_json}
+              {:ok, dispatch_effects(next_state, effects)}
+            end
+
+          {:error, reason} ->
+            # Step failed/trapped/fuel exhausted: keep previous committed checkpoint intact.
+            {_ev, state} =
+              emit_and_track(state, "step.faulted", %{
+                "reason" => inspect(reason),
+                "event_seq" => in_ev["seq"]
+              })
+
+            next_runner = rebuild_runner(state)
+            {:error, reason, %{state | runner: next_runner}}
+        end
     end
   end
 
-  defp cancel_in_flight(state) do
-    cancelled_ids = Map.keys(state.in_flight_tasks)
+  defp cancel_in_flight(state, reason) do
+    state =
+      Enum.reduce(state.in_flight_tasks, state, fn {eff_id, %{pid: pid, ref: ref}}, acc ->
+        Process.demonitor(ref, [:flush])
+        terminate_task(pid)
 
-    Enum.each(state.in_flight_tasks, fn {eff_id, pid} ->
-      if Process.alive?(pid), do: Process.exit(pid, :kill)
+        {_ev, acc} =
+          emit_and_track(acc, "effect.cancelled", %{
+            "effect_id" => eff_id,
+            "reason" => reason
+          })
 
-      {:ok, _} =
-        emit_event(state.agent_id, "effect.cancelled", %{
-          "effect_id" => eff_id,
-          "reason" => "interrupted_by_message"
-        })
-    end)
+        acc
+      end)
 
-    %{state | in_flight_tasks: %{}, seq: state.seq + length(cancelled_ids)}
+    %{state | in_flight_tasks: %{}}
+  end
+
+  defp terminate_task(pid) do
+    if Process.alive?(pid) do
+      case Task.Supervisor.terminate_child(OxRuntime.TaskSupervisor, pid) do
+        :ok -> :ok
+        {:error, :not_found} -> Process.exit(pid, :kill)
+      end
+    end
+  end
+
+  defp emit_and_track(state, kind, payload) do
+    {:ok, event} = emit_event(state.agent_id, kind, payload)
+    {event, %{state | seq: event["seq"]}}
   end
 
   defp emit_event(agent_id, kind, payload) do
@@ -534,86 +798,243 @@ defmodule OxRuntime.AgentServer do
 
   defp dispatch_effects(state, effects) do
     meta = %{agent_id: state.agent_id, spec: state.spec}
+    seq_key = {__MODULE__, :last_seq}
+    Process.put(seq_key, state.seq)
 
     deferred =
       CapabilityProxy.execute_effects(meta, effects, fn kind, payload ->
-        {:ok, _} = emit_event(state.agent_id, kind, payload)
+        {:ok, ev} = emit_event(state.agent_id, kind, payload)
+        Process.put(seq_key, ev["seq"])
+        ev
       end)
+
+    state = %{state | seq: Process.delete(seq_key) || state.seq}
 
     Enum.reduce(deferred, state, fn
       {:approval_required, eff}, acc ->
+        :ok = Store.put_approval(acc.agent_id, eff)
         %{acc | pending_approvals: Map.put(acc.pending_approvals, eff["effect_id"], eff)}
 
+      {:immediate_result, effect_id, kind, result_body}, acc ->
+        send(self(), {:immediate_effect_result, effect_id, kind, result_body})
+        acc
+
       {:llm_invoke, eff}, acc ->
-        start_llm_task(acc, eff)
+        dispatch_async_if_allowed(acc, eff, "llm.invoke", &start_llm_task(&1, eff))
 
       {:http_request, eff}, acc ->
-        start_egress_task(acc, eff, "http.request", fn input, grant ->
-          HttpClient.execute(input, grant)
+        dispatch_async_if_allowed(acc, eff, "http.request", fn s ->
+          start_egress_task(s, eff, "http.request", &HttpClient.execute/2)
         end)
 
       {:aws_request, eff}, acc ->
-        start_egress_task(acc, eff, "aws.request", fn input, grant ->
-          AwsClient.execute(input, grant)
+        dispatch_async_if_allowed(acc, eff, "aws.request", fn s ->
+          start_egress_task(s, eff, "aws.request", &AwsClient.execute/2)
         end)
     end)
   end
 
-  defp start_egress_task(state, effect, kind, exec_fn) do
+  defp dispatch_async_if_allowed(state, eff, kind, start_fn) do
+    max_in_flight = max_in_flight_effects(state.spec)
+
+    if map_size(state.in_flight_tasks) >= max_in_flight do
+      effect_id = eff["effect_id"]
+      reason = "max_in_flight_effects exceeded (#{max_in_flight})"
+
+      {_ev, state} =
+        emit_and_track(state, "capability.denied", %{
+          "effect_id" => effect_id,
+          "kind" => kind,
+          "reason" => reason
+        })
+
+      send(
+        self(),
+        {:immediate_effect_result, effect_id, kind,
+         %{
+           "effect_id" => effect_id,
+           "kind" => kind,
+           "status" => "denied",
+           "reason" => reason
+         }}
+      )
+
+      state
+    else
+      start_fn.(state)
+    end
+  end
+
+  defp start_egress_task(state, effect, kind, exec_fn, extra_fields \\ %{}) do
     parent = self()
-    agent_id = state.agent_id
     effect_id = effect["effect_id"]
     input = effect["input"]
     grant = get_in(state.spec, ["capabilities", kind]) || %{}
 
-    {:ok, _} =
-      emit_event(agent_id, "effect.started", %{"effect_id" => effect_id, "kind" => kind})
+    {_ev, state} =
+      emit_and_track(state, "effect.started", %{"effect_id" => effect_id, "kind" => kind})
 
     {:ok, pid} =
-      Task.start(fn ->
+      Task.Supervisor.start_child(OxRuntime.TaskSupervisor, fn ->
         result = exec_fn.(input, grant)
-        send(parent, {:egress_completed, effect_id, kind, result})
+        send(parent, {:egress_completed, effect_id, kind, result, extra_fields})
       end)
 
-    %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, pid)}
+    ref = Process.monitor(pid)
+    entry = %{pid: pid, ref: ref, kind: kind}
+    %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, entry)}
   end
 
-  defp start_llm_task(state, effect) do
-    parent = self()
-    agent_id = state.agent_id
+  defp start_llm_task(state, effect, extra_fields \\ %{}) do
     effect_id = effect["effect_id"]
-    input = effect["input"]
-    provider = LlmProvider.provider()
-    current_seq = state.seq
 
-    {:ok, _} =
-      emit_event(agent_id, "effect.started", %{"effect_id" => effect_id, "kind" => "llm.invoke"})
-
-    {:ok, pid} =
-      Task.start(fn ->
-        emit_delta = fn delta ->
-          EventBus.publish(agent_id, %{
-            "v" => 0,
-            "type" => "event",
-            "agent_id" => agent_id,
-            "seq" => current_seq,
-            "stream_id" => effect_id,
-            "persisted" => false,
-            "kind" => "stream.delta",
-            "payload" => %{"delta" => delta},
-            "ts_ms" => System.system_time(:millisecond)
+    case check_llm_budget(state) do
+      {:error, {:budget_exceeded, budget, spent}} ->
+        {_ev, state} =
+          emit_and_track(state, "budget.exceeded", %{
+            "effect_id" => effect_id,
+            "budget_usd" => budget,
+            "spent_usd" => spent
           })
+
+        send(
+          self(),
+          {:immediate_effect_result, effect_id, "llm.invoke",
+           Map.merge(extra_fields, %{
+             "effect_id" => effect_id,
+             "kind" => "llm.invoke",
+             "status" => "error",
+             "error" => "budget_exceeded"
+           })}
+        )
+
+        state
+
+      :ok ->
+        parent = self()
+        agent_id = state.agent_id
+        input = effect["input"]
+        provider = LlmProvider.provider()
+
+        {_ev, state} =
+          emit_and_track(state, "effect.started", %{
+            "effect_id" => effect_id,
+            "kind" => "llm.invoke"
+          })
+
+        current_seq = state.seq
+
+        {:ok, pid} =
+          Task.Supervisor.start_child(OxRuntime.TaskSupervisor, fn ->
+            emit_delta = fn delta ->
+              EventBus.publish(agent_id, %{
+                "v" => 0,
+                "type" => "event",
+                "agent_id" => agent_id,
+                "seq" => current_seq,
+                "stream_id" => effect_id,
+                "persisted" => false,
+                "kind" => "stream.delta",
+                "payload" => %{"delta" => delta},
+                "ts_ms" => System.system_time(:millisecond)
+              })
+            end
+
+            result = provider.stream_complete(input, emit_delta, [])
+            send(parent, {:llm_completed, effect_id, result, extra_fields})
+          end)
+
+        ref = Process.monitor(pid)
+        entry = %{pid: pid, ref: ref, kind: "llm.invoke"}
+        %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, entry)}
+    end
+  end
+
+  defp maybe_drain_pending_messages(state) do
+    if map_size(state.in_flight_tasks) == 0 and state.status != "paused" do
+      case :queue.out(state.pending_messages) do
+        {{:value, next_msg}, rest} ->
+          state = %{state | pending_messages: rest}
+
+          state =
+            case run_step(state, next_msg) do
+              {:ok, next_state} -> next_state
+              {:error, _reason, next_state} -> next_state
+            end
+
+          maybe_drain_pending_messages(state)
+
+        {:empty, _} ->
+          state
+      end
+    else
+      state
+    end
+  end
+
+  defp effect_result_message(agent_id, effect_id, result_body) do
+    %{
+      "v" => 0,
+      "type" => "message",
+      "id" => "msg_eff_#{effect_id}",
+      "from" => "runtime",
+      "to" => agent_id,
+      "kind" => "effect.result",
+      "body" => result_body,
+      "ts_ms" => System.system_time(:millisecond)
+    }
+  end
+
+  defp find_task_by_ref(tasks, ref) do
+    Enum.find(tasks, fn {_effect_id, entry} -> entry.ref == ref end)
+  end
+
+  defp check_llm_budget(state) do
+    case get_in(state.spec, ["limits", "budget_usd"]) do
+      budget when is_number(budget) ->
+        if state.spent_usd >= budget do
+          {:error, {:budget_exceeded, budget, state.spent_usd}}
+        else
+          :ok
         end
 
-        result = provider.stream_complete(input, emit_delta, [])
-        send(parent, {:llm_completed, effect_id, result})
-      end)
-
-    %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, pid)}
+      _ ->
+        :ok
+    end
   end
 
+  defp estimate_llm_cost(input_tokens, output_tokens)
+       when is_number(input_tokens) and is_number(output_tokens) do
+    input_tokens * @input_usd_per_token + output_tokens * @output_usd_per_token
+  end
+
+  defp estimate_llm_cost(_, _), do: 0.0
+
+  defp max_state_bytes(spec) do
+    case get_in(spec, ["limits", "max_state_bytes"]) do
+      n when is_integer(n) and n > 0 -> n
+      _ -> @default_max_state_bytes
+    end
+  end
+
+  defp max_in_flight_effects(spec) do
+    case get_in(spec, ["limits", "max_in_flight_effects"]) do
+      n when is_integer(n) and n > 0 -> n
+      _ -> @default_max_in_flight_effects
+    end
+  end
+
+  defp ensure_runner(%__MODULE__{runner: nil} = state) do
+    case rebuild_runner(state) do
+      nil -> {:error, :runner_unavailable, state}
+      fresh -> {:ok, %{state | runner: fresh}}
+    end
+  end
+
+  defp ensure_runner(%__MODULE__{} = state), do: {:ok, state}
+
   defp rebuild_runner(state) do
-    Runner.stop(state.runner)
+    if state.runner != nil, do: Runner.stop(state.runner)
     limits = Map.get(state.spec, "limits", %{})
 
     case ArtifactCache.get_bytes(state.artifact_sha256) do
@@ -638,7 +1059,8 @@ defmodule OxRuntime.AgentServer do
   defp reset_idle_timer(%__MODULE__{} = state) do
     state = cancel_idle_timer(state)
 
-    if map_size(state.in_flight_tasks) > 0 or map_size(state.pending_approvals) > 0 do
+    if map_size(state.in_flight_tasks) > 0 or map_size(state.pending_approvals) > 0 or
+         not :queue.is_empty(state.pending_messages) do
       state
     else
       case get_in(state.spec, ["limits", "idle_hibernate_ms"]) do

@@ -25,7 +25,13 @@ defmodule OxRuntime.EgressAndAwsTest do
 
   defp start_mock_http(handler_fn) do
     {:ok, listen} =
-      :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+      :gen_tcp.listen(0, [
+        :binary,
+        packet: :raw,
+        active: false,
+        reuseaddr: true,
+        ip: {127, 0, 0, 1}
+      ])
 
     {:ok, port} = :inet.port(listen)
 
@@ -90,11 +96,18 @@ defmodule OxRuntime.EgressAndAwsTest do
 
     assert reason =~ "not in allow_hosts"
 
-    # 2. Metadata IP blocked by SSRF even if listed in allow_hosts
+    # 2. Metadata IP blocked by SSRF even when host enables plain HTTP and host is in allow_hosts
+    Application.put_env(:ox_runtime, :allow_insecure_http, true)
+
+    on_exit(fn ->
+      Application.put_env(:ox_runtime, :allow_insecure_http, false)
+      Application.put_env(:ox_runtime, :allow_private_ips, false)
+    end)
+
     assert {:error, %{"status" => "denied", "reason" => ssrf_reason}} =
              HttpClient.execute(
                %{"url" => "http://169.254.169.254/latest/meta-data/"},
-               %{"allow_hosts" => ["169.254.169.254"], "allow_insecure_http" => true}
+               %{"allow_hosts" => ["169.254.169.254"]}
              )
 
     assert ssrf_reason =~ "SSRF"
@@ -108,7 +121,7 @@ defmodule OxRuntime.EgressAndAwsTest do
 
     assert method_reason =~ "method DELETE"
 
-    # 4. Disallowed path prefix
+    # 4. Disallowed path prefix + path traversal bypass blocked
     assert {:error, %{"status" => "denied", "reason" => path_reason}} =
              HttpClient.execute(
                %{"url" => "https://api.example.com/admin/secret"},
@@ -120,22 +133,35 @@ defmodule OxRuntime.EgressAndAwsTest do
 
     assert path_reason =~ "allow_path_prefixes"
 
+    for bad_url <- [
+          "https://api.example.com/v1/../../admin/secret",
+          "https://api.example.com/v1/%2e%2e/admin/secret",
+          "https://api.example.com/v1/%2E%2E/admin"
+        ] do
+      assert {:error, %{"status" => "denied"}} =
+               HttpClient.execute(
+                 %{"url" => bad_url},
+                 %{"allow_hosts" => ["api.example.com"], "allow_path_prefixes" => ["/v1/"]}
+               )
+    end
+
     # 5. Live mock server: succeeds, strips set-cookie, does NOT follow 302 to IMDS
+    Application.put_env(:ox_runtime, :allow_private_ips, true)
+
     port =
       start_mock_http(fn req ->
         if String.contains?(req, "GET /redirect ") do
           {"302 Found", [{"location", "http://169.254.169.254/latest/meta-data/"}], ""}
         else
-          {"200 OK", [{"set-cookie", "session=secret"}, {"content-type", "text/plain"}], "hello-http"}
+          {"200 OK", [{"set-cookie", "session=secret"}, {"content-type", "text/plain"}],
+           "hello-http"}
         end
       end)
 
     grant = %{
       "allow_hosts" => ["127.0.0.1"],
       "allow_methods" => ["GET"],
-      "allow_path_prefixes" => ["/ok", "/redirect"],
-      "allow_insecure_http" => true,
-      "allow_private_ips" => true
+      "allow_path_prefixes" => ["/ok", "/redirect"]
     }
 
     assert {:ok, res} =
@@ -184,9 +210,131 @@ defmodule OxRuntime.EgressAndAwsTest do
 
     assert headers["x-amz-date"] == "20261229T080000Z"
     assert headers["x-amz-security-token"] == "sess-tok"
-    assert headers["x-amz-content-sha256"] == Base.encode16(:crypto.hash(:sha256, ""), case: :lower)
+
+    assert headers["x-amz-content-sha256"] ==
+             Base.encode16(:crypto.hash(:sha256, ""), case: :lower)
+
     assert headers["authorization"] =~
              "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261229/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature="
+
+    # S3 SigV4 must NOT double-encode already percent-encoded paths
+    uri_enc = URI.parse("https://my-bucket.s3.us-east-1.amazonaws.com/dir/hello%20world.txt")
+
+    h1 =
+      SigV4.sign(
+        "GET",
+        uri_enc,
+        [],
+        "",
+        "s3",
+        "us-east-1",
+        %{access_key_id: "AK", secret_access_key: "SK"},
+        dt
+      )
+      |> Map.new()
+
+    uri_raw = URI.parse("https://my-bucket.s3.us-east-1.amazonaws.com/dir/hello%20world.txt")
+
+    h2 =
+      SigV4.sign(
+        "GET",
+        uri_raw,
+        [],
+        "",
+        "s3",
+        "us-east-1",
+        %{access_key_id: "AK", secret_access_key: "SK"},
+        dt
+      )
+      |> Map.new()
+
+    assert h1["authorization"] == h2["authorization"]
+  end
+
+  test "aws.request blocks path traversal, virtual-hosted S3 wildcard bypass, and enforces allow_targets/allow_actions" do
+    grant = %{
+      "allow_services" => ["s3", "dynamodb", "sqs"],
+      "allow_regions" => ["us-east-1"],
+      "allow_methods" => ["GET", "POST"],
+      "allow_path_prefixes" => ["/bucket/agent-1/"],
+      "allow_targets" => ["DynamoDB_20120810.Get*"],
+      "allow_actions" => ["ReceiveMessage"]
+    }
+
+    # Path traversal rejected
+    assert {:error, %{"status" => "denied"}} =
+             AwsClient.execute(
+               %{
+                 "service" => "s3",
+                 "region" => "us-east-1",
+                 "path" => "/bucket/agent-1/../../other/secret"
+               },
+               grant
+             )
+
+    # Arbitrary virtual-hosted S3 bucket rejected by default
+    assert {:error, %{"status" => "denied", "reason" => host_reason}} =
+             AwsClient.execute(
+               %{
+                 "service" => "s3",
+                 "region" => "us-east-1",
+                 "host" => "other-bucket.s3.us-east-1.amazonaws.com",
+                 "path" => "/bucket/agent-1/x"
+               },
+               Map.drop(grant, ["allow_targets", "allow_actions"])
+             )
+
+    assert host_reason =~ "not allowed"
+
+    # Disallowed DynamoDB target rejected
+    assert {:error, %{"status" => "denied"}} =
+             AwsClient.execute(
+               %{
+                 "service" => "dynamodb",
+                 "region" => "us-east-1",
+                 "method" => "POST",
+                 "path" => "/bucket/agent-1/",
+                 "headers" => %{"x-amz-target" => "DynamoDB_20120810.DeleteTable"}
+               },
+               Map.delete(grant, "allow_actions")
+             )
+
+    # Disallowed SQS action rejected
+    assert {:error, %{"status" => "denied"}} =
+             AwsClient.execute(
+               %{
+                 "service" => "sqs",
+                 "region" => "us-east-1",
+                 "method" => "POST",
+                 "path" => "/bucket/agent-1/",
+                 "body" => "Action=DeleteQueue&Version=2012-11-05"
+               },
+               Map.delete(grant, "allow_targets")
+             )
+  end
+
+  test "Policy.clamp_spec enforces host ceilings and strips host-only flags" do
+    spec = %{
+      "limits" => %{
+        "max_memory_bytes" => 9_999_999_999,
+        "max_fuel_per_step" => 999_999_999_999,
+        "max_step_wall_ms" => 999_999
+      },
+      "capabilities" => %{
+        "http.request" => %{
+          "allow_hosts" => ["api.example.com"],
+          "allow_private_ips" => true,
+          "allow_insecure_http" => true
+        }
+      }
+    }
+
+    assert {:ok, clamped} = OxRuntime.Policy.clamp_spec(spec)
+    assert clamped["limits"]["max_memory_bytes"] == 134_217_728
+    assert clamped["limits"]["max_fuel_per_step"] == 200_000_000
+    assert clamped["limits"]["max_step_wall_ms"] == 5_000
+    refute Map.has_key?(clamped["capabilities"]["http.request"], "allow_private_ips")
+    refute Map.has_key?(clamped["capabilities"]["http.request"], "allow_insecure_http")
   end
 
   test "aws.request enforces service/region/method/path and signs with pod IAM creds" do
@@ -222,7 +370,10 @@ defmodule OxRuntime.EgressAndAwsTest do
 
     # Denied service
     assert {:error, %{"status" => "denied"}} =
-             AwsClient.execute(%{"service" => "iam", "region" => "us-east-1", "path" => "/"}, grant)
+             AwsClient.execute(
+               %{"service" => "iam", "region" => "us-east-1", "path" => "/"},
+               grant
+             )
 
     # Denied path prefix
     assert {:error, %{"status" => "denied"}} =
@@ -234,7 +385,11 @@ defmodule OxRuntime.EgressAndAwsTest do
     # Allowed request succeeds with SigV4 header & token, never returning creds to caller
     assert {:ok, res} =
              AwsClient.execute(
-               %{"service" => "s3", "region" => "us-east-1", "path" => "/bucket/agent-1/note.txt"},
+               %{
+                 "service" => "s3",
+                 "region" => "us-east-1",
+                 "path" => "/bucket/agent-1/note.txt"
+               },
                grant
              )
 
@@ -278,7 +433,7 @@ defmodule OxRuntime.EgressAndAwsTest do
 
     assert_received {:delta, "Hello "}
     assert_received {:delta, "world"}
-    assert (acc.text_parts |> Enum.reverse() |> IO.iodata_to_binary()) == "Hello world"
+    assert acc.text_parts |> Enum.reverse() |> IO.iodata_to_binary() == "Hello world"
     assert acc.input_tokens == 15
     assert acc.output_tokens == 4
   end

@@ -11,8 +11,18 @@ defmodule OxRuntime.Wasm.Runner do
   @default_fuel 50_000_000
   @default_timeout_ms 2_000
   @default_memory_bytes 64 * 1024 * 1024
+  @default_max_output_bytes 4 * 1024 * 1024
 
-  defstruct [:pid, :store, :memory, :fuel_limit, :timeout_ms, :max_memory_bytes, :sha256]
+  defstruct [
+    :pid,
+    :store,
+    :memory,
+    :fuel_limit,
+    :timeout_ms,
+    :max_memory_bytes,
+    :max_output_bytes,
+    :sha256
+  ]
 
   @type t :: %__MODULE__{}
 
@@ -21,6 +31,7 @@ defmodule OxRuntime.Wasm.Runner do
     fuel_limit = Map.get(limits, "max_fuel_per_step", @default_fuel)
     timeout_ms = Map.get(limits, "max_step_wall_ms", @default_timeout_ms)
     max_memory_bytes = Map.get(limits, "max_memory_bytes", @default_memory_bytes)
+    max_output_bytes = normalize_max_output_bytes(Map.get(limits, "max_output_bytes"))
 
     store_limits = %Wasmex.StoreLimits{
       memory_size: max_memory_bytes,
@@ -30,12 +41,12 @@ defmodule OxRuntime.Wasm.Runner do
       memories: 1
     }
 
-    with {:ok, engine} <- Wasmex.Engine.new(%Wasmex.EngineConfig{consume_fuel: true}),
-         {:ok, store} <- Wasmex.Store.new(store_limits, engine),
-         {:ok, module} <- Wasmex.Module.compile(store, wasm_bytes),
+    with {:ok, engine, store, module} <- load_store_and_module(wasm_bytes, sha256, store_limits),
          {:ok, instance} <- Wasmex.Instance.new(store, module, %{}),
          {:ok, pid} <- Wasmex.start_link(%{store: store, module: module, instance: instance}),
          {:ok, memory} <- Wasmex.memory(pid) do
+      _ = engine
+
       {:ok,
        %__MODULE__{
          pid: pid,
@@ -44,22 +55,63 @@ defmodule OxRuntime.Wasm.Runner do
          fuel_limit: fuel_limit,
          timeout_ms: timeout_ms,
          max_memory_bytes: max_memory_bytes,
+         max_output_bytes: max_output_bytes,
          sha256: sha256
        }}
     end
   end
+
+  defp load_store_and_module(wasm_bytes, sha256, store_limits) do
+    case fetch_cached_artifact(sha256) do
+      {:ok, %{engine: engine, serialized: serialized}} ->
+        with {:ok, store} <- Wasmex.Store.new(store_limits, engine),
+             {:ok, module} <- Wasmex.Module.unsafe_deserialize(serialized, engine) do
+          {:ok, engine, store, module}
+        end
+
+      :miss ->
+        with {:ok, engine} <- Wasmex.Engine.new(%Wasmex.EngineConfig{consume_fuel: true}),
+             {:ok, store} <- Wasmex.Store.new(store_limits, engine),
+             {:ok, module} <- Wasmex.Module.compile(store, wasm_bytes) do
+          {:ok, engine, store, module}
+        end
+    end
+  end
+
+  defp fetch_cached_artifact(sha256) when is_binary(sha256) and byte_size(sha256) == 64 do
+    if Process.whereis(OxRuntime.ArtifactCache) do
+      case OxRuntime.ArtifactCache.get_engine_and_serialized(sha256) do
+        {:ok, entry} -> {:ok, entry}
+        _ -> :miss
+      end
+    else
+      :miss
+    end
+  end
+
+  defp fetch_cached_artifact(_), do: :miss
+
+  defp normalize_max_output_bytes(val) when is_integer(val) and val > 0, do: val
+  defp normalize_max_output_bytes(_), do: @default_max_output_bytes
 
   @spec stop(t() | nil) :: :ok
   def stop(nil), do: :ok
 
   def stop(%__MODULE__{pid: pid}) when is_pid(pid) do
     if Process.alive?(pid) do
-      GenServer.stop(pid, :normal, 1_000)
-    end
+      try do
+        GenServer.stop(pid, :normal, 500)
+      catch
+        :exit, {:timeout, _} ->
+          Process.exit(pid, :kill)
+          :ok
 
-    :ok
-  catch
-    :exit, _ -> :ok
+        :exit, _ ->
+          :ok
+      end
+    else
+      :ok
+    end
   end
 
   @spec init_guest(t(), map()) ::
@@ -160,7 +212,10 @@ defmodule OxRuntime.Wasm.Runner do
       {:ok, 0, 0}
     else
       with {:ok, [ptr]} <- call_with_timeout(runner, "ox_alloc", [len]),
-           true <- ptr > 0 || {:error, :alloc_failed},
+           mem_size <- Wasmex.Memory.size(runner.store, runner.memory),
+           true <-
+             (is_integer(ptr) and is_integer(mem_size) and ptr > 0 and ptr + len <= mem_size) ||
+               {:error, :guest_alloc_out_of_bounds},
            :ok <- Wasmex.Memory.write_binary(runner.store, runner.memory, ptr, binary) do
         {:ok, ptr, len}
       end
@@ -182,18 +237,29 @@ defmodule OxRuntime.Wasm.Runner do
     out_ptr = bsr(u64, 32) &&& 0xFFFFFFFF
     out_len = u64 &&& 0xFFFFFFFF
 
-    if out_ptr == 0 or out_len == 0 do
-      {:error, :empty_guest_output}
-    else
-      with raw when is_binary(raw) <-
-             Wasmex.Memory.read_binary(runner.store, runner.memory, out_ptr, out_len) do
-        _ = safe_free(runner, out_ptr, out_len)
+    cond do
+      out_ptr == 0 or out_len == 0 ->
+        {:error, :empty_guest_output}
 
-        case Jason.decode(raw) do
-          {:ok, decoded} -> {:ok, decoded}
-          {:error, reason} -> {:error, {:invalid_guest_json, reason, raw}}
+      out_len > runner.max_output_bytes ->
+        {:error, :guest_output_too_large}
+
+      true ->
+        mem_size = Wasmex.Memory.size(runner.store, runner.memory)
+
+        if not is_integer(mem_size) or out_ptr + out_len > mem_size do
+          {:error, :guest_output_out_of_bounds}
+        else
+          with raw when is_binary(raw) <-
+                 Wasmex.Memory.read_binary(runner.store, runner.memory, out_ptr, out_len) do
+            _ = safe_free(runner, out_ptr, out_len)
+
+            case Jason.decode(raw) do
+              {:ok, decoded} -> {:ok, decoded}
+              {:error, reason} -> {:error, {:invalid_guest_json, reason, raw}}
+            end
+          end
         end
-      end
     end
   end
 

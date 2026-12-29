@@ -19,6 +19,7 @@ defmodule OxRuntime.CapabilityProxy do
           | {:llm_invoke, map()}
           | {:http_request, map()}
           | {:aws_request, map()}
+          | {:immediate_result, String.t(), String.t(), map()}
 
   @spec execute_effects(map(), [map()], (String.t(), map() -> any())) :: [deferred_action()]
   def execute_effects(agent_meta, effects, emit_event_fn) when is_list(effects) do
@@ -94,21 +95,79 @@ defmodule OxRuntime.CapabilityProxy do
             |> Map.put("approved", true)
         end
 
+      "kv.get" ->
+        execute_kv_get(agent_id, caps, effect_id, input, emit_event_fn)
+        |> Map.put("approved", true)
+
       _ ->
-        run_effect(agent_id, caps, effect_id, kind, input, emit_event_fn)
+        run_effect(agent_meta, caps, effect_id, kind, input, emit_event_fn)
         %{"effect_id" => effect_id, "kind" => kind, "status" => "completed", "approved" => true}
     end
   end
 
   @spec attenuate_ok?(map(), map()) :: boolean()
   def attenuate_ok?(parent_caps, child_caps) when is_map(parent_caps) and is_map(child_caps) do
-    Enum.all?(child_caps, fn {cap_key, _child_grant} ->
-      Map.has_key?(parent_caps, cap_key)
-    end)
+    parent_required_approvals = Map.get(parent_caps, "approval.required_for", [])
+    child_required_approvals = Map.get(child_caps, "approval.required_for", [])
+
+    caps_ok? =
+      Enum.all?(child_caps, fn
+        {"approval.required_for", list} ->
+          is_list(list)
+
+        {cap_key, child_grant} ->
+          case Map.fetch(parent_caps, cap_key) do
+            {:ok, parent_grant} ->
+              grant_attenuate_ok?(cap_key, parent_grant, child_grant)
+
+            :error ->
+              false
+          end
+      end)
+
+    approvals_preserved? =
+      if is_list(parent_required_approvals) and is_list(child_required_approvals) do
+        Enum.all?(parent_required_approvals, fn req_kind ->
+          # If the child holds the capability for req_kind, it must keep the approval gate.
+          not granted?(child_caps, req_kind) or req_kind in child_required_approvals
+        end)
+      else
+        true
+      end
+
+    caps_ok? and approvals_preserved?
+  end
+
+  @spec limits_attenuate_ok?(map(), map()) :: boolean()
+  def limits_attenuate_ok?(parent_limits, child_limits)
+      when is_map(parent_limits) and is_map(child_limits) do
+    parent_ok? =
+      Enum.all?(parent_limits, fn {k, parent_val} ->
+        if is_number(parent_val) do
+          case Map.get(child_limits, k) do
+            child_val when is_number(child_val) -> child_val <= parent_val
+            _ -> false
+          end
+        else
+          true
+        end
+      end)
+
+    child_ok? =
+      Enum.all?(child_limits, fn {k, child_val} ->
+        case Map.get(parent_limits, k) do
+          parent_val when is_number(parent_val) and is_number(child_val) ->
+            child_val <= parent_val
+
+          _ ->
+            true
+        end
+      end)
+
+    parent_ok? and child_ok?
   end
 
   defp execute_one(agent_meta, effect, emit_event_fn) do
-    agent_id = agent_meta.agent_id
     caps = Map.get(agent_meta.spec, "capabilities", %{})
     approval_required = Map.get(caps, "approval.required_for", [])
     kind = Map.get(effect, "kind", "")
@@ -126,6 +185,17 @@ defmodule OxRuntime.CapabilityProxy do
 
         []
 
+      kind == "llm.invoke" and match?({:error, _}, check_llm_grant(caps, input)) ->
+        {:error, reason} = check_llm_grant(caps, input)
+
+        emit_event_fn.("capability.denied", %{
+          "effect_id" => effect_id,
+          "kind" => kind,
+          "reason" => reason
+        })
+
+        []
+
       kind in approval_required ->
         emit_event_fn.("approval.requested", normalized)
         [{:approval_required, normalized}]
@@ -139,11 +209,49 @@ defmodule OxRuntime.CapabilityProxy do
       kind == "aws.request" ->
         [{:aws_request, normalized}]
 
+      kind == "kv.get" ->
+        result_body = execute_kv_get(agent_meta.agent_id, caps, effect_id, input, emit_event_fn)
+        [{:immediate_result, effect_id, "kv.get", result_body}]
+
       true ->
-        run_effect(agent_id, caps, effect_id, kind, input, emit_event_fn)
+        run_effect(agent_meta, caps, effect_id, kind, input, emit_event_fn)
         []
     end
   end
+
+  defp check_llm_grant(caps, input) do
+    grant = Map.get(caps, "llm.invoke", %{})
+    allowed_models = Map.get(grant, "models", [])
+    model = Map.get(input, "model", "default")
+    max_tokens_cap = Map.get(grant, "max_tokens_per_call")
+    requested_tokens = Map.get(input, "max_tokens")
+
+    cond do
+      not (is_list(allowed_models) and model_allowed?(model, allowed_models)) ->
+        {:error, "model #{inspect(model)} not allowed in llm.invoke grant"}
+
+      is_integer(max_tokens_cap) and is_integer(requested_tokens) and
+          requested_tokens > max_tokens_cap ->
+        {:error,
+         "max_tokens (#{requested_tokens}) exceeds max_tokens_per_call (#{max_tokens_cap})"}
+
+      is_integer(requested_tokens) and requested_tokens < 0 ->
+        {:error, "max_tokens must be non-negative"}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp model_allowed?(model, allowed_models) when is_binary(model) do
+    Enum.any?(allowed_models, fn
+      "*" -> true
+      m when is_binary(m) -> m == model
+      _ -> false
+    end)
+  end
+
+  defp model_allowed?(_model, _allowed_models), do: false
 
   defp granted?(caps, "send_message"), do: Map.has_key?(caps, "actor.send")
   defp granted?(caps, "timer.schedule"), do: Map.has_key?(caps, "timer.schedule")
@@ -158,11 +266,12 @@ defmodule OxRuntime.CapabilityProxy do
   defp granted?(caps, "llm.invoke"), do: Map.has_key?(caps, "llm.invoke")
   defp granted?(_caps, _other), do: false
 
-  defp run_effect(agent_id, caps, effect_id, "send_message", input, emit_event_fn) do
-    to = Map.get(input, "to", "")
+  defp run_effect(agent_meta, caps, effect_id, "send_message", input, emit_event_fn) do
+    agent_id = agent_meta.agent_id
+    to = Map.get(input, "to")
     allow = get_in(caps, ["actor.send", "allow"]) || []
 
-    if target_allowed?(to, allow) do
+    if is_binary(to) and to != "" and target_allowed?(to, allow) do
       msg = %{
         "v" => 0,
         "type" => "message",
@@ -183,7 +292,14 @@ defmodule OxRuntime.CapabilityProxy do
       })
 
       if String.starts_with?(to, "agt_") do
-        Task.start(fn -> _ = OxRuntime.send_message(to, msg) end)
+        if Process.whereis(OxRuntime.TaskSupervisor) do
+          _ =
+            Task.Supervisor.start_child(OxRuntime.TaskSupervisor, fn ->
+              _ = OxRuntime.send_message(to, msg)
+            end)
+        else
+          _ = Task.start(fn -> _ = OxRuntime.send_message(to, msg) end)
+        end
       else
         EventBus.deliver_to_address(to, msg)
       end
@@ -191,87 +307,159 @@ defmodule OxRuntime.CapabilityProxy do
       emit_event_fn.("capability.denied", %{
         "effect_id" => effect_id,
         "kind" => "send_message",
-        "reason" => "recipient #{to} not allowed"
+        "reason" => "recipient #{inspect(to)} not allowed"
       })
     end
   end
 
-  defp run_effect(agent_id, _caps, effect_id, "timer.schedule", input, emit_event_fn) do
+  defp run_effect(agent_meta, _caps, effect_id, "timer.schedule", input, emit_event_fn) do
+    agent_id = agent_meta.agent_id
     timer_id = Map.get(input, "timer_id") || ID.generate("tmr")
     delay_ms = Map.get(input, "delay_ms", 0)
     payload = Map.get(input, "payload", %{})
 
-    :ok = TimerWheel.schedule(timer_id, agent_id, delay_ms, payload)
+    if is_integer(delay_ms) and delay_ms >= 0 do
+      :ok = TimerWheel.schedule(timer_id, agent_id, delay_ms, payload)
 
-    emit_event_fn.("effect.completed", %{
-      "effect_id" => effect_id,
-      "kind" => "timer.schedule",
-      "timer_id" => timer_id,
-      "delay_ms" => delay_ms
-    })
+      emit_event_fn.("effect.completed", %{
+        "effect_id" => effect_id,
+        "kind" => "timer.schedule",
+        "timer_id" => timer_id,
+        "delay_ms" => delay_ms
+      })
+    else
+      emit_event_fn.("effect.completed", %{
+        "effect_id" => effect_id,
+        "kind" => "timer.schedule",
+        "status" => "error",
+        "reason" => "delay_ms must be a non-negative integer"
+      })
+    end
   end
 
-  defp run_effect(_agent_id, _caps, effect_id, "timer.cancel", input, emit_event_fn) do
-    timer_id = Map.fetch!(input, "timer_id")
-    :ok = TimerWheel.cancel(timer_id)
+  defp run_effect(_agent_meta, _caps, effect_id, "timer.cancel", input, emit_event_fn) do
+    timer_id = Map.get(input, "timer_id")
 
-    emit_event_fn.("effect.completed", %{
-      "effect_id" => effect_id,
-      "kind" => "timer.cancel",
-      "timer_id" => timer_id
-    })
+    if is_binary(timer_id) and timer_id != "" do
+      :ok = TimerWheel.cancel(timer_id)
+
+      emit_event_fn.("effect.completed", %{
+        "effect_id" => effect_id,
+        "kind" => "timer.cancel",
+        "timer_id" => timer_id
+      })
+    else
+      emit_event_fn.("effect.completed", %{
+        "effect_id" => effect_id,
+        "kind" => "timer.cancel",
+        "status" => "error",
+        "reason" => "missing required key \"timer_id\""
+      })
+    end
   end
 
-  defp run_effect(agent_id, caps, effect_id, "kv.put", input, emit_event_fn) do
-    ns = get_in(caps, ["kv", "namespace"]) || agent_id
-    key = Map.fetch!(input, "key")
-    val = Jason.encode!(Map.get(input, "value"))
-    :ok = Store.kv_put(ns, key, val)
+  defp run_effect(agent_meta, caps, effect_id, "kv.put", input, emit_event_fn) do
+    ns = get_in(caps, ["kv", "namespace"]) || agent_meta.agent_id
+    key = Map.get(input, "key")
+    max_bytes = get_in(caps, ["kv", "max_bytes"])
 
-    emit_event_fn.("effect.completed", %{
-      "effect_id" => effect_id,
-      "kind" => "kv.put",
-      "key" => key
-    })
+    if is_binary(key) and key != "" do
+      case Jason.encode(Map.get(input, "value")) do
+        {:ok, val} ->
+          if is_integer(max_bytes) and byte_size(val) > max_bytes do
+            emit_event_fn.("capability.denied", %{
+              "effect_id" => effect_id,
+              "kind" => "kv.put",
+              "key" => key,
+              "reason" => "kv value (#{byte_size(val)} bytes) exceeds max_bytes (#{max_bytes})"
+            })
+          else
+            :ok = Store.kv_put(ns, key, val)
+
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => "kv.put",
+              "key" => key
+            })
+          end
+
+        {:error, reason} ->
+          emit_event_fn.("effect.completed", %{
+            "effect_id" => effect_id,
+            "kind" => "kv.put",
+            "key" => key,
+            "status" => "error",
+            "reason" => "value not JSON-encodable: #{inspect(reason)}"
+          })
+      end
+    else
+      emit_event_fn.("effect.completed", %{
+        "effect_id" => effect_id,
+        "kind" => "kv.put",
+        "status" => "error",
+        "reason" => "missing required key \"key\""
+      })
+    end
   end
 
-  defp run_effect(agent_id, caps, effect_id, "kv.delete", input, emit_event_fn) do
-    ns = get_in(caps, ["kv", "namespace"]) || agent_id
-    key = Map.fetch!(input, "key")
-    :ok = Store.kv_delete(ns, key)
+  defp run_effect(agent_meta, caps, effect_id, "kv.delete", input, emit_event_fn) do
+    ns = get_in(caps, ["kv", "namespace"]) || agent_meta.agent_id
+    key = Map.get(input, "key")
 
-    emit_event_fn.("effect.completed", %{
-      "effect_id" => effect_id,
-      "kind" => "kv.delete",
-      "key" => key
-    })
+    if is_binary(key) and key != "" do
+      :ok = Store.kv_delete(ns, key)
+
+      emit_event_fn.("effect.completed", %{
+        "effect_id" => effect_id,
+        "kind" => "kv.delete",
+        "key" => key
+      })
+    else
+      emit_event_fn.("effect.completed", %{
+        "effect_id" => effect_id,
+        "kind" => "kv.delete",
+        "status" => "error",
+        "reason" => "missing required key \"key\""
+      })
+    end
   end
 
-  defp run_effect(_agent_id, _caps, _effect_id, "emit_event", input, emit_event_fn) do
+  defp run_effect(_agent_meta, _caps, _effect_id, "emit_event", input, emit_event_fn) do
     kind = Map.get(input, "kind", "app.event")
     payload = Map.get(input, "payload", %{})
     emit_event_fn.(kind, payload)
   end
 
-  defp run_effect(_agent_id, caps, effect_id, "actor.spawn", input, emit_event_fn) do
+  defp run_effect(agent_meta, caps, effect_id, "actor.spawn", input, emit_event_fn) do
     child_caps = Map.get(input, "capabilities", %{})
+    parent_limits = Map.get(agent_meta.spec, "limits", %{})
+    child_limits = Map.get(input, "limits", parent_limits)
 
-    if attenuate_ok?(caps, child_caps) do
-      emit_event_fn.("effect.completed", %{
-        "effect_id" => effect_id,
-        "kind" => "actor.spawn",
-        "status" => "allowed_not_implemented_in_v0"
-      })
-    else
-      emit_event_fn.("capability.denied", %{
-        "effect_id" => effect_id,
-        "kind" => "actor.spawn",
-        "reason" => "child capabilities exceed parent grants"
-      })
+    cond do
+      not attenuate_ok?(caps, child_caps) ->
+        emit_event_fn.("capability.denied", %{
+          "effect_id" => effect_id,
+          "kind" => "actor.spawn",
+          "reason" => "child capabilities exceed parent grants"
+        })
+
+      not limits_attenuate_ok?(parent_limits, child_limits) ->
+        emit_event_fn.("capability.denied", %{
+          "effect_id" => effect_id,
+          "kind" => "actor.spawn",
+          "reason" => "child limits exceed parent limits"
+        })
+
+      true ->
+        emit_event_fn.("effect.completed", %{
+          "effect_id" => effect_id,
+          "kind" => "actor.spawn",
+          "status" => "allowed_not_implemented_in_v0"
+        })
     end
   end
 
-  defp run_effect(_agent_id, _caps, effect_id, kind, _input, emit_event_fn) do
+  defp run_effect(_agent_meta, _caps, effect_id, kind, _input, emit_event_fn) do
     emit_event_fn.("effect.completed", %{
       "effect_id" => effect_id,
       "kind" => kind,
@@ -279,18 +467,281 @@ defmodule OxRuntime.CapabilityProxy do
     })
   end
 
+  defp execute_kv_get(agent_id, caps, effect_id, input, emit_event_fn) do
+    ns = get_in(caps, ["kv", "namespace"]) || agent_id
+    key = Map.get(input, "key")
+
+    if is_binary(key) and key != "" do
+      case Store.kv_get(ns, key) do
+        {:ok, nil} ->
+          emit_event_fn.("effect.completed", %{
+            "effect_id" => effect_id,
+            "kind" => "kv.get",
+            "key" => key,
+            "found" => false
+          })
+
+          %{
+            "effect_id" => effect_id,
+            "kind" => "kv.get",
+            "key" => key,
+            "found" => false,
+            "value" => nil,
+            "status" => "ok"
+          }
+
+        {:ok, raw} ->
+          decoded =
+            case Jason.decode(raw) do
+              {:ok, v} -> v
+              {:error, _} -> raw
+            end
+
+          emit_event_fn.("effect.completed", %{
+            "effect_id" => effect_id,
+            "kind" => "kv.get",
+            "key" => key,
+            "found" => true
+          })
+
+          %{
+            "effect_id" => effect_id,
+            "kind" => "kv.get",
+            "key" => key,
+            "found" => true,
+            "value" => decoded,
+            "status" => "ok"
+          }
+
+        {:error, reason} ->
+          reason_str = inspect(reason)
+
+          emit_event_fn.("effect.completed", %{
+            "effect_id" => effect_id,
+            "kind" => "kv.get",
+            "key" => key,
+            "status" => "error",
+            "reason" => reason_str
+          })
+
+          %{
+            "effect_id" => effect_id,
+            "kind" => "kv.get",
+            "key" => key,
+            "status" => "error",
+            "reason" => reason_str
+          }
+      end
+    else
+      reason = "missing required key \"key\""
+
+      emit_event_fn.("effect.completed", %{
+        "effect_id" => effect_id,
+        "kind" => "kv.get",
+        "status" => "error",
+        "reason" => reason
+      })
+
+      %{
+        "effect_id" => effect_id,
+        "kind" => "kv.get",
+        "status" => "error",
+        "reason" => reason
+      }
+    end
+  end
+
+  defp grant_attenuate_ok?(_cap_key, parent_grant, child_grant)
+       when is_map(parent_grant) and is_map(child_grant) do
+    list_keys = [
+      "allow_hosts",
+      "allow_services",
+      "allow_regions",
+      "allow_methods",
+      "allow_path_prefixes",
+      "models",
+      "allow"
+    ]
+
+    numeric_keys = [
+      "max_tokens_per_call",
+      "max_bytes",
+      "max_response_bytes",
+      "max_timeout_ms"
+    ]
+
+    bool_safety_keys = [
+      "allow_insecure_http",
+      "allow_private_ips"
+    ]
+
+    lists_ok? =
+      Enum.all?(list_keys, fn key ->
+        case Map.fetch(parent_grant, key) do
+          :error ->
+            true
+
+          {:ok, parent_list} when is_list(parent_list) ->
+            case Map.fetch(child_grant, key) do
+              {:ok, child_list} when is_list(child_list) ->
+                allowlist_subset?(key, parent_list, child_list)
+
+              _ ->
+                false
+            end
+
+          {:ok, _} ->
+            false
+        end
+      end)
+
+    numerics_ok? =
+      Enum.all?(numeric_keys, fn key ->
+        case Map.fetch(parent_grant, key) do
+          :error ->
+            true
+
+          {:ok, parent_val} when is_number(parent_val) ->
+            case Map.fetch(child_grant, key) do
+              {:ok, child_val} when is_number(child_val) -> child_val <= parent_val
+              _ -> false
+            end
+
+          {:ok, _} ->
+            false
+        end
+      end)
+
+    bools_ok? =
+      Enum.all?(bool_safety_keys, fn key ->
+        parent_val = Map.get(parent_grant, key, false) == true
+        child_val = Map.get(child_grant, key, false) == true
+        not child_val or parent_val
+      end)
+
+    ns_ok? =
+      case Map.fetch(parent_grant, "namespace") do
+        :error ->
+          true
+
+        {:ok, parent_ns} when is_binary(parent_ns) ->
+          case Map.fetch(child_grant, "namespace") do
+            :error ->
+              true
+
+            {:ok, child_ns} when is_binary(child_ns) ->
+              child_ns == parent_ns or String.starts_with?(child_ns, parent_ns <> ":")
+
+            _ ->
+              false
+          end
+
+        _ ->
+          false
+      end
+
+    lists_ok? and numerics_ok? and bools_ok? and ns_ok?
+  end
+
+  defp grant_attenuate_ok?(_cap_key, parent_grant, child_grant)
+       when is_list(parent_grant) and is_list(child_grant) do
+    Enum.all?(child_grant, &(&1 in parent_grant))
+  end
+
+  defp grant_attenuate_ok?(_cap_key, parent_grant, child_grant) do
+    parent_grant == child_grant
+  end
+
+  defp allowlist_subset?("allow_hosts", parent_list, child_list) do
+    Enum.all?(child_list, fn
+      child_host when is_binary(child_host) ->
+        ch = String.downcase(child_host)
+
+        Enum.any?(parent_list, fn
+          "*" ->
+            true
+
+          parent_host when is_binary(parent_host) ->
+            ph = String.downcase(parent_host)
+
+            cond do
+              ph == ch -> true
+              String.starts_with?(ph, "*.") -> String.ends_with?(ch, String.trim_leading(ph, "*"))
+              true -> false
+            end
+
+          _ ->
+            false
+        end)
+
+      _ ->
+        false
+    end)
+  end
+
+  defp allowlist_subset?("allow_methods", parent_list, child_list) do
+    parent_norm = Enum.map(parent_list, &String.upcase(to_string(&1)))
+
+    Enum.all?(child_list, fn method ->
+      m = String.upcase(to_string(method))
+      "*" in parent_norm or m in parent_norm
+    end)
+  end
+
+  defp allowlist_subset?("allow_path_prefixes", parent_list, child_list) do
+    Enum.all?(child_list, fn
+      child_prefix when is_binary(child_prefix) ->
+        Enum.any?(parent_list, fn
+          "*" ->
+            true
+
+          parent_prefix when is_binary(parent_prefix) ->
+            String.starts_with?(child_prefix, parent_prefix)
+
+          _ ->
+            false
+        end)
+
+      _ ->
+        false
+    end)
+  end
+
+  defp allowlist_subset?("allow", parent_list, child_list) do
+    Enum.all?(child_list, fn
+      child_target when is_binary(child_target) ->
+        target_allowed?(child_target, parent_list)
+
+      _ ->
+        false
+    end)
+  end
+
+  defp allowlist_subset?(_key, parent_list, child_list) do
+    Enum.all?(child_list, fn
+      child_item when is_binary(child_item) ->
+        "*" in parent_list or child_item in parent_list
+
+      _ ->
+        false
+    end)
+  end
+
   defp target_allowed?(target, allow_list) do
     Enum.any?(allow_list, fn
       "*" ->
         true
 
-      pattern ->
+      pattern when is_binary(pattern) ->
         if String.ends_with?(pattern, "*") do
           prefix = String.trim_trailing(pattern, "*")
           String.starts_with?(target, prefix)
         else
           target == pattern
         end
+
+      _ ->
+        false
     end)
   end
 end

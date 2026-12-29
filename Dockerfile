@@ -31,7 +31,9 @@ RUN apt-get update -y && \
 
 ENV LANG=C.UTF-8 \
     MIX_ENV=prod \
-    HOME=/home/ox \
+    HOME=/tmp \
+    RELEASE_TMP=/tmp \
+    RELEASE_DISTRIBUTION=none \
     OX_RUNTIME_DATA_DIR=/data \
     OX_RUNTIME_HEALTH_PORT=8080
 

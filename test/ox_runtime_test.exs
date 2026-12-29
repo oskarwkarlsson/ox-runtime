@@ -57,7 +57,8 @@ defmodule OxRuntimeTest do
 
     assert :ok = OxRuntime.send_message(agent_id, msg(agent_id, "hello world"))
 
-    assert_receive {:ox_message, %{"from" => ^agent_id, "body" => %{"text" => "[turn 1] echo: hello world"}}},
+    assert_receive {:ox_message,
+                    %{"from" => ^agent_id, "body" => %{"text" => "[turn 1] echo: hello world"}}},
                    2_000
 
     assert {:ok, %{"turn" => 1} = state} =
@@ -158,7 +159,9 @@ defmodule OxRuntimeTest do
     assert :ok = OxRuntime.send_message(agent_id, msg(agent_id, "schedule 120 ping-from-future"))
 
     assert_receive {:ox_message,
-                    %{"body" => %{"text" => "[turn 1] scheduled timer in 120ms: ping-from-future"}}},
+                    %{
+                      "body" => %{"text" => "[turn 1] scheduled timer in 120ms: ping-from-future"}
+                    }},
                    2_000
 
     # Hibernate immediately before the timer fires
@@ -182,5 +185,54 @@ defmodule OxRuntimeTest do
     assert status.artifact_version == "0.2.0"
     assert status.state["turn"] == 1
     assert status.state["migrated_from"] == "0.1.0"
+  end
+
+  test "stop_agent terminates actor and prevents rehydration", %{sha256: sha256} do
+    {:ok, agent_id} = OxRuntime.spawn_agent(base_spec(sha256))
+    assert :ok = OxRuntime.stop_agent(agent_id)
+    assert [] = Registry.lookup(OxRuntime.Registry, agent_id)
+    assert {:ok, %{status: "terminated"}} = Store.get_agent(agent_id)
+
+    assert {:error, :agent_terminated} =
+             OxRuntime.send_message(agent_id, msg(agent_id, "after stop"))
+  end
+
+  test "recursive capability attenuation blocks nested host/service/model escalation" do
+    parent = %{
+      "http.request" => %{"allow_hosts" => ["api.example.com"], "allow_methods" => ["GET"]},
+      "aws.request" => %{"allow_services" => ["s3"], "allow_regions" => ["us-east-1"]},
+      "llm.invoke" => %{"models" => ["gpt-4o-mini"], "max_tokens_per_call" => 512}
+    }
+
+    assert OxRuntime.CapabilityProxy.attenuate_ok?(parent, %{
+             "http.request" => %{"allow_hosts" => ["api.example.com"], "allow_methods" => ["GET"]}
+           })
+
+    refute OxRuntime.CapabilityProxy.attenuate_ok?(parent, %{
+             "http.request" => %{"allow_hosts" => ["evil.com"], "allow_methods" => ["GET"]}
+           })
+
+    refute OxRuntime.CapabilityProxy.attenuate_ok?(parent, %{
+             "aws.request" => %{"allow_services" => ["iam"], "allow_regions" => ["us-east-1"]}
+           })
+
+    refute OxRuntime.CapabilityProxy.attenuate_ok?(parent, %{
+             "llm.invoke" => %{"models" => ["o1-pro"], "max_tokens_per_call" => 512}
+           })
+
+    refute OxRuntime.CapabilityProxy.attenuate_ok?(parent, %{
+             "llm.invoke" => %{"models" => ["gpt-4o-mini"], "max_tokens_per_call" => 4096}
+           })
+  end
+
+  test "test config isolates database to /tmp/ox_runtime_test and precompiles artifacts", %{
+    sha256: sha256
+  } do
+    assert Application.fetch_env!(:ox_runtime, :data_dir) =~ "ox_runtime_test"
+
+    assert {:ok, %{engine: _, serialized: serialized}} =
+             OxRuntime.ArtifactCache.get_engine_and_serialized(sha256)
+
+    assert is_binary(serialized) and byte_size(serialized) > 0
   end
 end

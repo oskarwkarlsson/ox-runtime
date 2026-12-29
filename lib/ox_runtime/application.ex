@@ -12,6 +12,7 @@ defmodule OxRuntime.Application do
       OxRuntime.ArtifactCache,
       OxRuntime.Aws.Credentials,
       OxRuntime.TimerWheel,
+      {Task.Supervisor, name: OxRuntime.TaskSupervisor},
       {DynamicSupervisor, strategy: :one_for_one, name: OxRuntime.AgentSupervisor}
     ]
 
@@ -31,11 +32,12 @@ defmodule OxRuntime.Application do
 
   @impl true
   def prep_stop(state) do
-    # Gracefully checkpoint & hibernate live agents on SIGTERM before stopping Store.
+    # Gracefully drain live agents on SIGTERM (checkpoint state, cancel in-flight tasks,
+    # keep durable pending_approvals in SQLite, exit :normal) before stopping Store.
     for {_id, pid, _type, _mods} <- DynamicSupervisor.which_children(OxRuntime.AgentSupervisor),
         is_pid(pid) do
       try do
-        GenServer.call(pid, :hibernate, 2_000)
+        GenServer.call(pid, :drain, 2_000)
       catch
         _, _ -> :ok
       end

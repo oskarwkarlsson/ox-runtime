@@ -13,18 +13,20 @@ defmodule OxRuntime do
 
   @spec spawn_agent(map(), map()) :: {:ok, String.t()} | {:error, term()}
   def spawn_agent(spec, init_config \\ %{}) when is_map(spec) do
-    agent_id = Map.get(spec, "agent_id") || ID.generate("agt")
-    spec = Map.put(spec, "agent_id", agent_id)
+    with {:ok, spec} <- OxRuntime.Policy.clamp_spec(spec) do
+      agent_id = Map.get(spec, "agent_id") || ID.generate("agt")
+      spec = Map.put(spec, "agent_id", agent_id)
 
-    child_spec = %{
-      id: agent_id,
-      start: {AgentServer, :start_link, [{agent_id, {:spawn, spec, init_config}}]},
-      restart: :temporary
-    }
+      child_spec = %{
+        id: agent_id,
+        start: {AgentServer, :start_link, [{agent_id, {:spawn, spec, init_config}}]},
+        restart: :temporary
+      }
 
-    case DynamicSupervisor.start_child(OxRuntime.AgentSupervisor, child_spec) do
-      {:ok, _pid} -> {:ok, agent_id}
-      {:error, reason} -> {:error, reason}
+      case DynamicSupervisor.start_child(OxRuntime.AgentSupervisor, child_spec) do
+        {:ok, _pid} -> {:ok, agent_id}
+        {:error, reason} -> {:error, reason}
+      end
     end
   end
 
@@ -72,6 +74,43 @@ defmodule OxRuntime do
       [] ->
         :ok
     end
+  end
+
+  @spec stop_agent(String.t()) :: :ok | {:error, term()}
+  def stop_agent(agent_id) when is_binary(agent_id) do
+    case Registry.lookup(OxRuntime.Registry, agent_id) do
+      [{pid, _}] ->
+        ref = Process.monitor(pid)
+        res = AgentServer.stop(agent_id)
+
+        receive do
+          {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+        after
+          2_000 ->
+            Process.demonitor(ref, [:flush])
+            :ok
+        end
+
+        res
+
+      [] ->
+        case Store.get_agent(agent_id) do
+          {:ok, _agent} ->
+            now = System.system_time(:millisecond)
+            :ok = Store.update_agent_status(agent_id, "terminated", now)
+            {:ok, event} = Store.append_event(agent_id, "lifecycle.terminated", %{})
+            EventBus.publish(agent_id, event)
+            :ok
+
+          {:error, :not_found} ->
+            {:error, :not_found}
+        end
+    end
+  end
+
+  @spec list_approvals(String.t()) :: [map()]
+  def list_approvals(agent_id) when is_binary(agent_id) do
+    Store.list_approvals(agent_id)
   end
 
   @spec pause_agent(String.t()) :: :ok | {:error, term()}

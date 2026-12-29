@@ -2,7 +2,7 @@
 
 A minimal, machine-agnostic runtime for **long-lived, sandboxed LLM agents**, built on **Elixir/OTP (BEAM)** for lifecycle, messaging, and fault tolerance, with **WebAssembly (Wasmtime via Wasmex)** as the security and execution boundary.
 
-> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + OpenAI SSE streaming `llm.invoke` + `Dockerfile` & `k8s/` starter manifests. **18/18 ExUnit tests passing.**
+> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + OpenAI SSE streaming `llm.invoke` + `Dockerfile` & `k8s/` starter manifests. **27/27 ExUnit tests passing.**
 
 ---
 
@@ -29,21 +29,19 @@ A minimal, machine-agnostic runtime for **long-lived, sandboxed LLM agents**, bu
 
 ---
 
-## Planned Repository Layout
+## Repository Layout
 
 ```text
 ox-runtime/
+├── config/                # Mix configuration (config.exs, test.exs, runtime.exs)
 ├── docs/                  # v0 architecture, lifecycle, protocol, WASM ABI specs
-├── apps/ (or lib/)        # Elixir/OTP runtime (OxRuntime.*) — added in v0 milestone
-├── cli/                   # Thin operator client / terminal chat over UDS/WS
-└── guests/                # Reference WASM guest agents (Rust -> wasm32-unknown-unknown / WASI)
+├── guests/                # Reference WASM guest agents (Rust -> wasm32-unknown-unknown)
+│   ├── chat_agent/        # OpenAI SSE streaming chat guest
+│   └── echo_agent/        # Minimal echo guest
+├── k8s/                   # Hardened Kubernetes starter manifests and deploy guide
+├── lib/                   # Elixir/OTP runtime (OxRuntime.*) and Mix tasks
+└── test/                  # ExUnit test suite
 ```
-
----
-
-## Local Prerequisites (Before Scaffolding)
-
-The current dev environment has `rustc`/`cargo` (for WASM guest modules and Wasmex NIF compilation) and Homebrew, and still needs Erlang/OTP and Elixir installed before creating the Mix project. See [docs/vertical-slice.md](docs/vertical-slice.md#prerequisites) for setup steps.
 
 ## License
 

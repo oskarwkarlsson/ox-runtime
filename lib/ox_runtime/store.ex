@@ -60,6 +60,15 @@ defmodule OxRuntime.Store do
     updated_at_ms INTEGER NOT NULL,
     PRIMARY KEY (namespace, key)
   );
+
+  CREATE TABLE IF NOT EXISTS pending_approvals (
+    effect_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    input_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
+  );
   """
 
   # -- Client API --
@@ -70,10 +79,12 @@ defmodule OxRuntime.Store do
   end
 
   @impl OxRuntime.StoreBehaviour
-  def upsert_agent(agent, server \\ __MODULE__), do: GenServer.call(server, {:upsert_agent, agent})
+  def upsert_agent(agent, server \\ __MODULE__),
+    do: GenServer.call(server, {:upsert_agent, agent})
 
   @impl OxRuntime.StoreBehaviour
-  def get_agent(agent_id, server \\ __MODULE__), do: GenServer.call(server, {:get_agent, agent_id})
+  def get_agent(agent_id, server \\ __MODULE__),
+    do: GenServer.call(server, {:get_agent, agent_id})
 
   @impl OxRuntime.StoreBehaviour
   def list_agents(server \\ __MODULE__), do: GenServer.call(server, :list_agents)
@@ -137,6 +148,21 @@ defmodule OxRuntime.Store do
   @impl OxRuntime.StoreBehaviour
   def kv_delete(namespace, key, server \\ __MODULE__) do
     GenServer.call(server, {:kv_delete, namespace, key})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def put_approval(agent_id, effect, server \\ __MODULE__) do
+    GenServer.call(server, {:put_approval, agent_id, effect})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def delete_approval(effect_id, server \\ __MODULE__) do
+    GenServer.call(server, {:delete_approval, effect_id})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def list_approvals(agent_id, server \\ __MODULE__) do
+    GenServer.call(server, {:list_approvals, agent_id})
   end
 
   # -- Server callbacks --
@@ -221,7 +247,11 @@ defmodule OxRuntime.Store do
     {:reply, agents, state}
   end
 
-  def handle_call({:update_agent_status, agent_id, status, updated_at_ms}, _from, %{conn: conn} = state) do
+  def handle_call(
+        {:update_agent_status, agent_id, status, updated_at_ms},
+        _from,
+        %{conn: conn} = state
+      ) do
     res =
       exec_params(
         conn,
@@ -247,7 +277,11 @@ defmodule OxRuntime.Store do
     {:reply, res, state}
   end
 
-  def handle_call({:put_checkpoint, agent_id, seq, artifact_version, state_json}, _from, %{conn: conn} = state) do
+  def handle_call(
+        {:put_checkpoint, agent_id, seq, artifact_version, state_json},
+        _from,
+        %{conn: conn} = state
+      ) do
     now = System.system_time(:millisecond)
 
     sql = """
@@ -448,6 +482,56 @@ defmodule OxRuntime.Store do
       exec_params(conn, "DELETE FROM kv WHERE namespace = ?1 AND key = ?2", [namespace, key])
 
     {:reply, res, state}
+  end
+
+  def handle_call({:put_approval, agent_id, effect}, _from, %{conn: conn} = state) do
+    now = System.system_time(:millisecond)
+
+    sql = """
+    INSERT INTO pending_approvals (effect_id, agent_id, kind, input_json, created_at_ms)
+    VALUES (?1, ?2, ?3, ?4, ?5)
+    ON CONFLICT(effect_id) DO UPDATE SET
+      kind = excluded.kind,
+      input_json = excluded.input_json
+    """
+
+    res =
+      exec_params(conn, sql, [
+        Map.fetch!(effect, "effect_id"),
+        agent_id,
+        Map.get(effect, "kind", ""),
+        Jason.encode!(Map.get(effect, "input", %{})),
+        now
+      ])
+
+    {:reply, res, state}
+  end
+
+  def handle_call({:delete_approval, effect_id}, _from, %{conn: conn} = state) do
+    res = exec_params(conn, "DELETE FROM pending_approvals WHERE effect_id = ?1", [effect_id])
+    {:reply, res, state}
+  end
+
+  def handle_call({:list_approvals, agent_id}, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT effect_id, kind, input_json
+    FROM pending_approvals
+    WHERE agent_id = ?1
+    ORDER BY created_at_ms ASC
+    """
+
+    approvals =
+      conn
+      |> query_all(sql, [agent_id])
+      |> Enum.map(fn [effect_id, kind, input_json] ->
+        %{
+          "effect_id" => effect_id,
+          "kind" => kind,
+          "input" => Jason.decode!(input_json)
+        }
+      end)
+
+    {:reply, approvals, state}
   end
 
   # -- Helpers --
