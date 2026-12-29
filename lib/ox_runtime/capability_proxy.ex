@@ -11,7 +11,7 @@ defmodule OxRuntime.CapabilityProxy do
   for `AgentServer` to supervise asynchronously.
   """
 
-  alias OxRuntime.{EventBus, ID, Store, TimerWheel}
+  alias OxRuntime.{EventBus, ID, LlmProvider, Store, TimerWheel}
   alias OxRuntime.Egress.{AwsClient, HttpClient}
 
   @type deferred_action ::
@@ -222,11 +222,19 @@ defmodule OxRuntime.CapabilityProxy do
   defp check_llm_grant(caps, input) do
     grant = Map.get(caps, "llm.invoke", %{})
     allowed_models = Map.get(grant, "models", [])
+    allowed_providers = Map.get(grant, "providers")
+    provider_name = LlmProvider.effective_provider_name(input, grant)
     model = Map.get(input, "model", "default")
     max_tokens_cap = Map.get(grant, "max_tokens_per_call")
     requested_tokens = Map.get(input, "max_tokens")
 
     cond do
+      is_list(allowed_providers) and not provider_allowed?(provider_name, allowed_providers) ->
+        {:error, "provider #{inspect(provider_name)} not allowed in llm.invoke grant"}
+
+      match?({:error, _}, LlmProvider.resolve(provider_name)) ->
+        {:error, "unknown llm provider #{inspect(provider_name)}"}
+
       not (is_list(allowed_models) and model_allowed?(model, allowed_models)) ->
         {:error, "model #{inspect(model)} not allowed in llm.invoke grant"}
 
@@ -242,6 +250,18 @@ defmodule OxRuntime.CapabilityProxy do
         :ok
     end
   end
+
+  defp provider_allowed?(provider, allowed_providers) when is_binary(provider) do
+    p = String.downcase(provider)
+
+    Enum.any?(allowed_providers, fn
+      "*" -> true
+      item when is_binary(item) -> String.downcase(item) == p
+      _ -> false
+    end)
+  end
+
+  defp provider_allowed?(_, _), do: false
 
   defp model_allowed?(model, allowed_models) when is_binary(model) do
     Enum.any?(allowed_models, fn
@@ -560,6 +580,7 @@ defmodule OxRuntime.CapabilityProxy do
       "allow_methods",
       "allow_path_prefixes",
       "models",
+      "providers",
       "allow"
     ]
 

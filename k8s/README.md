@@ -1,6 +1,6 @@
 # Deploying `ox-runtime` on Kubernetes
 
-This starter deployment runs a single hardened `ox-runtime` pod backed by a PersistentVolumeClaim (SQLite WAL + content-addressed `.wasm` artifacts), with **OpenAI** as the LLM provider and **Pod IAM (IRSA or EKS Pod Identity)** as the ceiling for AWS access.
+This starter deployment runs a single hardened `ox-runtime` pod backed by a PersistentVolumeClaim (SQLite WAL + content-addressed `.wasm` artifacts), with **multi-provider LLM support** (`openai`, `litellm` proxy, `anthropic`) and **Pod IAM (IRSA or EKS Pod Identity)** as the ceiling for AWS access.
 
 ## Effective Security Boundary
 
@@ -11,7 +11,16 @@ Effective Agent Permissions  =  Pod IAM Role  ∩  AgentSpec.capabilities
 - WASM guests have **no** ambient filesystem, sockets, or WASI imports.
 - Host-side `HttpClient` enforces `allow_hosts`, `allow_methods`, `allow_path_prefixes`, HTTPS-only, `autoredirect: false`, and an SSRF blocklist covering `169.254.0.0/16` (IMDS/Pod Identity), loopback, and RFC1918 ranges.
 - Host-side `AwsClient` signs requests with SigV4 using the pod's IAM role (`OxRuntime.Aws.Credentials`), gated by `allow_services`, `allow_regions`, `allow_methods`, and `allow_path_prefixes`. Credentials never enter WASM memory or return to guests.
-- `OPENAI_API_KEY` lives strictly in the host environment via a Kubernetes Secret.
+- LLM API keys (`OPENAI_API_KEY`, `LITELLM_API_KEY`, `ANTHROPIC_API_KEY`) and proxy URLs (`LITELLM_BASE_URL`) live strictly in the host environment—guests only reference logical provider names (`"litellm"`, `"openai"`, `"anthropic"`) and model aliases.
+
+## Using a LiteLLM Proxy Backend
+
+To route LLM calls through a LiteLLM proxy (either in-cluster or external):
+
+1. Set `OX_RUNTIME_LLM_PROVIDER=litellm` (or grant `"providers": ["litellm"]` / `"default_provider": "litellm"` per agent in `AgentSpec.capabilities["llm.invoke"]`).
+2. Configure `LITELLM_BASE_URL` (e.g. `http://litellm.default.svc.cluster.local:4000`), `LITELLM_MODEL`, and optional `LITELLM_API_KEY` in `k8s/deployment.yaml`.
+3. If LiteLLM runs inside the cluster, uncomment the `app: litellm` egress rule in `k8s/networkpolicy.yaml`.
+4. `ox-runtime` automatically tags LiteLLM requests with `user: <agent_id>` and `metadata.ox_agent_id` for per-agent spend and audit tracking.
 
 ## Quick Deploy
 

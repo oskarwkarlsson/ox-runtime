@@ -34,6 +34,15 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+    # Uncomment if your cluster runs an in-cluster LiteLLM proxy Service on port 4000:
+    # - to:
+    #     - podSelector:
+    #         matchLabels:
+    #           app: litellm
+    #   ports:
+    #     - protocol: TCP
+    #       port: 4000
+    #
     # Allow EKS Pod Identity / IMDS ONLY at the host/pod level (never reachable from WASM,
     # which has no socket/WASI imports and is blocked by CapabilityProxy SSRF filtering).
     # Uncomment if your cluster uses EKS Pod Identity (169.254.170.23):

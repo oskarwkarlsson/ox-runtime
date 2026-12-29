@@ -50,6 +50,9 @@ spec:
               value: "8080"
             - name: AWS_REGION
               value: us-east-1
+            # Default LLM provider: "openai", "litellm", or "anthropic"
+            - name: OX_RUNTIME_LLM_PROVIDER
+              value: openai
             - name: OPENAI_MODEL
               value: gpt-4o-mini
             - name: OPENAI_API_KEY
@@ -57,6 +60,26 @@ spec:
                 secretKeyRef:
                   name: ox-runtime-secrets
                   key: OPENAI_API_KEY
+                  optional: true
+            # Optional LiteLLM proxy backend (set OX_RUNTIME_LLM_PROVIDER=litellm
+            # or grant capabilities["llm.invoke"]["providers"] = ["litellm"]):
+            # - name: LITELLM_BASE_URL
+            #   value: http://litellm.default.svc.cluster.local:4000
+            # - name: LITELLM_MODEL
+            #   value: gpt-4o-mini
+            # - name: LITELLM_API_KEY
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: ox-runtime-secrets
+            #       key: LITELLM_API_KEY
+            #       optional: true
+            # Optional Anthropic backend:
+            # - name: ANTHROPIC_API_KEY
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: ox-runtime-secrets
+            #       key: ANTHROPIC_API_KEY
+            #       optional: true
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

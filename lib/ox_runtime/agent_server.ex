@@ -506,6 +506,7 @@ defmodule OxRuntime.AgentServer do
               {_ev, state} =
                 emit_and_track(state, "usage.recorded", %{
                   "effect_id" => effect_id,
+                  "provider" => Map.get(extra_fields, "provider"),
                   "model" => completion.model,
                   "input_tokens" => completion.input_tokens,
                   "output_tokens" => completion.output_tokens,
@@ -914,12 +915,14 @@ defmodule OxRuntime.AgentServer do
         parent = self()
         agent_id = state.agent_id
         input = effect["input"]
-        provider = LlmProvider.provider()
+        grant = get_in(state.spec, ["capabilities", "llm.invoke"]) || %{}
+        provider_name = LlmProvider.effective_provider_name(input, grant)
 
         {_ev, state} =
           emit_and_track(state, "effect.started", %{
             "effect_id" => effect_id,
-            "kind" => "llm.invoke"
+            "kind" => "llm.invoke",
+            "provider" => provider_name
           })
 
         current_seq = state.seq
@@ -940,8 +943,14 @@ defmodule OxRuntime.AgentServer do
               })
             end
 
-            result = provider.stream_complete(input, emit_delta, [])
-            send(parent, {:llm_completed, effect_id, result, extra_fields})
+            result =
+              LlmProvider.stream_complete(provider_name, input, emit_delta, agent_id: agent_id)
+
+            send(
+              parent,
+              {:llm_completed, effect_id, result,
+               Map.put(extra_fields, "provider", provider_name)}
+            )
           end)
 
         ref = Process.monitor(pid)

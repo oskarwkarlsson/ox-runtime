@@ -17,6 +17,8 @@ struct State {
     schema_version: u32,
     system_prompt: String,
     model: String,
+    #[serde(default)]
+    provider: Option<String>,
     owner: String,
     turn: u64,
     messages: Vec<ChatTurn>,
@@ -31,6 +33,8 @@ struct InitConfig {
     system_prompt: String,
     #[serde(default = "default_model")]
     model: String,
+    #[serde(default)]
+    provider: Option<String>,
 }
 
 fn default_owner() -> String {
@@ -104,6 +108,7 @@ pub extern "C" fn ox_init(ptr: i32, len: i32) -> i64 {
             owner: default_owner(),
             system_prompt: default_system(),
             model: default_model(),
+            provider: None,
         }
     } else {
         match serde_json::from_slice(raw) {
@@ -116,6 +121,7 @@ pub extern "C" fn ox_init(ptr: i32, len: i32) -> i64 {
         schema_version: SCHEMA_VERSION,
         system_prompt: cfg.system_prompt,
         model: cfg.model,
+        provider: cfg.provider,
         owner: cfg.owner,
         turn: 0,
         messages: Vec::new(),
@@ -239,17 +245,22 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                 }));
             }
 
+            let mut llm_input = json!({
+                "model": state.model,
+                "messages": llm_messages,
+                "stream": true,
+                "max_tokens": 1024
+            });
+            if let Some(ref prov) = state.provider {
+                llm_input["provider"] = json!(prov);
+            }
+
             ok_json(json!({
                 "state": state,
                 "effects": [{
                     "effect_id": format!("eff_llm_{}", state.turn),
                     "kind": "llm.invoke",
-                    "input": {
-                        "model": state.model,
-                        "messages": llm_messages,
-                        "stream": true,
-                        "max_tokens": 1024
-                    }
+                    "input": llm_input
                 }]
             }))
         }
