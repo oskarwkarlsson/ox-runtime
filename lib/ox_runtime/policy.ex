@@ -95,6 +95,8 @@ defmodule OxRuntime.Policy do
         caps
         |> sanitize_http_capability()
         |> clamp_code_eval_capability(policy)
+        |> clamp_wasm_compile_capability()
+        |> clamp_actor_spawn_capability()
 
       {:ok, sanitized}
     end
@@ -126,19 +128,52 @@ defmodule OxRuntime.Policy do
           {"max_compiled_wasm_bytes", 4 * 1024 * 1024}
         ]
 
-        clamped =
-          Enum.reduce(ceilings, eval_grant, fn {key, ceiling}, acc ->
-            case Map.get(acc, key) do
-              val when is_integer(val) and val > ceiling -> Map.put(acc, key, ceiling)
-              _ -> acc
-            end
-          end)
-
-        Map.put(caps, "code.eval", clamped)
+        Map.put(caps, "code.eval", clamp_map_ceilings(eval_grant, ceilings))
 
       _ ->
         caps
     end
+  end
+
+  defp clamp_wasm_compile_capability(caps) do
+    case Map.get(caps, "wasm.compile") do
+      compile_grant when is_map(compile_grant) ->
+        ceilings = [
+          {"max_code_bytes", 1_048_576},
+          {"max_compile_fuel", 4_000_000_000},
+          {"max_compile_wall_ms", 15_000},
+          {"max_compiled_wasm_bytes", 4 * 1024 * 1024}
+        ]
+
+        Map.put(caps, "wasm.compile", clamp_map_ceilings(compile_grant, ceilings))
+
+      _ ->
+        caps
+    end
+  end
+
+  defp clamp_actor_spawn_capability(caps) do
+    case Map.get(caps, "actor.spawn") do
+      spawn_grant when is_map(spawn_grant) ->
+        ceilings = [
+          {"max_depth", 5},
+          {"max_children", 32}
+        ]
+
+        Map.put(caps, "actor.spawn", clamp_map_ceilings(spawn_grant, ceilings))
+
+      _ ->
+        caps
+    end
+  end
+
+  defp clamp_map_ceilings(grant, ceilings) do
+    Enum.reduce(ceilings, grant, fn {key, ceiling}, acc ->
+      case Map.get(acc, key) do
+        val when is_integer(val) and val > ceiling -> Map.put(acc, key, ceiling)
+        _ -> acc
+      end
+    end)
   end
 
   defp check_allowed_capabilities(_caps, nil), do: :ok

@@ -192,6 +192,54 @@ fn tool_definitions() -> Value {
                     "required": ["key", "value"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "compile_wasm_agent",
+                "description": "Compile C++23 or C23 source implementing the ox-step-v0 ABI (ox_alloc, ox_free, ox_init, ox_step, ox_migrate) inside sandboxed ftlc.wasm into a content-addressed .wasm artifact sha256.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": { "type": "string" },
+                        "runtime": { "type": "string", "enum": ["cpp", "c"], "default": "cpp" }
+                    },
+                    "required": ["code"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "spawn_agent",
+                "description": "Spawn a supervised, capability-attenuated child actor from a registered WASM artifact sha256.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "artifact_sha256": { "type": "string" },
+                        "capabilities": { "type": "object" },
+                        "limits": { "type": "object" },
+                        "init": { "type": "object" }
+                    },
+                    "required": ["name", "capabilities"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "send_agent_message",
+                "description": "Send a chat/actor message to another allowlisted agent or principal address.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "to": { "type": "string" },
+                        "text": { "type": "string" }
+                    },
+                    "required": ["to", "text"]
+                }
+            }
         }
     ])
 }
@@ -379,11 +427,52 @@ fn translate_tool_call(
                 "input": { "key": key, "value": val }
             })
         }
+        "compile_wasm_agent" => {
+            let code = args
+                .get("code")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "compile_wasm_agent requires string 'code'".to_string())?;
+            let runtime = args
+                .get("runtime")
+                .and_then(|v| v.as_str())
+                .unwrap_or("cpp");
+            json!({
+                "effect_id": eff_id,
+                "kind": "wasm.compile",
+                "input": { "runtime": runtime, "code": code }
+            })
+        }
+        "spawn_agent" => {
+            json!({
+                "effect_id": eff_id,
+                "kind": "actor.spawn",
+                "input": args
+            })
+        }
+        "send_agent_message" => {
+            let to = args
+                .get("to")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "send_agent_message requires string 'to'".to_string())?;
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "send_agent_message requires string 'text'".to_string())?;
+            json!({
+                "effect_id": eff_id,
+                "kind": "send_message",
+                "input": {
+                    "to": to,
+                    "kind": "chat.message",
+                    "body": { "text": text }
+                }
+            })
+        }
         other => return Err(format!("unknown tool: {other}")),
     };
 
-    // kv.put completes synchronously without an effect.result callback; record immediate ack.
-    if name != "kv_put" {
+    // kv.put and send_message complete synchronously without an effect.result callback.
+    if name != "kv_put" && name != "send_agent_message" {
         state.pending_tools.insert(eff_id, tc_id);
     } else {
         state.messages.push(json!({

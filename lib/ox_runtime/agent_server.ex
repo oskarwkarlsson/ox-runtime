@@ -16,7 +16,7 @@ defmodule OxRuntime.AgentServer do
   use GenServer
 
   alias OxRuntime.{ArtifactCache, CapabilityProxy, EventBus, LlmProvider, Store}
-  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, HttpClient}
+  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, FtlcCompiler, HttpClient}
   alias OxRuntime.Wasm.Runner
 
   @default_max_state_bytes 2 * 1024 * 1024
@@ -35,6 +35,7 @@ defmodule OxRuntime.AgentServer do
     :runner,
     :idle_timer_ref,
     spent_usd: 0.0,
+    spawned_children: 0,
     pending_approvals: %{},
     in_flight_tasks: %{},
     pending_messages: :queue.new()
@@ -164,16 +165,22 @@ defmodule OxRuntime.AgentServer do
         |> Store.list_approvals()
         |> Map.new(fn eff -> {eff["effect_id"], eff} end)
 
+      events = Store.list_events(agent_id, 0)
+
       spent_usd =
-        agent_id
-        |> Store.list_events(0)
-        |> Enum.reduce(0.0, fn
+        Enum.reduce(events, 0.0, fn
           %{"kind" => "usage.recorded", "payload" => %{"estimated_usd" => usd}}, acc
           when is_number(usd) ->
             acc + usd
 
           _, acc ->
             acc
+        end)
+
+      spawned_children =
+        Enum.count(events, fn
+          %{"kind" => "actor.spawned"} -> true
+          _ -> false
         end)
 
       {:ok, woken_event} =
@@ -194,6 +201,7 @@ defmodule OxRuntime.AgentServer do
         seq: woken_event["seq"],
         runner: runner,
         spent_usd: spent_usd,
+        spawned_children: spawned_children,
         pending_approvals: pending_approvals
       }
 
@@ -226,7 +234,10 @@ defmodule OxRuntime.AgentServer do
       pending_approvals: Map.keys(state.pending_approvals),
       in_flight_effects: Map.keys(state.in_flight_tasks),
       queued_messages: :queue.len(state.pending_messages),
-      spent_usd: state.spent_usd
+      spent_usd: state.spent_usd,
+      spawned_children: state.spawned_children,
+      parent_agent_id: Map.get(state.spec, "parent_agent_id"),
+      spawn_depth: Map.get(state.spec, "spawn_depth", 0)
     }
 
     {:reply, info, state}
@@ -392,6 +403,22 @@ defmodule OxRuntime.AgentServer do
                   %{"approved" => true}
                 )
 
+              {:reply, :ok, reset_idle_timer(state)}
+
+            "wasm.compile" ->
+              state =
+                start_egress_task(
+                  state,
+                  effect,
+                  "wasm.compile",
+                  &FtlcCompiler.compile_agent/2,
+                  %{"approved" => true}
+                )
+
+              {:reply, :ok, reset_idle_timer(state)}
+
+            "actor.spawn" ->
+              state = start_actor_spawn_task(state, effect, %{"approved" => true})
               {:reply, :ok, reset_idle_timer(state)}
 
             "llm.invoke" ->
@@ -597,6 +624,18 @@ defmodule OxRuntime.AgentServer do
                     |> Enum.reject(fn {_k, v} -> is_nil(v) end)
                     |> Map.new()
 
+                  "wasm.compile" ->
+                    %{
+                      "effect_id" => effect_id,
+                      "kind" => kind,
+                      "sha256" => res["sha256"],
+                      "bytes" => res["bytes"],
+                      "runtime" => res["runtime"],
+                      "compile_ms" => res["compile_ms"]
+                    }
+                    |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+                    |> Map.new()
+
                   _ ->
                     %{
                       "effect_id" => effect_id,
@@ -649,6 +688,87 @@ defmodule OxRuntime.AgentServer do
     end
   end
 
+  def handle_info({:actor_spawn_completed, effect_id, result, extra_fields}, state) do
+    case Map.pop(state.in_flight_tasks, effect_id) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {%{ref: ref}, remaining_tasks} ->
+        Process.demonitor(ref, [:flush])
+        state = %{state | in_flight_tasks: remaining_tasks}
+
+        {body, state} =
+          case result do
+            {:ok,
+             %{child_agent_id: child_id, name: name, artifact_sha256: sha, spawn_depth: depth}} ->
+              {_ev, state} =
+                emit_and_track(state, "actor.spawned", %{
+                  "effect_id" => effect_id,
+                  "child_agent_id" => child_id,
+                  "name" => name,
+                  "artifact_sha256" => sha,
+                  "spawn_depth" => depth
+                })
+
+              {_ev, state} =
+                emit_and_track(state, "effect.completed", %{
+                  "effect_id" => effect_id,
+                  "kind" => "actor.spawn",
+                  "child_agent_id" => child_id
+                })
+
+              result_body =
+                extra_fields
+                |> Map.merge(%{
+                  "effect_id" => effect_id,
+                  "kind" => "actor.spawn",
+                  "status" => "ok",
+                  "child_agent_id" => child_id,
+                  "name" => name,
+                  "artifact_sha256" => sha,
+                  "spawn_depth" => depth
+                })
+
+              {result_body, state}
+
+            {:error, reason} ->
+              # Release reserved child slot on failure.
+              state = %{state | spawned_children: max(0, state.spawned_children - 1)}
+              reason_str = if is_binary(reason), do: reason, else: inspect(reason)
+
+              {_ev, state} =
+                emit_and_track(state, "effect.completed", %{
+                  "effect_id" => effect_id,
+                  "kind" => "actor.spawn",
+                  "status" => "error",
+                  "reason" => reason_str
+                })
+
+              result_body =
+                extra_fields
+                |> Map.merge(%{
+                  "effect_id" => effect_id,
+                  "kind" => "actor.spawn",
+                  "status" => "error",
+                  "reason" => reason_str
+                })
+
+              {result_body, state}
+          end
+
+        effect_msg = effect_result_message(state.agent_id, effect_id, body)
+
+        state =
+          case run_step(state, effect_msg) do
+            {:ok, next_state} -> next_state
+            {:error, _reason, next_state} -> next_state
+          end
+
+        state = maybe_drain_pending_messages(state)
+        {:noreply, reset_idle_timer(state)}
+    end
+  end
+
   def handle_info({:immediate_effect_result, effect_id, _kind, result_body}, state) do
     effect_msg = effect_result_message(state.agent_id, effect_id, result_body)
 
@@ -673,6 +793,14 @@ defmodule OxRuntime.AgentServer do
 
       {effect_id, %{kind: kind}} ->
         state = %{state | in_flight_tasks: Map.delete(state.in_flight_tasks, effect_id)}
+
+        state =
+          if kind == "actor.spawn" do
+            %{state | spawned_children: max(0, state.spawned_children - 1)}
+          else
+            state
+          end
+
         reason_str = inspect(reason)
 
         {_ev, state} =
@@ -829,7 +957,12 @@ defmodule OxRuntime.AgentServer do
   end
 
   defp dispatch_effects(state, effects) do
-    meta = %{agent_id: state.agent_id, spec: state.spec}
+    meta = %{
+      agent_id: state.agent_id,
+      spec: state.spec,
+      spawned_children: state.spawned_children
+    }
+
     seq_key = {__MODULE__, :last_seq}
     Process.put(seq_key, state.seq)
 
@@ -868,6 +1001,16 @@ defmodule OxRuntime.AgentServer do
         dispatch_async_if_allowed(acc, eff, "code.eval", fn s ->
           start_egress_task(s, eff, "code.eval", &CodeEvaluator.execute/2)
         end)
+
+      {:wasm_compile, eff}, acc ->
+        dispatch_async_if_allowed(acc, eff, "wasm.compile", fn s ->
+          start_egress_task(s, eff, "wasm.compile", &FtlcCompiler.compile_agent/2)
+        end)
+
+      {:actor_spawn, eff}, acc ->
+        dispatch_async_if_allowed(acc, eff, "actor.spawn", fn s ->
+          start_actor_spawn_task(s, eff)
+        end)
     end)
   end
 
@@ -899,6 +1042,75 @@ defmodule OxRuntime.AgentServer do
       state
     else
       start_fn.(state)
+    end
+  end
+
+  defp start_actor_spawn_task(state, effect, extra_fields \\ %{}) do
+    effect_id = effect["effect_id"]
+    input = effect["input"]
+
+    meta = %{
+      agent_id: state.agent_id,
+      spec: state.spec,
+      spawned_children: state.spawned_children
+    }
+
+    case CapabilityProxy.validate_actor_spawn(meta, input, state.spawned_children) do
+      {:error, reason} ->
+        {_ev, state} =
+          emit_and_track(state, "capability.denied", %{
+            "effect_id" => effect_id,
+            "kind" => "actor.spawn",
+            "reason" => reason
+          })
+
+        send(
+          self(),
+          {:immediate_effect_result, effect_id, "actor.spawn",
+           Map.merge(extra_fields, %{
+             "effect_id" => effect_id,
+             "kind" => "actor.spawn",
+             "status" => "denied",
+             "reason" => reason
+           })}
+        )
+
+        state
+
+      {:ok, {child_spec, child_init}} ->
+        parent = self()
+        # Reserve child slot synchronously so batched spawns cannot race past max_children.
+        state = %{state | spawned_children: state.spawned_children + 1}
+
+        {_ev, state} =
+          emit_and_track(state, "effect.started", %{
+            "effect_id" => effect_id,
+            "kind" => "actor.spawn"
+          })
+
+        {:ok, pid} =
+          Task.Supervisor.start_child(OxRuntime.TaskSupervisor, fn ->
+            result =
+              case OxRuntime.spawn_agent(child_spec, child_init) do
+                {:ok, child_id} ->
+                  {:ok,
+                   %{
+                     child_agent_id: child_id,
+                     name: child_spec["name"],
+                     artifact_sha256: get_in(child_spec, ["artifact", "sha256"]),
+                     spawn_depth: child_spec["spawn_depth"]
+                   }}
+
+                {:error, reason} ->
+                  {:error, reason}
+              end
+
+            send(parent, {:actor_spawn_completed, effect_id, result, extra_fields})
+          end)
+
+        ref = Process.monitor(pid)
+        entry = %{pid: pid, ref: ref, kind: "actor.spawn"}
+        %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, entry)}
     end
   end
 

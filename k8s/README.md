@@ -70,7 +70,7 @@ The gateway is **fail-closed**: unless `OX_RUNTIME_API_TOKEN` or `OX_RUNTIME_API
 kubectl port-forward svc/ox-runtime 4000:4000 &
 export OX_TOKEN="<your OX_RUNTIME_API_TOKEN>"
 
-# Upload a WASM guest
+# Upload a WASM guest (or compile C++23 ox-step-v0 source directly via POST /v0/artifacts/compile!)
 SHA=$(curl -sS -X POST http://127.0.0.1:4000/v0/artifacts \
   -H "Authorization: Bearer $OX_TOKEN" \
   -H "Content-Type: application/wasm" \

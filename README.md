@@ -6,7 +6,7 @@
 
 A minimal, machine-agnostic runtime for **long-lived, sandboxed LLM agents**, built on **Elixir/OTP (BEAM)** for lifecycle, messaging, and fault tolerance, with **WebAssembly (Wasmtime via Wasmex)** as the security and execution boundary.
 
-> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + authenticated HTTP/REST & WebSocket gateway (`/v0/...`) + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + multi-provider SSE streaming `llm.invoke` (`LiteLLM` proxy, `OpenAI`, `Anthropic`) with unified structured tool calling + ephemeral WASM code sandbox (`code.eval`: zero-import ES2023 JS + double-sandboxed `ftlc.wasm` C23/C++23-to-WASM Code Mode) + `Dockerfile` & `k8s/` starter manifests. **53/53 ExUnit tests passing.**
+> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + authenticated HTTP/REST & WebSocket gateway (`/v0/...`) + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + multi-provider SSE streaming `llm.invoke` (`LiteLLM` proxy, `OpenAI`, `Anthropic`) with unified structured tool calling + ephemeral WASM code sandbox (`code.eval`: zero-import ES2023 JS + double-sandboxed `ftlc.wasm` C23/C++23-to-WASM Code Mode) + agent-compiled WASM actors (`wasm.compile` + attenuated `actor.spawn`) + `Dockerfile` & `k8s/` starter manifests. **57/57 ExUnit tests passing.**
 
 ---
 

@@ -9,6 +9,7 @@ defmodule OxRuntime.Gateway.Router do
   use Plug.Router
 
   alias OxRuntime.{AgentServer, ArtifactCache, ID, Store}
+  alias OxRuntime.Egress.FtlcCompiler
 
   @max_wasm_bytes 16 * 1024 * 1024
   @max_json_bytes 1 * 1024 * 1024
@@ -59,6 +60,24 @@ defmodule OxRuntime.Gateway.Router do
 
       {:error, reason} ->
         send_error(conn, 400, inspect(reason))
+    end
+  end
+
+  post "/v0/artifacts/compile" do
+    with {:ok, payload, conn} <- read_json_body(conn, @max_json_bytes) do
+      case FtlcCompiler.compile_agent(payload, %{}) do
+        {:ok, res} ->
+          send_json(conn, 201, Map.put(res, "ok", true))
+
+        {:error, %{"status" => "denied"} = err} ->
+          send_json(conn, 403, Map.put(err, "ok", false))
+
+        {:error, err} when is_map(err) ->
+          send_json(conn, 400, Map.put(err, "ok", false))
+      end
+    else
+      {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
+      {:error, :invalid_json} -> send_error(conn, 400, "invalid_json")
     end
   end
 
@@ -113,7 +132,10 @@ defmodule OxRuntime.Gateway.Router do
           "pending_approvals" => status.pending_approvals,
           "in_flight_effects" => status.in_flight_effects,
           "queued_messages" => status.queued_messages,
-          "spent_usd" => status.spent_usd
+          "spent_usd" => status.spent_usd,
+          "spawned_children" => status.spawned_children,
+          "parent_agent_id" => status.parent_agent_id,
+          "spawn_depth" => status.spawn_depth
         })
 
       [] ->

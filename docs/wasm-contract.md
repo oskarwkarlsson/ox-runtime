@@ -64,16 +64,20 @@ Enforced by Wasmex / Wasmtime and `CapabilityProxy`:
 
 An agent starts with **zero** capabilities. Every effect kind it can execute must be explicitly listed in `AgentSpec.capabilities`.
 
-### Attenuation Rule for Child Agents
+### Attenuation Rule for Child Agents (`actor.spawn` & `wasm.compile`)
 
 When an agent emits `actor.spawn` (if granted), the host enforces:
 
 ```text
 child.capabilities  ⊆  parent.capabilities
 child.limits        ≤  parent.limits
+child.spawn_depth   ≤  max_depth  (leaf children cannot hold actor.spawn)
+spawned_children    <  max_children (tracked durably across hibernation)
 ```
 
-A child can never escalate privileges, gain new HTTP hosts, increase its memory cap, or bypass its parent's approval gates.
+A child can never escalate privileges, gain new HTTP hosts, increase its memory cap, exceed spawn depth/fanout ceilings, or bypass its parent's approval gates.
+
+Agents granted `wasm.compile` can also compile C23/C++23 `ox-step-v0` guest modules inside sandboxed `ftlc.wasm` (verified for required exports and zero/WASI-only imports before persisting into `ArtifactCache`), then spawn them via `actor.spawn` with attenuated capabilities. C/C++ guests compiled by `ftlc.wasm` run with a zero-privilege WASI store (`preopen: []`, `env: %{}`, isolated empty pipes).
 
 ### Secret-Free Guest Execution
 

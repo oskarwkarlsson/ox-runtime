@@ -12,7 +12,7 @@ defmodule OxRuntime.CapabilityProxy do
   """
 
   alias OxRuntime.{EventBus, ID, LlmProvider, Store, TimerWheel}
-  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, HttpClient}
+  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, FtlcCompiler, HttpClient}
 
   @type deferred_action ::
           {:approval_required, map()}
@@ -20,6 +20,8 @@ defmodule OxRuntime.CapabilityProxy do
           | {:http_request, map()}
           | {:aws_request, map()}
           | {:code_eval, map()}
+          | {:wasm_compile, map()}
+          | {:actor_spawn, map()}
           | {:immediate_result, String.t(), String.t(), map()}
 
   @spec execute_effects(map(), [map()], (String.t(), map() -> any())) :: [deferred_action()]
@@ -105,6 +107,38 @@ defmodule OxRuntime.CapabilityProxy do
               "effect_id" => effect_id,
               "kind" => kind,
               "fuel_used" => res["fuel_used"]
+            })
+
+            res
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", kind)
+            |> Map.put("approved", true)
+
+          {:error, err} ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => kind,
+              "status" => err["status"],
+              "reason" => err["reason"]
+            })
+
+            err
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", kind)
+            |> Map.put("approved", true)
+        end
+
+      "wasm.compile" ->
+        grant = Map.get(caps, "wasm.compile", %{})
+
+        case FtlcCompiler.compile_agent(input, grant) do
+          {:ok, res} ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => kind,
+              "sha256" => res["sha256"],
+              "bytes" => res["bytes"],
+              "compile_ms" => res["compile_ms"]
             })
 
             res
@@ -249,6 +283,30 @@ defmodule OxRuntime.CapabilityProxy do
            }}
         ]
 
+      kind == "actor.spawn" and
+          match?(
+            {:error, _},
+            validate_actor_spawn(agent_meta, input, Map.get(agent_meta, :spawned_children, 0))
+          ) ->
+        {:error, reason} =
+          validate_actor_spawn(agent_meta, input, Map.get(agent_meta, :spawned_children, 0))
+
+        emit_event_fn.("capability.denied", %{
+          "effect_id" => effect_id,
+          "kind" => kind,
+          "reason" => reason
+        })
+
+        [
+          {:immediate_result, effect_id, kind,
+           %{
+             "effect_id" => effect_id,
+             "kind" => kind,
+             "status" => "denied",
+             "reason" => reason
+           }}
+        ]
+
       kind in approval_required ->
         emit_event_fn.("approval.requested", normalized)
         [{:approval_required, normalized}]
@@ -265,6 +323,12 @@ defmodule OxRuntime.CapabilityProxy do
       kind == "code.eval" ->
         [{:code_eval, normalized}]
 
+      kind == "wasm.compile" ->
+        [{:wasm_compile, normalized}]
+
+      kind == "actor.spawn" ->
+        [{:actor_spawn, normalized}]
+
       kind == "kv.get" ->
         result_body = execute_kv_get(agent_meta.agent_id, caps, effect_id, input, emit_event_fn)
         [{:immediate_result, effect_id, "kv.get", result_body}]
@@ -276,10 +340,109 @@ defmodule OxRuntime.CapabilityProxy do
   end
 
   defp expects_effect_result?(kind)
-       when kind in ["llm.invoke", "http.request", "aws.request", "code.eval", "kv.get"],
+       when kind in [
+              "llm.invoke",
+              "http.request",
+              "aws.request",
+              "code.eval",
+              "wasm.compile",
+              "actor.spawn",
+              "kv.get"
+            ],
        do: true
 
   defp expects_effect_result?(_), do: false
+
+  @doc """
+  Validates an `actor.spawn` request against capability attenuation, resource
+  limit attenuation, spawn depth/fanout ceilings, and artifact allowlists.
+  Returns `{:ok, {child_spec, child_init}}` or `{:error, reason}`.
+  """
+  @spec validate_actor_spawn(map(), map(), non_neg_integer()) ::
+          {:ok, {map(), map()}} | {:error, String.t()}
+  def validate_actor_spawn(agent_meta, input, spawned_children \\ 0)
+      when is_map(agent_meta) and is_map(input) do
+    parent_spec = agent_meta.spec
+    parent_caps = Map.get(parent_spec, "capabilities", %{})
+    grant = effective_grant("actor.spawn", Map.get(parent_caps, "actor.spawn", %{}))
+    child_caps = Map.get(input, "capabilities", %{})
+    parent_limits = Map.get(parent_spec, "limits", %{})
+    raw_child_limits = Map.get(input, "limits", %{})
+
+    child_limits =
+      if is_map(raw_child_limits),
+        do: Map.merge(parent_limits, raw_child_limits),
+        else: raw_child_limits
+
+    parent_depth = Map.get(parent_spec, "spawn_depth", 0)
+    child_depth = parent_depth + 1
+    max_depth = min(Map.get(grant, "max_depth", 2), 5)
+    max_children = min(Map.get(grant, "max_children", 8), 32)
+    allow_artifacts = Map.get(grant, "allow_artifacts", ["*"])
+
+    parent_sha = get_in(parent_spec, ["artifact", "sha256"])
+    parent_ver = get_in(parent_spec, ["artifact", "version"]) || "0.1.0"
+
+    child_sha =
+      Map.get(input, "artifact_sha256") ||
+        get_in(input, ["artifact", "sha256"]) ||
+        parent_sha
+
+    child_ver =
+      Map.get(input, "artifact_version") ||
+        get_in(input, ["artifact", "version"]) ||
+        parent_ver
+
+    child_init = Map.get(input, "init", %{})
+
+    cond do
+      not is_map(child_caps) ->
+        {:error, "child capabilities must be a JSON object"}
+
+      not is_map(child_limits) ->
+        {:error, "child limits must be a JSON object"}
+
+      not is_map(child_init) ->
+        {:error, "child init config must be a JSON object"}
+
+      not is_binary(child_sha) or child_sha == "" ->
+        {:error, "missing child artifact sha256"}
+
+      not ("*" in allow_artifacts or child_sha in allow_artifacts) ->
+        {:error, "artifact #{child_sha} not in actor.spawn allow_artifacts"}
+
+      child_depth > max_depth ->
+        {:error, "spawn depth (#{child_depth}) exceeds max_depth (#{max_depth})"}
+
+      child_depth == max_depth and Map.has_key?(child_caps, "actor.spawn") ->
+        {:error, "child at max_depth (#{max_depth}) cannot hold actor.spawn capability"}
+
+      spawned_children >= max_children ->
+        {:error, "max_children (#{max_children}) exceeded"}
+
+      not attenuate_ok?(parent_caps, child_caps) ->
+        {:error, "child capabilities exceed parent grants"}
+
+      not limits_attenuate_ok?(parent_limits, child_limits) ->
+        {:error, "child limits exceed parent limits"}
+
+      true ->
+        child_spec = %{
+          "name" => Map.get(input, "name") || "child-of-#{agent_meta.agent_id}",
+          "parent_agent_id" => agent_meta.agent_id,
+          "spawn_depth" => child_depth,
+          "artifact" => %{
+            "sha256" => child_sha,
+            "version" => child_ver,
+            "abi" => "ox-step-v0"
+          },
+          "capabilities" => child_caps,
+          "limits" => child_limits
+        }
+
+        {:ok, {child_spec, child_init}}
+    end
+  end
 
   defp check_llm_grant(caps, input) do
     grant = Map.get(caps, "llm.invoke", %{})
@@ -345,6 +508,7 @@ defmodule OxRuntime.CapabilityProxy do
   defp granted?(caps, "http.request"), do: Map.has_key?(caps, "http.request")
   defp granted?(caps, "aws.request"), do: Map.has_key?(caps, "aws.request")
   defp granted?(caps, "code.eval"), do: Map.has_key?(caps, "code.eval")
+  defp granted?(caps, "wasm.compile"), do: Map.has_key?(caps, "wasm.compile")
   defp granted?(caps, "actor.spawn"), do: Map.has_key?(caps, "actor.spawn")
   defp granted?(caps, "llm.invoke"), do: Map.has_key?(caps, "llm.invoke")
   defp granted?(_caps, _other), do: false
@@ -513,35 +677,6 @@ defmodule OxRuntime.CapabilityProxy do
     emit_event_fn.(kind, payload)
   end
 
-  defp run_effect(agent_meta, caps, effect_id, "actor.spawn", input, emit_event_fn) do
-    child_caps = Map.get(input, "capabilities", %{})
-    parent_limits = Map.get(agent_meta.spec, "limits", %{})
-    child_limits = Map.get(input, "limits", parent_limits)
-
-    cond do
-      not attenuate_ok?(caps, child_caps) ->
-        emit_event_fn.("capability.denied", %{
-          "effect_id" => effect_id,
-          "kind" => "actor.spawn",
-          "reason" => "child capabilities exceed parent grants"
-        })
-
-      not limits_attenuate_ok?(parent_limits, child_limits) ->
-        emit_event_fn.("capability.denied", %{
-          "effect_id" => effect_id,
-          "kind" => "actor.spawn",
-          "reason" => "child limits exceed parent limits"
-        })
-
-      true ->
-        emit_event_fn.("effect.completed", %{
-          "effect_id" => effect_id,
-          "kind" => "actor.spawn",
-          "status" => "allowed_not_implemented_in_v0"
-        })
-    end
-  end
-
   defp run_effect(_agent_meta, _caps, effect_id, kind, _input, emit_event_fn) do
     emit_event_fn.("effect.completed", %{
       "effect_id" => effect_id,
@@ -648,6 +783,7 @@ defmodule OxRuntime.CapabilityProxy do
       "allow_targets",
       "allow_actions",
       "allow_runtimes",
+      "allow_artifacts",
       "models",
       "providers",
       "allow"
@@ -665,7 +801,9 @@ defmodule OxRuntime.CapabilityProxy do
       "max_code_bytes",
       "max_compile_fuel",
       "max_compile_wall_ms",
-      "max_compiled_wasm_bytes"
+      "max_compiled_wasm_bytes",
+      "max_depth",
+      "max_children"
     ]
 
     bool_safety_keys = [
@@ -762,6 +900,30 @@ defmodule OxRuntime.CapabilityProxy do
         "max_compile_fuel" => 2_000_000_000,
         "max_compile_wall_ms" => 5_000,
         "max_compiled_wasm_bytes" => 4 * 1024 * 1024
+      },
+      grant
+    )
+  end
+
+  defp effective_grant("wasm.compile", grant) do
+    Map.merge(
+      %{
+        "allow_runtimes" => ["cpp", "c"],
+        "max_code_bytes" => 128 * 1024,
+        "max_compile_fuel" => 2_000_000_000,
+        "max_compile_wall_ms" => 5_000,
+        "max_compiled_wasm_bytes" => 4 * 1024 * 1024
+      },
+      grant
+    )
+  end
+
+  defp effective_grant("actor.spawn", grant) do
+    Map.merge(
+      %{
+        "max_depth" => 2,
+        "max_children" => 8,
+        "allow_artifacts" => ["*"]
       },
       grant
     )

@@ -24,6 +24,8 @@ defmodule OxRuntime.Egress.FtlcCompiler do
   @default_compile_wall_ms 5_000
   @default_compile_diag_bytes 64 * 1024
   @default_max_compiled_wasm_bytes 4 * 1024 * 1024
+  @default_max_agent_code_bytes 128 * 1024
+  @required_agent_exports ~w(memory ox_alloc ox_free ox_init ox_step ox_migrate)
 
   @cpp_prelude """
   #include <algorithm>
@@ -86,6 +88,252 @@ defmodule OxRuntime.Egress.FtlcCompiler do
 
       {:error, reason} ->
         {:error, %{"status" => "error", "reason" => inspect(reason)}}
+    end
+  end
+
+  @doc """
+  Compiles C++23 (`"cpp"`) or C23 (`"c"`) source implementing the `ox-step-v0`
+  ABI inside sandboxed `ftlc.wasm`, verifies all required guest exports and
+  zero/WASI-only imports, persists the content-addressed `.wasm` artifact in
+  `ArtifactCache`, and returns its `sha256` ready for `actor.spawn`.
+  """
+  @spec compile_agent(map(), map()) :: {:ok, map()} | {:error, map()}
+  def compile_agent(input, grant \\ %{}) when is_map(input) and is_map(grant) do
+    lang =
+      input
+      |> Map.get("runtime", "cpp")
+      |> to_string()
+      |> String.trim()
+      |> String.downcase()
+      |> normalize_lang()
+
+    code = Map.get(input, "code")
+
+    max_code_bytes =
+      clamp_cap(Map.get(grant, "max_code_bytes"), @default_max_agent_code_bytes, 1_048_576)
+
+    with :ok <- check_agent_lang(lang, grant),
+         :ok <- check_agent_code(code, max_code_bytes),
+         :ok <- validate_source(code),
+         {:ok, compiler} <- load_ftlc_wasm(),
+         {:ok, wasm_bytes, compile_ms} <- compile_agent_source(compiler, lang, code, grant),
+         :ok <- validate_agent_wasm_abi(wasm_bytes),
+         {:ok, sha256} <- ArtifactCache.put(wasm_bytes) do
+      {:ok,
+       %{
+         "status" => "ok",
+         "sha256" => sha256,
+         "bytes" => byte_size(wasm_bytes),
+         "abi" => "ox-step-v0",
+         "runtime" => lang,
+         "compile_ms" => compile_ms
+       }}
+    else
+      {:error, %{"status" => _} = err_map} ->
+        {:error, err_map}
+
+      {:error, reason} when is_binary(reason) ->
+        {:error, %{"status" => "denied", "reason" => reason}}
+
+      {:error, reason} ->
+        {:error, %{"status" => "error", "reason" => inspect(reason)}}
+    end
+  end
+
+  defp normalize_lang("c++"), do: "cpp"
+  defp normalize_lang("cxx"), do: "cpp"
+  defp normalize_lang(other), do: other
+
+  defp check_agent_lang(lang, grant) when lang in ["cpp", "c"] do
+    allowed =
+      grant
+      |> Map.get("allow_runtimes", ["cpp", "c"])
+      |> Enum.map(&(&1 |> to_string() |> String.trim() |> String.downcase() |> normalize_lang()))
+
+    if "*" in allowed or lang in allowed do
+      :ok
+    else
+      {:error, "wasm.compile runtime #{inspect(lang)} not in allow_runtimes"}
+    end
+  end
+
+  defp check_agent_lang(other, _grant) do
+    {:error, "unsupported wasm.compile runtime #{inspect(other)} (expected \"cpp\" or \"c\")"}
+  end
+
+  defp check_agent_code(code, max_bytes) when is_binary(code) and code != "" do
+    if byte_size(code) <= max_bytes do
+      :ok
+    else
+      {:error, "code size (#{byte_size(code)} bytes) exceeds max_code_bytes (#{max_bytes})"}
+    end
+  end
+
+  defp check_agent_code(_, _), do: {:error, "missing or empty \"code\" string"}
+
+  defp compile_agent_source(compiler, lang, code, grant) do
+    {filename, std_flag} =
+      case lang do
+        "c" -> {"agent.c", "-std=c23"}
+        _ -> {"agent.cpp", "-std=c++23"}
+      end
+
+    # Ensure a dummy main() exists if the guest only defines ox_* exports so ftlc links cleanly.
+    source =
+      if Regex.match?(~r/\bint\s+main\s*\(/, code) do
+        code
+      else
+        code <> "\nint main(void) { return 0; }\n"
+      end
+
+    tmp_dir =
+      Path.join(
+        System.tmp_dir!(),
+        "ox_ftlc_agent_#{System.unique_integer([:positive])}_#{:erlang.phash2(self())}"
+      )
+
+    File.mkdir_p!(tmp_dir)
+    src_path = Path.join(tmp_dir, filename)
+    out_path = Path.join(tmp_dir, "agent.wasm")
+
+    try do
+      File.write!(src_path, source)
+      t0 = System.monotonic_time(:millisecond)
+
+      compile_limits = %{
+        "max_fuel_per_step" =>
+          clamp_cap(Map.get(grant, "max_compile_fuel"), @default_compile_fuel, 4_000_000_000),
+        "max_memory_bytes" => @default_compile_memory_bytes,
+        "max_step_wall_ms" =>
+          clamp_cap(Map.get(grant, "max_compile_wall_ms"), @default_compile_wall_ms, 15_000),
+        "max_output_bytes" => @default_compile_diag_bytes
+      }
+
+      wasi_opts = [
+        args: [
+          "ftlc",
+          "--diagnostics-format=json",
+          std_flag,
+          "-O2",
+          "/work/#{filename}",
+          "-o",
+          "/work/agent.wasm"
+        ],
+        env: %{},
+        preopen: [%Wasmex.Wasi.PreopenOptions{path: tmp_dir, alias: "/work"}]
+      ]
+
+      case Runner.run_wasi(compiler.bytes, compiler.sha256, compile_limits, wasi_opts) do
+        {:ok, res} ->
+          compile_ms = System.monotonic_time(:millisecond) - t0
+
+          max_wasm_bytes =
+            clamp_cap(
+              Map.get(grant, "max_compiled_wasm_bytes"),
+              @default_max_compiled_wasm_bytes,
+              @default_max_compiled_wasm_bytes
+            )
+
+          cond do
+            File.exists?(out_path) ->
+              case File.stat(out_path) do
+                {:ok, %File.Stat{size: size}} when size > max_wasm_bytes ->
+                  {:error,
+                   %{
+                     "status" => "error",
+                     "compile_failed" => true,
+                     "reason" =>
+                       "compiled wasm (#{size} bytes) exceeds max_compiled_wasm_bytes (#{max_wasm_bytes})",
+                     "compile_ms" => compile_ms
+                   }}
+
+                {:ok, _} ->
+                  {:ok, File.read!(out_path), compile_ms}
+
+                {:error, reason} ->
+                  {:error,
+                   %{
+                     "status" => "error",
+                     "compile_failed" => true,
+                     "reason" => "compiled wasm stat failed: #{inspect(reason)}",
+                     "compile_ms" => compile_ms
+                   }}
+              end
+
+            res.status in [:fuel_exhausted, :out_of_memory, :stack_overflow, :wall_timeout] ->
+              {:error,
+               %{
+                 "status" => "error",
+                 "compile_failed" => true,
+                 "reason" => "compile_#{res.status}",
+                 "compile_ms" => compile_ms
+               }}
+
+            true ->
+              diagnostics = parse_ftlc_diagnostics(res.stderr)
+              summary = format_diagnostics(diagnostics, res.stderr)
+
+              {:error,
+               %{
+                 "status" => "error",
+                 "compile_failed" => true,
+                 "reason" => summary,
+                 "diagnostics" => diagnostics,
+                 "compile_ms" => compile_ms
+               }}
+          end
+
+        {:error, reason} ->
+          {:error,
+           %{
+             "status" => "error",
+             "compile_failed" => true,
+             "reason" => "compiler_sandbox_failed: #{inspect(reason)}"
+           }}
+      end
+    after
+      File.rm_rf(tmp_dir)
+    end
+  end
+
+  defp validate_agent_wasm_abi(wasm_bytes) do
+    with {:ok, engine} <- Wasmex.Engine.new(%Wasmex.EngineConfig{consume_fuel: true}),
+         {:ok, store} <-
+           Wasmex.Store.new(%Wasmex.StoreLimits{memory_size: 16 * 1024 * 1024}, engine),
+         {:ok, module} <- Wasmex.Module.compile(store, wasm_bytes) do
+      exports = module |> Wasmex.Module.exports() |> Map.keys()
+      missing = Enum.reject(@required_agent_exports, &(&1 in exports))
+      import_ns = module |> Wasmex.Module.imports() |> Map.keys()
+
+      cond do
+        missing != [] ->
+          {:error,
+           %{
+             "status" => "error",
+             "compile_failed" => true,
+             "reason" =>
+               "compiled WASM missing required ox-step-v0 exports: #{Enum.join(missing, ", ")}"
+           }}
+
+        import_ns not in [[], ["wasi_snapshot_preview1"]] ->
+          {:error,
+           %{
+             "status" => "error",
+             "compile_failed" => true,
+             "reason" => "compiled WASM has disallowed imports: #{inspect(import_ns)}"
+           }}
+
+        true ->
+          :ok
+      end
+    else
+      {:error, reason} ->
+        {:error,
+         %{
+           "status" => "error",
+           "compile_failed" => true,
+           "reason" => "invalid compiled WASM module: #{inspect(reason)}"
+         }}
     end
   end
 

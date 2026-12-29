@@ -62,6 +62,14 @@ defmodule OxRuntime.Wasm.Runner do
   end
 
   defp load_store_and_module(wasm_bytes, sha256, store_limits) do
+    with {:ok, engine, store, module} <- load_base_module(wasm_bytes, sha256, store_limits),
+         {:ok, final_store} <-
+           maybe_upgrade_zero_priv_wasi_store(engine, store, module, store_limits) do
+      {:ok, engine, final_store, module}
+    end
+  end
+
+  defp load_base_module(wasm_bytes, sha256, store_limits) do
     case fetch_cached_artifact(sha256) do
       {:ok, %{engine: engine, serialized: serialized}} ->
         with {:ok, store} <- Wasmex.Store.new(store_limits, engine),
@@ -75,6 +83,38 @@ defmodule OxRuntime.Wasm.Runner do
              {:ok, module} <- Wasmex.Module.compile(store, wasm_bytes) do
           {:ok, engine, store, module}
         end
+    end
+  end
+
+  # Pure guests (`%{}`) run with zero WASI imports. Guests compiled with `ftlc.wasm`
+  # import only `wasi_snapshot_preview1`; grant them a zero-privilege WASI store
+  # (no preopened dirs, empty env, isolated in-memory pipes) so stdlib allocation works
+  # without exposing any host OS capability.
+  defp maybe_upgrade_zero_priv_wasi_store(engine, store, module, store_limits) do
+    import_namespaces = module |> Wasmex.Module.imports() |> Map.keys()
+
+    case import_namespaces do
+      [] ->
+        {:ok, store}
+
+      ["wasi_snapshot_preview1"] ->
+        with {:ok, stdin} <- Wasmex.Pipe.new(),
+             {:ok, stdout} <- Wasmex.Pipe.new(),
+             {:ok, stderr} <- Wasmex.Pipe.new() do
+          wasi = %Wasmex.Wasi.WasiOptions{
+            stdin: stdin,
+            stdout: stdout,
+            stderr: stderr,
+            args: [],
+            env: %{},
+            preopen: []
+          }
+
+          Wasmex.Store.new_wasi(wasi, store_limits, engine)
+        end
+
+      other ->
+        {:error, {:disallowed_wasm_imports, other}}
     end
   end
 
