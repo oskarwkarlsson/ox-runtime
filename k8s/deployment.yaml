@@ -85,6 +85,15 @@ spec:
                   name: ox-runtime-secrets
                   key: LITELLM_API_KEY
                   optional: true
+            # Optional Google Gemini provider (set OX_RUNTIME_LLM_PROVIDER=gemini):
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ox-runtime-secrets
+                  key: GEMINI_API_KEY
+                  optional: true
+            # - name: GEMINI_MODEL
+            #   value: gemini-2.5-flash
             # Optional xAI Grok provider (set OX_RUNTIME_LLM_PROVIDER=xai or grok):
             - name: XAI_API_KEY
               valueFrom:

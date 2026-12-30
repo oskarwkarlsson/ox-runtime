@@ -353,12 +353,15 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
           id: nil,
           type: "function",
           name: "",
-          args_parts: []
+          args_parts: [],
+          extra: %{}
         })
 
       func = Map.get(tc, "function") || %{}
       id = Map.get(tc, "id") || cur.id
       type = Map.get(tc, "type") || cur.type
+      delta_extra = Map.drop(tc, ["index", "id", "type", "function"])
+      extra = deep_merge_maps(cur.extra, delta_extra)
 
       name =
         case Map.get(func, "name") do
@@ -372,7 +375,7 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
           _ -> cur.args_parts
         end
 
-      Map.put(acc, idx, %{id: id, type: type, name: name, args_parts: args_parts})
+      Map.put(acc, idx, %{id: id, type: type, name: name, args_parts: args_parts, extra: extra})
     end)
   end
 
@@ -382,7 +385,7 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
     |> Enum.map(fn {idx, tc} ->
       args = tc.args_parts |> Enum.reverse() |> IO.iodata_to_binary()
 
-      %{
+      base = %{
         "id" => tc.id || "call_#{idx}",
         "type" => tc.type || "function",
         "function" => %{
@@ -390,6 +393,8 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
           "arguments" => if(args == "", do: "{}", else: args)
         }
       }
+
+      Map.merge(Map.get(tc, :extra, %{}), base)
     end)
   end
 
@@ -397,8 +402,9 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
     Enum.with_index(list)
     |> Enum.map(fn {tc, idx} ->
       func = Map.get(tc, "function") || %{}
+      extra = Map.drop(tc, ["id", "type", "function"])
 
-      %{
+      base = %{
         "id" => Map.get(tc, "id") || "call_#{idx}",
         "type" => Map.get(tc, "type") || "function",
         "function" => %{
@@ -406,10 +412,21 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
           "arguments" => Map.get(func, "arguments", "{}")
         }
       }
+
+      Map.merge(extra, base)
     end)
   end
 
   defp normalize_sync_tool_calls(_), do: []
+
+  defp deep_merge_maps(left, right) when is_map(left) and is_map(right) do
+    Map.merge(left, right, fn
+      _k, v1, v2 when is_map(v1) and is_map(v2) -> deep_merge_maps(v1, v2)
+      _k, _v1, v2 -> v2
+    end)
+  end
+
+  defp deep_merge_maps(_left, right), do: right
 
   defp extract_lines(data) do
     parts = String.split(data, "\n")

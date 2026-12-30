@@ -2,7 +2,7 @@ defmodule OxRuntime.LlmProvidersTest do
   use ExUnit.Case, async: false
 
   alias OxRuntime.{CapabilityProxy, EventBus, LlmProvider}
-  alias OxRuntime.LlmProvider.{Anthropic, LiteLLM, OpenAICompat, XAI}
+  alias OxRuntime.LlmProvider.{Anthropic, Gemini, LiteLLM, OpenAICompat, XAI}
 
   @chat_wasm Path.expand(
                "../guests/chat_agent/target/wasm32-unknown-unknown/release/chat_agent.wasm",
@@ -328,6 +328,8 @@ defmodule OxRuntime.LlmProvidersTest do
     assert {:ok, {Anthropic, []}} = LlmProvider.resolve("anthropic")
     assert {:ok, {XAI, []}} = LlmProvider.resolve("xai")
     assert {:ok, {XAI, []}} = LlmProvider.resolve("grok")
+    assert {:ok, {Gemini, []}} = LlmProvider.resolve("gemini")
+    assert {:ok, {Gemini, []}} = LlmProvider.resolve("google")
     assert {:error, {:unknown_llm_provider, "nope"}} = LlmProvider.resolve("nope")
 
     parent = %{
@@ -468,6 +470,52 @@ defmodule OxRuntime.LlmProvidersTest do
       assert res.text == "Local OK"
       assert res.model == "llama3.2"
     end)
+  end
+
+  test "Gemini provider preserves extra_content thought_signature on streamed tool_calls" do
+    sse_body =
+      [
+        "data: " <>
+          Jason.encode!(%{
+            "model" => "gemini-2.5-flash",
+            "choices" => [
+              %{
+                "delta" => %{
+                  "tool_calls" => [
+                    %{
+                      "index" => 0,
+                      "id" => "call_gem_1",
+                      "type" => "function",
+                      "extra_content" => %{"google" => %{"thought_signature" => "sig_abc_123"}},
+                      "function" => %{"name" => "eval_code", "arguments" => "{\"code\":\"1+1\"}"}
+                    }
+                  ]
+                },
+                "finish_reason" => "tool_calls"
+              }
+            ]
+          }) <> "\n\n",
+        "data: [DONE]\n\n"
+      ]
+      |> IO.iodata_to_binary()
+
+    port =
+      start_mock_sse_server(fn _raw ->
+        {"200 OK", [{"content-type", "text/event-stream"}], sse_body}
+      end)
+
+    assert {:ok, res} =
+             Gemini.stream_complete(
+               %{"model" => "default", "messages" => [%{"role" => "user", "content" => "hi"}]},
+               fn _ -> :ok end,
+               base_url: "http://127.0.0.1:#{port}/v1beta/openai/chat/completions",
+               api_key: "AIza-test"
+             )
+
+    assert [tc] = res.tool_calls
+    assert tc["id"] == "call_gem_1"
+    assert tc["function"]["name"] == "eval_code"
+    assert get_in(tc, ["extra_content", "google", "thought_signature"]) == "sig_abc_123"
   end
 
   defp restore_env(key, nil), do: System.delete_env(key)

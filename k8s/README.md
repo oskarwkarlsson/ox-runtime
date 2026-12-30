@@ -1,6 +1,6 @@
 # Deploying `ox-runtime` on Kubernetes
 
-This starter deployment runs a single hardened `ox-runtime` pod backed by a PersistentVolumeClaim (SQLite WAL + content-addressed `.wasm` artifacts), with **multi-provider LLM support** (`litellm` proxy, `openai`, `anthropic`, `xai`/`grok`, plus dynamic OpenAI-compatible providers via `OX_RUNTIME_EXTRA_LLM_PROVIDERS`) and **Pod IAM (IRSA or EKS Pod Identity)** as the ceiling for AWS access.
+This starter deployment runs a single hardened `ox-runtime` pod backed by a PersistentVolumeClaim (SQLite WAL + content-addressed `.wasm` artifacts), with **multi-provider LLM support** (`litellm` proxy, `openai`, `anthropic`, `gemini`, `xai`/`grok`, plus dynamic OpenAI-compatible providers via `OX_RUNTIME_EXTRA_LLM_PROVIDERS`) and **Pod IAM (IRSA or EKS Pod Identity)** as the ceiling for AWS access.
 
 ## Effective Security Boundary
 
@@ -15,7 +15,7 @@ Effective Agent Permissions  =  Pod IAM Role  ∩  AgentSpec.capabilities
 - Host-side `S3Client` (`s3.list`, `s3.head`, `s3.get`, opt-in approval-gated `s3.put`) provides ergonomic, prefix-scoped JSON object browsing/reading/writing backed by the pod's IAM role (`allow_prefixes` for read, separate `allow_write_prefixes` for write, XXE-immune XML parsing, UTF-8 text guard hinting `duckdb_query` for Parquet).
 - Host-side `DuckDB` (`duckdb.query`) runs read-only analytical SQL against allowlisted Hive-partitioned S3 Parquet prefixes and named views inside an isolated, short-lived DuckDB OS process (`Port`, pod-wide concurrency capped) with `disabled_filesystems = 'LocalFileSystem,HTTPFileSystem,HuggingFaceFileSystem'`, blocked CLI shell/dynamic-SQL functions, pre-bundled `httpfs`/`parquet`/`json` extensions (`/app/priv/duckdb_extensions`, root-owned read-only), prefix-scoped host-injected short-lived Pod IAM STS `CREATE TEMPORARY SECRET` (passed via `0600` temp init file, never in argv/env, reliably cleaned up with `SIGKILL` on timeout/caller-exit), `lock_configuration = true`, and strict memory (`<= 1024MB`)/thread/row/timeout ceilings.
 - Host-side 3-layer memory (`memory.*` backed by SQLite FTS5, `kv.list`, and self-only `history.search` bound strictly to the calling `agent_id`) plus durable `timer.schedule` wakeups let long-lived agents persist discovered S3 schemas, search past runs, and wake up proactively across hibernation and restarts.
-- LLM API keys (`OPENAI_API_KEY`, `LITELLM_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY`) and proxy URLs (`LITELLM_BASE_URL`, `OX_RUNTIME_EXTRA_LLM_PROVIDERS`) live strictly in the host environment—guests only reference logical provider names (`"litellm"`, `"openai"`, `"anthropic"`, `"xai"`, `"grok"`, or custom registered names) and model aliases.
+- LLM API keys (`OPENAI_API_KEY`, `LITELLM_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`) and proxy URLs (`LITELLM_BASE_URL`, `OX_RUNTIME_EXTRA_LLM_PROVIDERS`) live strictly in the host environment—guests only reference logical provider names (`"litellm"`, `"openai"`, `"anthropic"`, `"gemini"`, `"xai"`, `"grok"`, or custom registered names) and model aliases.
 
 ## Using a LiteLLM Proxy Backend
 

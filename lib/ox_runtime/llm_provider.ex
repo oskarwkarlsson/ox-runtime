@@ -13,6 +13,7 @@ defmodule OxRuntime.LlmProvider do
     - `"litellm"` → `OxRuntime.LlmProvider.LiteLLM`
     - `"anthropic"` → `OxRuntime.LlmProvider.Anthropic`
     - `"xai"` / `"grok"` → `OxRuntime.LlmProvider.XAI`
+    - `"gemini"` / `"google"` → `OxRuntime.LlmProvider.Gemini`
   - Set the host default via `OX_RUNTIME_LLM_PROVIDER` (or `:default_llm_provider`).
   - Register extra OpenAI-compatible providers dynamically via `OX_RUNTIME_EXTRA_LLM_PROVIDERS`
     JSON env var, e.g.:
@@ -44,7 +45,9 @@ defmodule OxRuntime.LlmProvider do
     "litellm" => OxRuntime.LlmProvider.LiteLLM,
     "anthropic" => OxRuntime.LlmProvider.Anthropic,
     "xai" => OxRuntime.LlmProvider.XAI,
-    "grok" => OxRuntime.LlmProvider.XAI
+    "grok" => OxRuntime.LlmProvider.XAI,
+    "gemini" => OxRuntime.LlmProvider.Gemini,
+    "google" => OxRuntime.LlmProvider.Gemini
   }
 
   @provider_name_regex ~r/\A[a-z0-9][a-z0-9._-]{0,31}\z/

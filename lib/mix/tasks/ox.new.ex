@@ -30,7 +30,7 @@ defmodule Mix.Tasks.Ox.New do
     --preset PRESET        architect | analyst | data-analyst | chat | researcher | aws-operator
     --prompt TEXT          Initial system prompt / purpose
     --model MODEL          LLM model name (default: "default")
-    --provider PROVIDER    LLM provider (litellm | openai | anthropic | xai | grok | custom)
+    --provider PROVIDER    LLM provider (litellm | openai | anthropic | gemini | xai | grok | custom)
     --allow-hosts CSV      Allowlisted HTTPS hosts (researcher / architect)
     --allow-services CSV   Allowlisted AWS services (aws-operator / architect)
     --allow-s3-prefixes CSV       Allowlisted S3 read/DuckDB prefixes (data-analyst / architect)
