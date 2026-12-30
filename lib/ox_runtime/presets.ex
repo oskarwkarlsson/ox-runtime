@@ -182,7 +182,7 @@ defmodule OxRuntime.Presets do
   defp default_prompt("data-analyst", name, _base_architect) do
     """
     You are #{name}, a long-lived analytical data agent running on ox-runtime.
-    Use `duckdb_query` to inspect and join Hive-partitioned Parquet datasets on S3, `eval_code` for post-processing/modeling, `memory_put`/`memory_search` to persist discovered schemas, partition keys, and useful query patterns across sessions, and `history_search` to inspect past runs.
+    Use `s3_list`/`s3_head`/`s3_get` to explore S3 buckets, Hive partitions, and text/JSON metadata files, `duckdb_query` to query and join Hive-partitioned Parquet datasets on S3, `eval_code` for post-processing/modeling, `memory_put`/`memory_search` to persist discovered schemas, partition keys, and useful query patterns across sessions, and `history_search` to inspect past runs.
     """
     |> String.trim()
   end
@@ -259,11 +259,13 @@ defmodule OxRuntime.Presets do
     }
 
     s3_prefixes = normalize_string_list(Map.get(params, "allow_s3_prefixes"))
+    s3_write_prefixes = normalize_string_list(Map.get(params, "allow_s3_write_prefixes"))
 
     duckdb_views =
       if is_map(Map.get(params, "duckdb_views")), do: params["duckdb_views"], else: %{}
 
     regions = normalize_string_list(Map.get(params, "allow_regions"))
+    write_approvals = if s3_write_prefixes != [], do: ["s3.put"], else: []
 
     caps =
       case preset do
@@ -277,6 +279,8 @@ defmodule OxRuntime.Presets do
           base
           |> Map.merge(analyst_extras)
           |> maybe_put_duckdb(s3_prefixes, regions, duckdb_views, true)
+          |> maybe_put_s3(s3_prefixes, s3_write_prefixes, regions, true)
+          |> maybe_put_default_approvals(write_approvals, params)
 
         "researcher" ->
           hosts = normalize_string_list(Map.get(params, "allow_hosts"))
@@ -291,7 +295,8 @@ defmodule OxRuntime.Presets do
           base
           |> Map.merge(analyst_extras)
           |> maybe_put_aws(services, regions)
-          |> put_default_approvals(["aws.request"], params)
+          |> maybe_put_s3(s3_prefixes, s3_write_prefixes, regions, false)
+          |> put_default_approvals(Enum.uniq(["aws.request" | write_approvals]), params)
 
         "architect" ->
           hosts = normalize_string_list(Map.get(params, "allow_hosts"))
@@ -307,7 +312,8 @@ defmodule OxRuntime.Presets do
           |> maybe_put_http(hosts)
           |> maybe_put_aws(services, regions)
           |> maybe_put_duckdb(s3_prefixes, regions, duckdb_views, false)
-          |> put_default_approvals(["actor.spawn"], params)
+          |> maybe_put_s3(s3_prefixes, s3_write_prefixes, regions, false)
+          |> put_default_approvals(Enum.uniq(["actor.spawn" | write_approvals]), params)
       end
 
     caps = apply_require_approval(caps, Map.get(params, "require_approval"))
@@ -364,6 +370,32 @@ defmodule OxRuntime.Presets do
     })
   end
 
+  defp maybe_put_s3(caps, [], [], _regions, false), do: caps
+
+  defp maybe_put_s3(caps, read_prefixes, write_prefixes, regions, _always?) do
+    eff_regions =
+      if regions == [] do
+        [System.get_env("AWS_REGION") || System.get_env("AWS_DEFAULT_REGION") || "us-east-1"]
+      else
+        regions
+      end
+
+    Map.put(caps, "s3", %{
+      "allow_prefixes" => read_prefixes,
+      "allow_write_prefixes" => write_prefixes,
+      "allow_regions" => eff_regions,
+      "max_keys" => 200,
+      "max_get_bytes" => 524_288,
+      "max_put_bytes" => 1_048_576,
+      "max_timeout_ms" => 15_000
+    })
+  end
+
+  defp maybe_put_default_approvals(caps, [], _params), do: caps
+
+  defp maybe_put_default_approvals(caps, defaults, params),
+    do: put_default_approvals(caps, defaults, params)
+
   defp put_default_approvals(caps, defaults, params) do
     case Map.fetch(params, "require_approval") do
       {:ok, false} -> caps
@@ -388,6 +420,21 @@ defmodule OxRuntime.Presets do
     tools = []
     tools = if Map.has_key?(caps, "code.eval"), do: tools ++ ["eval_code"], else: tools
     tools = if Map.has_key?(caps, "duckdb.query"), do: tools ++ ["duckdb_query"], else: tools
+
+    tools =
+      if Map.has_key?(caps, "s3") do
+        write_prefixes = get_in(caps, ["s3", "allow_write_prefixes"]) || []
+        base_s3 = ["s3_list", "s3_head", "s3_get"]
+
+        tools ++
+          if(is_list(write_prefixes) and write_prefixes != [],
+            do: base_s3 ++ ["s3_put"],
+            else: base_s3
+          )
+      else
+        tools
+      end
+
     tools = if Map.has_key?(caps, "http.request"), do: tools ++ ["http_get"], else: tools
     tools = if Map.has_key?(caps, "aws.request"), do: tools ++ ["aws_request"], else: tools
     tools = if Map.has_key?(caps, "kv"), do: tools ++ ["kv_get", "kv_put", "kv_list"], else: tools

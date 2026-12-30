@@ -52,6 +52,7 @@ defmodule OxRuntime.CLI do
           allow_hosts: :string,
           allow_services: :string,
           allow_s3_prefixes: :string,
+          allow_s3_write_prefixes: :string,
           allow_regions: :string,
           no_approval: :boolean,
           no_chat: :boolean

@@ -12,13 +12,14 @@ defmodule OxRuntime.CapabilityProxy do
   """
 
   alias OxRuntime.{EventBus, ID, LlmProvider, Store, TimerWheel}
-  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, DuckDB, FtlcCompiler, HttpClient}
+  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, DuckDB, FtlcCompiler, HttpClient, S3Client}
 
   @type deferred_action ::
           {:approval_required, map()}
           | {:llm_invoke, map()}
           | {:http_request, map()}
           | {:aws_request, map()}
+          | {:s3_op, String.t(), map()}
           | {:code_eval, map()}
           | {:wasm_compile, map()}
           | {:duckdb_query, map()}
@@ -190,6 +191,39 @@ defmodule OxRuntime.CapabilityProxy do
             err
             |> Map.put("effect_id", effect_id)
             |> Map.put("kind", kind)
+            |> Map.put("approved", true)
+        end
+
+      s3_op when s3_op in ["s3.list", "s3.head", "s3.get", "s3.put"] ->
+        grant = Map.get(caps, "s3", %{})
+
+        case S3Client.execute(s3_op, input, grant) do
+          {:ok, res} ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => s3_op,
+              "status" => res["status"],
+              "uri" => res["uri"],
+              "bytes" => res["bytes"],
+              "key_count" => res["key_count"]
+            })
+
+            res
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", s3_op)
+            |> Map.put("approved", true)
+
+          {:error, err} ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => s3_op,
+              "status" => err["status"],
+              "reason" => err["reason"]
+            })
+
+            err
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", s3_op)
             |> Map.put("approved", true)
         end
 
@@ -388,6 +422,9 @@ defmodule OxRuntime.CapabilityProxy do
       kind == "duckdb.query" ->
         [{:duckdb_query, normalized}]
 
+      kind in ["s3.list", "s3.head", "s3.get", "s3.put"] ->
+        [{:s3_op, kind, normalized}]
+
       kind == "actor.spawn" ->
         [{:actor_spawn, normalized}]
 
@@ -443,6 +480,10 @@ defmodule OxRuntime.CapabilityProxy do
               "code.eval",
               "wasm.compile",
               "duckdb.query",
+              "s3.list",
+              "s3.head",
+              "s3.get",
+              "s3.put",
               "actor.spawn",
               "kv.get",
               "kv.list",
@@ -631,6 +672,17 @@ defmodule OxRuntime.CapabilityProxy do
   defp granted?(_caps, "emit_event"), do: true
   defp granted?(caps, "http.request"), do: Map.has_key?(caps, "http.request")
   defp granted?(caps, "aws.request"), do: Map.has_key?(caps, "aws.request")
+  defp granted?(caps, "s3.list"), do: Map.has_key?(caps, "s3")
+  defp granted?(caps, "s3.head"), do: Map.has_key?(caps, "s3")
+  defp granted?(caps, "s3.get"), do: Map.has_key?(caps, "s3")
+
+  defp granted?(caps, "s3.put") do
+    case get_in(caps, ["s3", "allow_write_prefixes"]) do
+      list when is_list(list) and list != [] -> true
+      _ -> false
+    end
+  end
+
   defp granted?(caps, "code.eval"), do: Map.has_key?(caps, "code.eval")
   defp granted?(caps, "wasm.compile"), do: Map.has_key?(caps, "wasm.compile")
   defp granted?(caps, "duckdb.query"), do: Map.has_key?(caps, "duckdb.query")
@@ -1185,6 +1237,7 @@ defmodule OxRuntime.CapabilityProxy do
       "allow_methods",
       "allow_path_prefixes",
       "allow_prefixes",
+      "allow_write_prefixes",
       "allow_kinds",
       "allow_targets",
       "allow_actions",
@@ -1205,6 +1258,9 @@ defmodule OxRuntime.CapabilityProxy do
       "max_memory_mb",
       "max_threads",
       "max_sql_bytes",
+      "max_keys",
+      "max_get_bytes",
+      "max_put_bytes",
       "max_response_bytes",
       "max_timeout_ms",
       "max_fuel",
@@ -1458,6 +1514,21 @@ defmodule OxRuntime.CapabilityProxy do
     )
   end
 
+  defp effective_grant("s3", grant, _parent_agent_id) do
+    Map.merge(
+      %{
+        "allow_prefixes" => [],
+        "allow_write_prefixes" => [],
+        "allow_regions" => [],
+        "max_keys" => 200,
+        "max_get_bytes" => 524_288,
+        "max_put_bytes" => 1_048_576,
+        "max_timeout_ms" => 15_000
+      },
+      grant
+    )
+  end
+
   defp effective_grant("llm.invoke", grant, _parent_agent_id) do
     Map.merge(%{"models" => []}, grant)
   end
@@ -1523,7 +1594,8 @@ defmodule OxRuntime.CapabilityProxy do
     end)
   end
 
-  defp allowlist_subset?("allow_prefixes", parent_list, child_list) do
+  defp allowlist_subset?(key, parent_list, child_list)
+       when key in ["allow_prefixes", "allow_write_prefixes"] do
     Enum.all?(child_list, fn
       child_prefix when is_binary(child_prefix) ->
         DuckDB.allowed_s3_uri?(child_prefix, parent_list)

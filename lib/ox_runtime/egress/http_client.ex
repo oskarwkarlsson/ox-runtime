@@ -357,11 +357,14 @@ defmodule OxRuntime.Egress.HttpClient do
         end
 
       {:http, {^req_id, :stream_end, end_headers}} ->
+        headers = sanitize_resp_headers(resp_headers ++ end_headers)
+        status = if Map.has_key?(headers, "content-range"), do: 206, else: 200
+
         {:ok,
          %{
            "status" => "ok",
-           "http_status" => 200,
-           "headers" => sanitize_resp_headers(resp_headers ++ end_headers),
+           "http_status" => status,
+           "headers" => headers,
            "body" => chunks |> Enum.reverse() |> IO.iodata_to_binary()
          }}
 

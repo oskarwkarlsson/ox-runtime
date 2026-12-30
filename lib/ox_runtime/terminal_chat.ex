@@ -141,6 +141,7 @@ defmodule OxRuntime.TerminalChat do
           |> maybe_put_csv("allow_hosts", opts[:allow_hosts])
           |> maybe_put_csv("allow_services", opts[:allow_services])
           |> maybe_put_csv("allow_s3_prefixes", opts[:allow_s3_prefixes])
+          |> maybe_put_csv("allow_s3_write_prefixes", opts[:allow_s3_write_prefixes])
           |> maybe_put_csv("allow_regions", opts[:allow_regions])
           |> maybe_put_no_approval(opts[:no_approval])
 
@@ -156,8 +157,13 @@ defmodule OxRuntime.TerminalChat do
          {:ok, hosts} <- prompt_optional_hosts(preset, opts[:allow_hosts]),
          {:ok, services, aws_regions} <-
            prompt_optional_aws(preset, opts[:allow_services], opts[:allow_regions]),
-         {:ok, s3_prefixes, s3_regions} <-
-           prompt_optional_s3_prefixes(preset, opts[:allow_s3_prefixes], opts[:allow_regions]),
+         {:ok, s3_prefixes, s3_write_prefixes, s3_regions} <-
+           prompt_optional_s3_prefixes(
+             preset,
+             opts[:allow_s3_prefixes],
+             opts[:allow_s3_write_prefixes],
+             opts[:allow_regions]
+           ),
          {:ok, prompt} <- prompt_purpose(preset, opts[:prompt]),
          {:ok, model} <- prompt_model(opts[:model]) do
       regions = Enum.uniq(aws_regions ++ s3_regions)
@@ -170,6 +176,7 @@ defmodule OxRuntime.TerminalChat do
         |> maybe_put_list("allow_hosts", hosts)
         |> maybe_put_list("allow_services", services)
         |> maybe_put_list("allow_s3_prefixes", s3_prefixes)
+        |> maybe_put_list("allow_s3_write_prefixes", s3_write_prefixes)
         |> maybe_put_list("allow_regions", regions)
         |> maybe_put_no_approval(opts[:no_approval])
 
@@ -288,19 +295,19 @@ defmodule OxRuntime.TerminalChat do
 
   defp prompt_optional_aws(_, _, _), do: {:ok, [], []}
 
-  defp prompt_optional_s3_prefixes(preset, s3_opt, reg_opt)
+  defp prompt_optional_s3_prefixes(preset, s3_opt, write_opt, reg_opt)
        when is_binary(s3_opt) and s3_opt != "" do
     _ = preset
-    {:ok, parse_csv(s3_opt), parse_csv(reg_opt || "")}
+    {:ok, parse_csv(s3_opt), parse_csv(write_opt || ""), parse_csv(reg_opt || "")}
   end
 
-  defp prompt_optional_s3_prefixes(preset, _, reg_opt)
+  defp prompt_optional_s3_prefixes(preset, _, write_opt, reg_opt)
        when preset in ["data-analyst", "architect"] do
     hint =
       if preset == "architect" do
-        "Allow DuckDB S3 Parquet prefixes (comma-separated s3://bucket/prefix/, Enter for none): "
+        "Allow S3 read/DuckDB prefixes (comma-separated s3://bucket/prefix/, Enter for none): "
       else
-        "Allow S3 Parquet prefixes (comma-separated, e.g. s3://my-lake/warehouse/): "
+        "Allow S3 read/Parquet prefixes (comma-separated, e.g. s3://my-lake/warehouse/): "
       end
 
     case ask_line(hint) do
@@ -308,23 +315,35 @@ defmodule OxRuntime.TerminalChat do
         {:error, :cancelled}
 
       "" ->
-        {:ok, [], []}
+        {:ok, [], parse_csv(write_opt || ""), []}
 
       raw_prefixes ->
         prefixes = parse_csv(raw_prefixes)
 
+        write_prefixes =
+          if is_binary(write_opt) and write_opt != "" do
+            parse_csv(write_opt)
+          else
+            case ask_line(
+                   "Allow S3 write prefixes for s3_put (comma-separated, Enter for read-only): "
+                 ) do
+              :eof -> []
+              raw_w -> parse_csv(raw_w)
+            end
+          end
+
         if is_binary(reg_opt) and reg_opt != "" do
-          {:ok, prefixes, parse_csv(reg_opt)}
+          {:ok, prefixes, write_prefixes, parse_csv(reg_opt)}
         else
           case ask_line("Allow AWS regions for S3 (comma-separated, Enter for default): ") do
             :eof -> {:error, :cancelled}
-            raw_regs -> {:ok, prefixes, parse_csv(raw_regs)}
+            raw_regs -> {:ok, prefixes, write_prefixes, parse_csv(raw_regs)}
           end
         end
     end
   end
 
-  defp prompt_optional_s3_prefixes(_, _, _), do: {:ok, [], []}
+  defp prompt_optional_s3_prefixes(_, _, _, _), do: {:ok, [], [], []}
 
   defp prompt_purpose(_preset, opt_prompt) when is_binary(opt_prompt) and opt_prompt != "" do
     {:ok, String.trim(opt_prompt)}
@@ -506,6 +525,11 @@ defmodule OxRuntime.TerminalChat do
           prompt = get_in(input, ["init", "system_prompt"]) || ""
           "spawn child=#{child_name} caps=[#{cap_keys}] prompt=#{inspect(truncate(prompt, 90))}"
 
+        "s3.put" ->
+          uri = input["uri"] || "(unknown)"
+          bytes = if is_binary(input["body"]), do: byte_size(input["body"]), else: 0
+          "upload #{bytes} bytes to #{uri}"
+
         _ ->
           Jason.encode!(input)
       end
@@ -593,6 +617,15 @@ defmodule OxRuntime.TerminalChat do
         ms = if p["duration_ms"], do: " #{p["duration_ms"]}ms", else: ""
         reason = if p["reason"], do: " (#{p["reason"]})", else: ""
         IO.puts("[tool] duckdb.query -> #{status}#{rows}#{trunc_tag}#{ms}#{reason}")
+        ui
+
+      kind in ["s3.list", "s3.head", "s3.get", "s3.put"] ->
+        uri = if is_binary(p["uri"]), do: " #{p["uri"]}", else: ""
+        bytes = if is_integer(p["bytes"]), do: " #{p["bytes"]}B", else: ""
+        size = if is_integer(p["size"]), do: " size=#{p["size"]}B", else: ""
+        keys = if is_integer(p["key_count"]), do: " #{p["key_count"]} entries", else: ""
+        reason = if p["reason"], do: " (#{p["reason"]})", else: ""
+        IO.puts("[tool] #{kind} -> #{status}#{uri}#{keys}#{bytes}#{size}#{reason}")
         ui
 
       kind in [

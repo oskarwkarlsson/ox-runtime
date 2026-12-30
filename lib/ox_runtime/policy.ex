@@ -44,6 +44,17 @@ defmodule OxRuntime.Policy do
     :s3_use_ssl
   ]
 
+  @host_only_s3_keys [
+    "s3_endpoint",
+    "s3_endpoint_override",
+    "s3_url_style",
+    "s3_use_ssl",
+    :s3_endpoint,
+    :s3_endpoint_override,
+    :s3_url_style,
+    :s3_use_ssl
+  ]
+
   @spec clamp_spec(map()) :: {:ok, map()} | {:error, term()}
   def clamp_spec(spec) when is_map(spec) do
     policy = load_policy()
@@ -132,6 +143,7 @@ defmodule OxRuntime.Policy do
         caps
         |> sanitize_http_capability()
         |> clamp_aws_capability()
+        |> clamp_s3_capability()
         |> clamp_code_eval_capability(policy)
         |> clamp_wasm_compile_capability()
         |> clamp_actor_spawn_capability()
@@ -168,6 +180,26 @@ defmodule OxRuntime.Policy do
       aws_grant when is_map(aws_grant) ->
         clamped = clamp_map_ceilings(aws_grant, [{"max_response_bytes", 10 * 1024 * 1024}])
         Map.put(caps, "aws.request", clamped)
+
+      _ ->
+        caps
+    end
+  end
+
+  defp clamp_s3_capability(caps) do
+    case Map.get(caps, "s3") do
+      s3_grant when is_map(s3_grant) ->
+        cleaned =
+          s3_grant
+          |> Map.drop(@host_only_s3_keys)
+          |> clamp_map_ceilings([
+            {"max_keys", 1_000},
+            {"max_get_bytes", 4 * 1024 * 1024},
+            {"max_put_bytes", 10 * 1024 * 1024},
+            {"max_timeout_ms", 30_000}
+          ])
+
+        Map.put(caps, "s3", cleaned)
 
       _ ->
         caps

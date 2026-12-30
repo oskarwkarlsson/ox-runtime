@@ -6,7 +6,7 @@
 
 A minimal, machine-agnostic runtime for **long-lived, sandboxed LLM agents**, built on **Elixir/OTP (BEAM)** for lifecycle, messaging, and fault tolerance, with **WebAssembly (Wasmtime via Wasmex)** as the security and execution boundary.
 
-> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + 3-layer agent memory (automatic compaction + SQLite FTS5 `memory.*` + self-only `history.search` + durable `timer.schedule` wakeups) + hardened read-only DuckDB analytical SQL over Hive-partitioned S3 Parquet (`duckdb.query`) + authenticated HTTP/REST & WebSocket gateway (`/v0/...`) + built-in **Root Architect** agent & safe capability presets (`mix ox.new` / `mix ox.chat` over local UDS or remote `ws://`/`wss://`) + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + multi-provider SSE streaming `llm.invoke` (`LiteLLM` proxy, `OpenAI`, `Anthropic`) with unified structured tool calling + ephemeral WASM code sandbox (`code.eval`: zero-import ES2023 JS + double-sandboxed `ftlc.wasm` C23/C++23-to-WASM Code Mode) + agent-compiled WASM actors (`wasm.compile` + attenuated `actor.spawn`) + `Dockerfile` & `k8s/` starter manifests. **75/75 ExUnit tests passing.**
+> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + 3-layer agent memory (automatic compaction + SQLite FTS5 `memory.*` + self-only `history.search` + durable `timer.schedule` wakeups) + hardened read-only DuckDB analytical SQL over Hive-partitioned S3 Parquet (`duckdb.query`) + prebuilt prefix-scoped S3 toolset (`s3.list` / `s3.head` / `s3.get` / approval-gated `s3.put`) + authenticated HTTP/REST & WebSocket gateway (`/v0/...`) + built-in **Root Architect** agent & safe capability presets (`mix ox.new` / `mix ox.chat` over local UDS or remote `ws://`/`wss://`) + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + multi-provider SSE streaming `llm.invoke` (`LiteLLM` proxy, `OpenAI`, `Anthropic`) with unified structured tool calling + ephemeral WASM code sandbox (`code.eval`: zero-import ES2023 JS + double-sandboxed `ftlc.wasm` C23/C++23-to-WASM Code Mode) + agent-compiled WASM actors (`wasm.compile` + attenuated `actor.spawn`) + `Dockerfile` & `k8s/` starter manifests. **78/78 ExUnit tests passing.**
 
 ---
 
@@ -42,7 +42,7 @@ Inside live chat:
 - Refine any agent's durable system prompt at any time via `/prompt <new purpose>` (persisted across hibernation) or naturally in conversation (via its built-in `update_purpose` tool).
 - List all agents with `/agents`, interrupt mid-stream with `/steer <text>`, or detach without stopping the agent via `/quit`.
 
-Built-in deny-by-default presets: `architect`, `analyst`, `data-analyst` (DuckDB S3 Hive Parquet SQL), `chat`, `researcher`, `aws-operator`. All conversational presets include 3-layer durable memory (working-memory compaction, scoped SQLite FTS5 `memory_put`/`memory_search`, and self-only `history_search`), and analyst/architect presets also include durable `schedule_timer` wakeups.
+Built-in deny-by-default presets: `architect`, `analyst`, `data-analyst` (DuckDB S3 Hive Parquet SQL + prebuilt `s3_list`/`s3_head`/`s3_get`/opt-in `s3_put`), `chat`, `researcher`, `aws-operator`. All conversational presets include 3-layer durable memory (working-memory compaction, scoped SQLite FTS5 `memory_put`/`memory_search`, and self-only `history_search`), and analyst/architect presets also include durable `schedule_timer` wakeups.
 
 ---
 

@@ -129,6 +129,7 @@ Initial v0 effect kinds:
 - `memory.put` / `memory.search` / `memory.list` / `memory.delete` — scoped SQLite FTS5 BM25 long-term memory notes with tags.
 - `history.search` — read-only search over the calling agent's own durable `events` log (host strictly binds `agent_id`).
 - `duckdb.query` — hardened read-only DuckDB analytical SQL over allowlisted Hive-partitioned S3 Parquet prefixes and views (isolated OS worker, `LocalFileSystem` disabled, Pod IAM STS temporary secret, locked config).
+- `s3.list` / `s3.head` / `s3.get` / `s3.put` — ergonomic prefix-scoped S3 object browsing, metadata, bounded UTF-8 reads, and opt-in approval-gated writes using Pod IAM SigV4.
 - `code.eval` / `wasm.compile` — zero-host-subprocess WASM code execution (`eval_js.wasm` + `ftlc.wasm`) and C23/C++23 `ox-step-v0` compilation.
 - `emit_event` — emit a structured `app.*` application event onto the agent's stream.
 - `http.request` / `aws.request` — allowlisted HTTPS and Pod IAM SigV4 egress (denied unless granted in manifest).

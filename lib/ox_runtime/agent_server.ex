@@ -16,7 +16,7 @@ defmodule OxRuntime.AgentServer do
   use GenServer
 
   alias OxRuntime.{ArtifactCache, CapabilityProxy, EventBus, LlmProvider, Store}
-  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, DuckDB, FtlcCompiler, HttpClient}
+  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, DuckDB, FtlcCompiler, HttpClient, S3Client}
   alias OxRuntime.Wasm.Runner
 
   @default_max_state_bytes 2 * 1024 * 1024
@@ -535,6 +535,20 @@ defmodule OxRuntime.AgentServer do
                     |> Enum.reject(fn {_k, v} -> is_nil(v) end)
                     |> Map.new()
 
+                  s3_op when s3_op in ["s3.list", "s3.head", "s3.get", "s3.put"] ->
+                    %{
+                      "effect_id" => effect_id,
+                      "kind" => s3_op,
+                      "status" => res["status"],
+                      "uri" => res["uri"],
+                      "bytes" => res["bytes"],
+                      "size" => res["size"],
+                      "key_count" => res["key_count"],
+                      "is_truncated" => res["is_truncated"]
+                    }
+                    |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+                    |> Map.new()
+
                   _ ->
                     %{
                       "effect_id" => effect_id,
@@ -831,6 +845,10 @@ defmodule OxRuntime.AgentServer do
 
               {:reply, :ok, reset_idle_timer(state)}
 
+            s3_op when s3_op in ["s3.list", "s3.head", "s3.get", "s3.put"] ->
+              state = start_s3_task(state, effect, s3_op, %{"approved" => true})
+              {:reply, :ok, reset_idle_timer(state)}
+
             "actor.spawn" ->
               state = start_actor_spawn_task(state, effect, %{"approved" => true})
               {:reply, :ok, reset_idle_timer(state)}
@@ -1043,6 +1061,11 @@ defmodule OxRuntime.AgentServer do
           start_egress_task(s, eff, "duckdb.query", &DuckDB.execute/2)
         end)
 
+      {:s3_op, op, eff}, acc ->
+        dispatch_async_if_allowed(acc, eff, op, fn s ->
+          start_s3_task(s, eff, op)
+        end)
+
       {:actor_spawn, eff}, acc ->
         dispatch_async_if_allowed(acc, eff, "actor.spawn", fn s ->
           start_actor_spawn_task(s, eff)
@@ -1167,6 +1190,26 @@ defmodule OxRuntime.AgentServer do
 
     ref = Process.monitor(pid)
     entry = %{pid: pid, ref: ref, kind: kind}
+    %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, entry)}
+  end
+
+  defp start_s3_task(state, effect, op, extra_fields \\ %{}) do
+    parent = self()
+    effect_id = effect["effect_id"]
+    input = effect["input"]
+    grant = get_in(state.spec, ["capabilities", "s3"]) || %{}
+
+    {_ev, state} =
+      emit_and_track(state, "effect.started", %{"effect_id" => effect_id, "kind" => op})
+
+    {:ok, pid} =
+      Task.Supervisor.start_child(OxRuntime.TaskSupervisor, fn ->
+        result = S3Client.execute(op, input, grant)
+        send(parent, {:egress_completed, effect_id, op, result, extra_fields})
+      end)
+
+    ref = Process.monitor(pid)
+    entry = %{pid: pid, ref: ref, kind: op}
     %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, entry)}
   end
 

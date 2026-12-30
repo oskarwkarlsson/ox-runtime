@@ -230,6 +230,74 @@ fn tool_definitions() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "s3_list",
+                "description": "List folders/Hive partitions (prefixes) and objects under an allowlisted S3 prefix using ListObjectsV2, returned as clean JSON.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "uri": { "type": "string", "description": "S3 prefix URI such as s3://bucket/lake/events/" },
+                        "delimiter": { "type": "string", "default": "/", "description": "Hierarchy delimiter ('/' to list folders/Hive partitions, '' for recursive listing)" },
+                        "max_keys": { "type": "integer", "default": 100 },
+                        "continuation_token": { "type": "string", "description": "Pagination token from a prior truncated s3_list response" },
+                        "region": { "type": "string" }
+                    },
+                    "required": ["uri"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "s3_head",
+                "description": "Inspect S3 object metadata (size, content_type, etag, last_modified) without downloading the object.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "uri": { "type": "string", "description": "S3 object URI such as s3://bucket/lake/config.json" },
+                        "region": { "type": "string" }
+                    },
+                    "required": ["uri"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "s3_get",
+                "description": "Read a UTF-8 text, JSON, YAML, CSV, or log object from an allowlisted S3 prefix (size-capped; use duckdb_query for Parquet or large datasets).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "uri": { "type": "string", "description": "S3 object URI such as s3://bucket/lake/README.md" },
+                        "offset": { "type": "integer", "description": "Optional byte offset for partial range reads" },
+                        "length": { "type": "integer", "description": "Optional byte length for partial range reads" },
+                        "max_bytes": { "type": "integer" },
+                        "region": { "type": "string" }
+                    },
+                    "required": ["uri"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "s3_put",
+                "description": "Write a text, CSV, or JSON object to an explicitly allowlisted S3 write prefix (may require operator approval).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "uri": { "type": "string", "description": "Destination S3 URI inside allow_write_prefixes" },
+                        "body": { "description": "UTF-8 string or JSON value to upload" },
+                        "content_type": { "type": "string", "description": "Optional MIME content type" },
+                        "region": { "type": "string" }
+                    },
+                    "required": ["uri", "body"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "memory_put",
                 "description": "Save or update a searchable long-term memory note (e.g., S3 Parquet schemas, partition keys, learned patterns, user preferences) in this agent's SQLite FTS5 memory store.",
                 "parameters": {
@@ -686,6 +754,34 @@ fn translate_tool_call(
                 "effect_id": eff_id,
                 "kind": "duckdb.query",
                 "input": input
+            })
+        }
+        "s3_list" => {
+            json!({
+                "effect_id": eff_id,
+                "kind": "s3.list",
+                "input": args
+            })
+        }
+        "s3_head" => {
+            json!({
+                "effect_id": eff_id,
+                "kind": "s3.head",
+                "input": args
+            })
+        }
+        "s3_get" => {
+            json!({
+                "effect_id": eff_id,
+                "kind": "s3.get",
+                "input": args
+            })
+        }
+        "s3_put" => {
+            json!({
+                "effect_id": eff_id,
+                "kind": "s3.put",
+                "input": args
             })
         }
         "memory_put" => {

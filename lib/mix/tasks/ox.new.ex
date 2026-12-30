@@ -33,8 +33,9 @@ defmodule Mix.Tasks.Ox.New do
     --provider PROVIDER    LLM provider (litellm | openai | anthropic)
     --allow-hosts CSV      Allowlisted HTTPS hosts (researcher / architect)
     --allow-services CSV   Allowlisted AWS services (aws-operator / architect)
-    --allow-s3-prefixes CSV Allowlisted S3 Parquet prefixes for DuckDB (data-analyst / architect)
-    --allow-regions CSV    Allowlisted AWS regions (aws-operator / data-analyst / architect)
+    --allow-s3-prefixes CSV       Allowlisted S3 read/DuckDB prefixes (data-analyst / architect)
+    --allow-s3-write-prefixes CSV Allowlisted S3 write prefixes for s3_put (approval-gated by default)
+    --allow-regions CSV           Allowlisted AWS regions (aws-operator / data-analyst / architect)
     --no-approval          Disable default approval gates (e.g. actor.spawn)
     --no-chat              Create agent and exit without attaching live chat
     --from ADDR            Operator principal address (local UDS only)
@@ -62,6 +63,7 @@ defmodule Mix.Tasks.Ox.New do
           allow_hosts: :string,
           allow_services: :string,
           allow_s3_prefixes: :string,
+          allow_s3_write_prefixes: :string,
           allow_regions: :string,
           no_approval: :boolean,
           no_chat: :boolean
