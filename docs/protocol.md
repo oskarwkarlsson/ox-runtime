@@ -125,16 +125,20 @@ Initial v0 effect kinds:
 - `llm.invoke` — host-proxied model inference (supports streaming deltas onto the event stream).
 - `send_message` — send an envelope to another actor or `operator:*`.
 - `timer.schedule` / `timer.cancel` — durable wakeup scheduling.
-- `kv.get` / `kv.put` / `kv.delete` — scoped, size-capped persistence outside `state_bytes`.
-- `emit_event` — emit a structured application event onto the agent's stream.
-- `http.request` — allowlisted HTTP egress (optional; denied unless granted in manifest).
-- `actor.spawn` — spawn a child actor with attenuated capabilities (optional; denied unless granted).
+- `kv.get` / `kv.put` / `kv.delete` / `kv.list` — scoped, size-capped persistence outside `state_bytes`.
+- `memory.put` / `memory.search` / `memory.list` / `memory.delete` — scoped SQLite FTS5 BM25 long-term memory notes with tags.
+- `history.search` — read-only search over the calling agent's own durable `events` log (host strictly binds `agent_id`).
+- `duckdb.query` — hardened read-only DuckDB analytical SQL over allowlisted Hive-partitioned S3 Parquet prefixes and views (isolated OS worker, `LocalFileSystem` disabled, Pod IAM STS temporary secret, locked config).
+- `code.eval` / `wasm.compile` — zero-host-subprocess WASM code execution (`eval_js.wasm` + `ftlc.wasm`) and C23/C++23 `ox-step-v0` compilation.
+- `emit_event` — emit a structured `app.*` application event onto the agent's stream.
+- `http.request` / `aws.request` — allowlisted HTTPS and Pod IAM SigV4 egress (denied unless granted in manifest).
+- `actor.spawn` — spawn a child actor with attenuated capabilities (denied unless granted).
 
 ## 4. Operator Terminal Chat & Agent Creation Flow
 
 The terminal CLI (`mix ox.new`, `mix ox.chat <name-or-id>`, and `OxRuntime.CLI`) is thin, stateless, and works identically over local UDS (`--socket`) or a remote Kubernetes pod WebSocket (`--url` + `--token`):
 
-1. `mix ox.new` prompts for name, capability preset (`architect`, `analyst`, `chat`, `researcher`, `aws-operator`), optional allowlists, and initial prompt/purpose, sends `agent.create` (backed by built-in `chat_agent.wasm`), and attaches live chat from `since_seq: 0` (displaying the agent's initial greeting).
+1. `mix ox.new` prompts for name, capability preset (`architect`, `analyst`, `data-analyst`, `chat`, `researcher`, `aws-operator`), optional allowlists, and initial prompt/purpose, sends `agent.create` (backed by built-in `chat_agent.wasm`), and attaches live chat from `since_seq: 0` (displaying the agent's initial greeting).
 2. `mix ox.chat <name-or-id>` connects and sends `subscribe` with `agent_id` (name or ID) and `since_seq`.
 3. Renders streamed `stream.delta` tokens live, compact tool/code/spawn summaries, `app.purpose_updated`, and inline `approval.requested` cards.
 4. When the operator presses Enter:

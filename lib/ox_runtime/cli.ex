@@ -51,6 +51,7 @@ defmodule OxRuntime.CLI do
           greeting: :string,
           allow_hosts: :string,
           allow_services: :string,
+          allow_s3_prefixes: :string,
           allow_regions: :string,
           no_approval: :boolean,
           no_chat: :boolean
@@ -345,7 +346,7 @@ defmodule OxRuntime.CLI do
   defp usage do
     """
     Usage: OxRuntime.CLI.main(args)
-      new [--name NAME] [--preset architect|analyst|chat|researcher|aws-operator] [--prompt TEXT] [--no-chat]
+      new [--name NAME] [--preset architect|analyst|data-analyst|chat|researcher|aws-operator] [--prompt TEXT] [--no-chat]
       list
       upload <wasm_path>
       spawn --spec <spec.json> [--init <init.json>] [--sha256 <sha256>]

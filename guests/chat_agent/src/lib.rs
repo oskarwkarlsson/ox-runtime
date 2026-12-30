@@ -26,6 +26,8 @@ struct State {
     tool_round: u32,
     #[serde(default)]
     pending_tools: BTreeMap<String, String>,
+    #[serde(default)]
+    memory_summary: String,
     messages: Vec<Value>,
     pending_reply_to: Option<String>,
 }
@@ -198,6 +200,146 @@ fn tool_definitions() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "kv_list",
+                "description": "List keys stored in this agent's scoped key-value store (optionally filtered by prefix).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "prefix": { "type": "string" },
+                        "limit": { "type": "integer", "default": 50 }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "duckdb_query",
+                "description": "Run a read-only analytical SQL query in a sandboxed DuckDB engine against allowlisted Hive-partitioned S3 Parquet views or prefixes. Supports SELECT, WITH, JOIN, DESCRIBE, SUMMARIZE, SHOW, and EXPLAIN.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "sql": { "type": "string", "description": "Single read-only DuckDB SQL query" },
+                        "max_rows": { "type": "integer", "description": "Optional row limit (clamped to capability ceiling)" },
+                        "region": { "type": "string", "description": "Optional allowlisted AWS region" }
+                    },
+                    "required": ["sql"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "memory_put",
+                "description": "Save or update a searchable long-term memory note (e.g., S3 Parquet schemas, partition keys, learned patterns, user preferences) in this agent's SQLite FTS5 memory store.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string", "description": "Unique stable key for this note (e.g. 'schema/events')" },
+                        "content": { "type": "string", "description": "Distilled note content to remember" },
+                        "tags": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional tags for filtering (e.g. ['schema', 's3', 'parquet'])"
+                        }
+                    },
+                    "required": ["key", "content"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "memory_search",
+                "description": "Full-text BM25 search over this agent's durable long-term memory notes.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Keywords or question to search in memory" },
+                        "tag": { "type": "string", "description": "Optional tag filter" },
+                        "limit": { "type": "integer", "default": 10 }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "memory_list",
+                "description": "List recent durable long-term memory notes (optionally filtered by tag).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "tag": { "type": "string" },
+                        "limit": { "type": "integer", "default": 25 }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "memory_delete",
+                "description": "Delete an obsolete long-term memory note by key.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "key": { "type": "string" } },
+                    "required": ["key"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "history_search",
+                "description": "Inspect this agent's own durable past event log (previous turns, tool results, SQL runs, purpose updates) beyond the recent chat window.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Optional search keywords" },
+                        "kinds": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional event kinds filter (e.g. ['chat.message', 'effect.completed'])"
+                        },
+                        "since_seq": { "type": "integer", "default": 0 },
+                        "limit": { "type": "integer", "default": 20 }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "schedule_timer",
+                "description": "Schedule a durable future wakeup timer that survives hibernation/restarts and delivers a prompt back to this agent.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "delay_ms": { "type": "integer", "description": "Milliseconds until wakeup" },
+                        "prompt": { "type": "string", "description": "Instruction to execute when the timer fires" },
+                        "timer_id": { "type": "string", "description": "Optional deterministic timer ID (overwrites existing timer with same ID)" }
+                    },
+                    "required": ["delay_ms", "prompt"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "cancel_timer",
+                "description": "Cancel a previously scheduled durable timer by timer_id.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "timer_id": { "type": "string" } },
+                    "required": ["timer_id"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "compile_wasm_agent",
                 "description": "Compile C++23 or C23 source implementing the ox-step-v0 ABI (ox_alloc, ox_free, ox_init, ox_step, ox_migrate) inside sandboxed ftlc.wasm into a content-addressed .wasm artifact sha256.",
                 "parameters": {
@@ -261,9 +403,18 @@ fn tool_definitions() -> Value {
 }
 
 fn build_llm_effect(state: &State, suffix: &str) -> Value {
+    let effective_system = if state.memory_summary.trim().is_empty() {
+        state.system_prompt.clone()
+    } else {
+        format!(
+            "{}\n\n## Working Memory Digest (earlier compacted turns)\n{}",
+            state.system_prompt, state.memory_summary
+        )
+    };
+
     let mut llm_messages = vec![json!({
         "role": "system",
-        "content": state.system_prompt
+        "content": effective_system
     })];
     llm_messages.extend(state.messages.iter().cloned());
 
@@ -366,6 +517,7 @@ pub extern "C" fn ox_init(ptr: i32, len: i32) -> i64 {
         max_tool_rounds: cfg.max_tool_rounds,
         tool_round: 0,
         pending_tools: BTreeMap::new(),
+        memory_summary: String::new(),
         messages,
         pending_reply_to: None,
     };
@@ -373,10 +525,55 @@ pub extern "C" fn ox_init(ptr: i32, len: i32) -> i64 {
     ok_json(json!({ "state": state, "effects": effects }))
 }
 
-fn trim_history(messages: &mut Vec<Value>) {
+const MAX_MEMORY_SUMMARY_CHARS: usize = 3500;
+
+fn append_memory_digest(summary: &mut String, dropped: &[Value]) {
+    for msg in dropped {
+        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let text = msg
+            .get("content")
+            .and_then(|c| c.as_str())
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if text.is_empty() {
+            continue;
+        }
+        let snippet: String = text
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .take(180)
+            .collect();
+        if !summary.is_empty() {
+            summary.push('\n');
+        }
+        summary.push_str(&format!("- {}: {}", role, snippet));
+    }
+
+    if summary.chars().count() > MAX_MEMORY_SUMMARY_CHARS {
+        let lines: Vec<&str> = summary.lines().collect();
+        let mut kept: Vec<&str> = Vec::new();
+        let mut total = 0usize;
+        for line in lines.iter().rev() {
+            let line_len = line.chars().count() + 1;
+            if total + line_len > MAX_MEMORY_SUMMARY_CHARS {
+                break;
+            }
+            kept.push(*line);
+            total += line_len;
+        }
+        kept.reverse();
+        *summary = kept.join("\n");
+    }
+}
+
+fn trim_history(messages: &mut Vec<Value>, memory_summary: &mut String) {
     if messages.len() > MAX_HISTORY {
         let drop_count = messages.len() - MAX_HISTORY;
-        messages.drain(0..drop_count);
+        let dropped: Vec<Value> = messages.drain(0..drop_count).collect();
+        append_memory_digest(memory_summary, &dropped);
     }
     // Never leave orphaned `role: "tool"` messages at the start of the window
     // (OpenAI / LiteLLM / Anthropic reject tool results without a preceding assistant tool_calls).
@@ -466,6 +663,125 @@ fn translate_tool_call(
                 "input": { "key": key, "value": val }
             })
         }
+        "kv_list" => {
+            json!({
+                "effect_id": eff_id,
+                "kind": "kv.list",
+                "input": args
+            })
+        }
+        "duckdb_query" => {
+            let sql = args
+                .get("sql")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "duckdb_query requires string 'sql'".to_string())?;
+            let mut input = json!({ "sql": sql });
+            if let Some(mr) = args.get("max_rows") {
+                input["max_rows"] = mr.clone();
+            }
+            if let Some(reg) = args.get("region") {
+                input["region"] = reg.clone();
+            }
+            json!({
+                "effect_id": eff_id,
+                "kind": "duckdb.query",
+                "input": input
+            })
+        }
+        "memory_put" => {
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "memory_put requires string 'key'".to_string())?;
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "memory_put requires string 'content'".to_string())?;
+            let tags = args.get("tags").cloned().unwrap_or_else(|| json!([]));
+            json!({
+                "effect_id": eff_id,
+                "kind": "memory.put",
+                "input": { "key": key, "content": content, "tags": tags }
+            })
+        }
+        "memory_search" => {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "memory_search requires string 'query'".to_string())?;
+            let mut input = json!({ "query": query });
+            if let Some(tag) = args.get("tag") {
+                input["tag"] = tag.clone();
+            }
+            if let Some(limit) = args.get("limit") {
+                input["limit"] = limit.clone();
+            }
+            json!({
+                "effect_id": eff_id,
+                "kind": "memory.search",
+                "input": input
+            })
+        }
+        "memory_list" => {
+            json!({
+                "effect_id": eff_id,
+                "kind": "memory.list",
+                "input": args
+            })
+        }
+        "memory_delete" => {
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "memory_delete requires string 'key'".to_string())?;
+            json!({
+                "effect_id": eff_id,
+                "kind": "memory.delete",
+                "input": { "key": key }
+            })
+        }
+        "history_search" => {
+            json!({
+                "effect_id": eff_id,
+                "kind": "history.search",
+                "input": args
+            })
+        }
+        "schedule_timer" => {
+            let delay_ms = args
+                .get("delay_ms")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| "schedule_timer requires non-negative integer 'delay_ms'".to_string())?;
+            let prompt = args
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "schedule_timer requires string 'prompt'".to_string())?;
+            let mut input = json!({
+                "delay_ms": delay_ms,
+                "payload": { "prompt": prompt }
+            });
+            if let Some(tid) = args.get("timer_id").and_then(|v| v.as_str()) {
+                if !tid.trim().is_empty() {
+                    input["timer_id"] = json!(tid.trim());
+                }
+            }
+            json!({
+                "effect_id": eff_id,
+                "kind": "timer.schedule",
+                "input": input
+            })
+        }
+        "cancel_timer" => {
+            let timer_id = args
+                .get("timer_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "cancel_timer requires string 'timer_id'".to_string())?;
+            json!({
+                "effect_id": eff_id,
+                "kind": "timer.cancel",
+                "input": { "timer_id": timer_id }
+            })
+        }
         "compile_wasm_agent" => {
             let code = args
                 .get("code")
@@ -527,8 +843,13 @@ fn translate_tool_call(
         other => return Err(format!("unknown tool: {other}")),
     };
 
-    // kv.put, send_message, and update_purpose complete synchronously without an effect.result callback.
-    if name != "kv_put" && name != "send_agent_message" && name != "update_purpose" {
+    // kv.put, send_message, update_purpose, and timers complete synchronously without an effect.result callback.
+    let sync_tool = matches!(
+        name,
+        "kv_put" | "send_agent_message" | "update_purpose" | "schedule_timer" | "cancel_timer"
+    );
+
+    if !sync_tool {
         state.pending_tools.insert(eff_id, tc_id);
     } else {
         state.messages.push(json!({
@@ -595,6 +916,43 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                         }
                     }
                 ]
+            }))
+        }
+        "timer.fired" if event.from == "runtime" => {
+            let timer_id = event
+                .body
+                .get("timer_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("timer");
+            let prompt = event
+                .body
+                .get("payload")
+                .and_then(|p| p.get("prompt").or_else(|| p.get("text")))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    event
+                        .body
+                        .get("payload")
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "Scheduled wakeup.".to_string())
+                });
+
+            state.turn += 1;
+            state.tool_round = 0;
+            state.pending_tools.clear();
+            state.pending_reply_to = Some(state.owner.clone());
+
+            state.messages.push(json!({
+                "role": "user",
+                "content": format!("[Scheduled timer '{}' fired]: {}", timer_id, prompt)
+            }));
+            trim_history(&mut state.messages, &mut state.memory_summary);
+
+            let llm_effect = build_llm_effect(&state, "0");
+            ok_json(json!({
+                "state": state,
+                "effects": [llm_effect]
             }))
         }
         "chat.message" | "actor.message" => {
@@ -682,6 +1040,17 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                 }));
             }
 
+            if let Some(sql) = text.strip_prefix("sql ") {
+                return ok_json(json!({
+                    "state": state,
+                    "effects": [{
+                        "effect_id": format!("eff_sql_{}", state.turn),
+                        "kind": "duckdb.query",
+                        "input": { "sql": sql.trim() }
+                    }]
+                }));
+            }
+
             if text == "badkv" {
                 return ok_json(json!({
                     "state": state,
@@ -697,7 +1066,7 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                 "role": "user",
                 "content": text
             }));
-            trim_history(&mut state.messages);
+            trim_history(&mut state.messages, &mut state.memory_summary);
 
             let llm_effect = build_llm_effect(&state, "0");
             ok_json(json!({
@@ -727,7 +1096,7 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                     "tool_call_id": tool_call_id,
                     "content": tool_payload
                 }));
-                trim_history(&mut state.messages);
+                trim_history(&mut state.messages, &mut state.memory_summary);
 
                 if state.pending_tools.is_empty() {
                     let round_tag = state.tool_round.to_string();
@@ -781,7 +1150,7 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                                 }
                             }
                         }
-                        trim_history(&mut state.messages);
+                        trim_history(&mut state.messages, &mut state.memory_summary);
 
                         if state.pending_tools.is_empty() {
                             let round_tag = state.tool_round.to_string();
@@ -808,7 +1177,7 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                         "role": "assistant",
                         "content": final_reply.clone()
                     }));
-                    trim_history(&mut state.messages);
+                    trim_history(&mut state.messages, &mut state.memory_summary);
 
                     ok_json(json!({
                         "state": state,
@@ -935,6 +1304,32 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                                 "to": to,
                                 "kind": "chat.message",
                                 "body": { "text": format!("kv={val}") }
+                            }
+                        }]
+                    }))
+                }
+                "duckdb.query" => {
+                    let msg = if status == "ok" {
+                        let rows = event.body.get("rows").cloned().unwrap_or(json!([]));
+                        format!("sql ok: {}", rows)
+                    } else {
+                        let reason = event
+                            .body
+                            .get("reason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("error");
+                        format!("sql err: {reason}")
+                    };
+
+                    ok_json(json!({
+                        "state": state,
+                        "effects": [{
+                            "effect_id": format!("eff_sql_note_{}", state.turn),
+                            "kind": "send_message",
+                            "input": {
+                                "to": to,
+                                "kind": "chat.message",
+                                "body": { "text": msg }
                             }
                         }]
                     }))

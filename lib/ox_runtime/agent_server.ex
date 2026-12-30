@@ -16,7 +16,7 @@ defmodule OxRuntime.AgentServer do
   use GenServer
 
   alias OxRuntime.{ArtifactCache, CapabilityProxy, EventBus, LlmProvider, Store}
-  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, FtlcCompiler, HttpClient}
+  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, DuckDB, FtlcCompiler, HttpClient}
   alias OxRuntime.Wasm.Runner
 
   @default_max_state_bytes 2 * 1024 * 1024
@@ -524,6 +524,17 @@ defmodule OxRuntime.AgentServer do
                     |> Enum.reject(fn {_k, v} -> is_nil(v) end)
                     |> Map.new()
 
+                  "duckdb.query" ->
+                    %{
+                      "effect_id" => effect_id,
+                      "kind" => kind,
+                      "row_count" => res["row_count"],
+                      "truncated" => res["truncated"],
+                      "duration_ms" => res["duration_ms"]
+                    }
+                    |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+                    |> Map.new()
+
                   _ ->
                     %{
                       "effect_id" => effect_id,
@@ -808,6 +819,18 @@ defmodule OxRuntime.AgentServer do
 
               {:reply, :ok, reset_idle_timer(state)}
 
+            "duckdb.query" ->
+              state =
+                start_egress_task(
+                  state,
+                  effect,
+                  "duckdb.query",
+                  &DuckDB.execute/2,
+                  %{"approved" => true}
+                )
+
+              {:reply, :ok, reset_idle_timer(state)}
+
             "actor.spawn" ->
               state = start_actor_spawn_task(state, effect, %{"approved" => true})
               {:reply, :ok, reset_idle_timer(state)}
@@ -1013,6 +1036,11 @@ defmodule OxRuntime.AgentServer do
       {:wasm_compile, eff}, acc ->
         dispatch_async_if_allowed(acc, eff, "wasm.compile", fn s ->
           start_egress_task(s, eff, "wasm.compile", &FtlcCompiler.compile_agent/2)
+        end)
+
+      {:duckdb_query, eff}, acc ->
+        dispatch_async_if_allowed(acc, eff, "duckdb.query", fn s ->
+          start_egress_task(s, eff, "duckdb.query", &DuckDB.execute/2)
         end)
 
       {:actor_spawn, eff}, acc ->

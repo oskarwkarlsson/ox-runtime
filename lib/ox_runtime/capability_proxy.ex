@@ -12,7 +12,7 @@ defmodule OxRuntime.CapabilityProxy do
   """
 
   alias OxRuntime.{EventBus, ID, LlmProvider, Store, TimerWheel}
-  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, FtlcCompiler, HttpClient}
+  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, DuckDB, FtlcCompiler, HttpClient}
 
   @type deferred_action ::
           {:approval_required, map()}
@@ -21,6 +21,7 @@ defmodule OxRuntime.CapabilityProxy do
           | {:aws_request, map()}
           | {:code_eval, map()}
           | {:wasm_compile, map()}
+          | {:duckdb_query, map()}
           | {:actor_spawn, map()}
           | {:immediate_result, String.t(), String.t(), map()}
 
@@ -160,8 +161,64 @@ defmodule OxRuntime.CapabilityProxy do
             |> Map.put("approved", true)
         end
 
+      "duckdb.query" ->
+        grant = Map.get(caps, "duckdb.query", %{})
+
+        case DuckDB.execute(input, grant) do
+          {:ok, res} ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => kind,
+              "row_count" => res["row_count"],
+              "truncated" => res["truncated"],
+              "duration_ms" => res["duration_ms"]
+            })
+
+            res
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", kind)
+            |> Map.put("approved", true)
+
+          {:error, err} ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => kind,
+              "status" => err["status"],
+              "reason" => err["reason"]
+            })
+
+            err
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", kind)
+            |> Map.put("approved", true)
+        end
+
       "kv.get" ->
         execute_kv_get(agent_id, caps, effect_id, input, emit_event_fn)
+        |> Map.put("approved", true)
+
+      "kv.list" ->
+        execute_kv_list(agent_id, caps, effect_id, input, emit_event_fn)
+        |> Map.put("approved", true)
+
+      "memory.put" ->
+        execute_memory_put(agent_id, caps, effect_id, input, emit_event_fn)
+        |> Map.put("approved", true)
+
+      "memory.search" ->
+        execute_memory_search(agent_id, caps, effect_id, input, emit_event_fn)
+        |> Map.put("approved", true)
+
+      "memory.list" ->
+        execute_memory_list(agent_id, caps, effect_id, input, emit_event_fn)
+        |> Map.put("approved", true)
+
+      "memory.delete" ->
+        execute_memory_delete(agent_id, caps, effect_id, input, emit_event_fn)
+        |> Map.put("approved", true)
+
+      "history.search" ->
+        execute_history_search(agent_id, caps, effect_id, input, emit_event_fn)
         |> Map.put("approved", true)
 
       _ ->
@@ -328,12 +385,49 @@ defmodule OxRuntime.CapabilityProxy do
       kind == "wasm.compile" ->
         [{:wasm_compile, normalized}]
 
+      kind == "duckdb.query" ->
+        [{:duckdb_query, normalized}]
+
       kind == "actor.spawn" ->
         [{:actor_spawn, normalized}]
 
       kind == "kv.get" ->
         result_body = execute_kv_get(agent_meta.agent_id, caps, effect_id, input, emit_event_fn)
         [{:immediate_result, effect_id, "kv.get", result_body}]
+
+      kind == "kv.list" ->
+        result_body = execute_kv_list(agent_meta.agent_id, caps, effect_id, input, emit_event_fn)
+        [{:immediate_result, effect_id, "kv.list", result_body}]
+
+      kind == "memory.put" ->
+        result_body =
+          execute_memory_put(agent_meta.agent_id, caps, effect_id, input, emit_event_fn)
+
+        [{:immediate_result, effect_id, "memory.put", result_body}]
+
+      kind == "memory.search" ->
+        result_body =
+          execute_memory_search(agent_meta.agent_id, caps, effect_id, input, emit_event_fn)
+
+        [{:immediate_result, effect_id, "memory.search", result_body}]
+
+      kind == "memory.list" ->
+        result_body =
+          execute_memory_list(agent_meta.agent_id, caps, effect_id, input, emit_event_fn)
+
+        [{:immediate_result, effect_id, "memory.list", result_body}]
+
+      kind == "memory.delete" ->
+        result_body =
+          execute_memory_delete(agent_meta.agent_id, caps, effect_id, input, emit_event_fn)
+
+        [{:immediate_result, effect_id, "memory.delete", result_body}]
+
+      kind == "history.search" ->
+        result_body =
+          execute_history_search(agent_meta.agent_id, caps, effect_id, input, emit_event_fn)
+
+        [{:immediate_result, effect_id, "history.search", result_body}]
 
       true ->
         run_effect(agent_meta, caps, effect_id, kind, input, emit_event_fn)
@@ -348,8 +442,15 @@ defmodule OxRuntime.CapabilityProxy do
               "aws.request",
               "code.eval",
               "wasm.compile",
+              "duckdb.query",
               "actor.spawn",
-              "kv.get"
+              "kv.get",
+              "kv.list",
+              "memory.put",
+              "memory.search",
+              "memory.list",
+              "memory.delete",
+              "history.search"
             ],
        do: true
 
@@ -521,11 +622,18 @@ defmodule OxRuntime.CapabilityProxy do
   defp granted?(caps, "kv.get"), do: Map.has_key?(caps, "kv")
   defp granted?(caps, "kv.put"), do: Map.has_key?(caps, "kv")
   defp granted?(caps, "kv.delete"), do: Map.has_key?(caps, "kv")
+  defp granted?(caps, "kv.list"), do: Map.has_key?(caps, "kv")
+  defp granted?(caps, "memory.put"), do: Map.has_key?(caps, "memory")
+  defp granted?(caps, "memory.search"), do: Map.has_key?(caps, "memory")
+  defp granted?(caps, "memory.list"), do: Map.has_key?(caps, "memory")
+  defp granted?(caps, "memory.delete"), do: Map.has_key?(caps, "memory")
+  defp granted?(caps, "history.search"), do: Map.has_key?(caps, "history.read")
   defp granted?(_caps, "emit_event"), do: true
   defp granted?(caps, "http.request"), do: Map.has_key?(caps, "http.request")
   defp granted?(caps, "aws.request"), do: Map.has_key?(caps, "aws.request")
   defp granted?(caps, "code.eval"), do: Map.has_key?(caps, "code.eval")
   defp granted?(caps, "wasm.compile"), do: Map.has_key?(caps, "wasm.compile")
+  defp granted?(caps, "duckdb.query"), do: Map.has_key?(caps, "duckdb.query")
   defp granted?(caps, "actor.spawn"), do: Map.has_key?(caps, "actor.spawn")
   defp granted?(caps, "llm.invoke"), do: Map.has_key?(caps, "llm.invoke")
   defp granted?(_caps, _other), do: false
@@ -827,6 +935,244 @@ defmodule OxRuntime.CapabilityProxy do
     end
   end
 
+  defp execute_kv_list(agent_id, caps, effect_id, input, emit_event_fn) do
+    ns = get_in(caps, ["kv", "namespace"]) || agent_id
+    prefix = if is_binary(Map.get(input, "prefix")), do: input["prefix"], else: ""
+    limit = if is_integer(Map.get(input, "limit")), do: input["limit"], else: 100
+    keys = Store.kv_list(ns, prefix, limit)
+
+    emit_event_fn.("effect.completed", %{
+      "effect_id" => effect_id,
+      "kind" => "kv.list",
+      "count" => length(keys)
+    })
+
+    %{
+      "effect_id" => effect_id,
+      "kind" => "kv.list",
+      "status" => "ok",
+      "keys" => keys,
+      "count" => length(keys)
+    }
+  end
+
+  defp execute_memory_put(agent_id, caps, effect_id, input, emit_event_fn) do
+    grant = Map.get(caps, "memory", %{})
+    ns = Map.get(grant, "namespace") || agent_id
+    max_bytes = Map.get(grant, "max_bytes", 32_768)
+    max_entries = Map.get(grant, "max_entries", 500)
+    key = Map.get(input, "key")
+    content = Map.get(input, "content")
+    tags = Map.get(input, "tags", [])
+
+    cond do
+      not (is_binary(key) and String.trim(key) != "") ->
+        memory_error(
+          effect_id,
+          "memory.put",
+          "missing required non-empty string \"key\"",
+          emit_event_fn
+        )
+
+      not (is_binary(content) and String.trim(content) != "") ->
+        memory_error(
+          effect_id,
+          "memory.put",
+          "missing required non-empty string \"content\"",
+          emit_event_fn
+        )
+
+      is_integer(max_bytes) and byte_size(content) > max_bytes ->
+        reason = "memory content (#{byte_size(content)} bytes) exceeds max_bytes (#{max_bytes})"
+
+        emit_event_fn.("capability.denied", %{
+          "effect_id" => effect_id,
+          "kind" => "memory.put",
+          "key" => key,
+          "reason" => reason
+        })
+
+        %{
+          "effect_id" => effect_id,
+          "kind" => "memory.put",
+          "status" => "denied",
+          "reason" => reason
+        }
+
+      true ->
+        case Store.memory_put(ns, String.trim(key), content, tags, max_entries) do
+          :ok ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => "memory.put",
+              "key" => String.trim(key)
+            })
+
+            %{
+              "effect_id" => effect_id,
+              "kind" => "memory.put",
+              "status" => "ok",
+              "key" => String.trim(key)
+            }
+
+          {:error, :max_entries_exceeded} ->
+            reason = "memory namespace exceeded max_entries (#{max_entries})"
+
+            emit_event_fn.("capability.denied", %{
+              "effect_id" => effect_id,
+              "kind" => "memory.put",
+              "reason" => reason
+            })
+
+            %{
+              "effect_id" => effect_id,
+              "kind" => "memory.put",
+              "status" => "denied",
+              "reason" => reason
+            }
+
+          {:error, reason} ->
+            memory_error(effect_id, "memory.put", inspect(reason), emit_event_fn)
+        end
+    end
+  end
+
+  defp execute_memory_search(agent_id, caps, effect_id, input, emit_event_fn) do
+    ns = get_in(caps, ["memory", "namespace"]) || agent_id
+    query = Map.get(input, "query", "")
+    tag = Map.get(input, "tag")
+    limit = if is_integer(Map.get(input, "limit")), do: input["limit"], else: 10
+    results = Store.memory_search(ns, to_string(query), tag: tag, limit: limit)
+
+    emit_event_fn.("effect.completed", %{
+      "effect_id" => effect_id,
+      "kind" => "memory.search",
+      "count" => length(results)
+    })
+
+    %{
+      "effect_id" => effect_id,
+      "kind" => "memory.search",
+      "status" => "ok",
+      "results" => results,
+      "count" => length(results)
+    }
+  end
+
+  defp execute_memory_list(agent_id, caps, effect_id, input, emit_event_fn) do
+    ns = get_in(caps, ["memory", "namespace"]) || agent_id
+    tag = Map.get(input, "tag")
+    limit = if is_integer(Map.get(input, "limit")), do: input["limit"], else: 25
+    results = Store.memory_list(ns, tag: tag, limit: limit)
+
+    emit_event_fn.("effect.completed", %{
+      "effect_id" => effect_id,
+      "kind" => "memory.list",
+      "count" => length(results)
+    })
+
+    %{
+      "effect_id" => effect_id,
+      "kind" => "memory.list",
+      "status" => "ok",
+      "results" => results,
+      "count" => length(results)
+    }
+  end
+
+  defp execute_memory_delete(agent_id, caps, effect_id, input, emit_event_fn) do
+    ns = get_in(caps, ["memory", "namespace"]) || agent_id
+    key = Map.get(input, "key")
+
+    if is_binary(key) and String.trim(key) != "" do
+      :ok = Store.memory_delete(ns, String.trim(key))
+
+      emit_event_fn.("effect.completed", %{
+        "effect_id" => effect_id,
+        "kind" => "memory.delete",
+        "key" => String.trim(key)
+      })
+
+      %{
+        "effect_id" => effect_id,
+        "kind" => "memory.delete",
+        "status" => "ok",
+        "key" => String.trim(key)
+      }
+    else
+      memory_error(effect_id, "memory.delete", "missing required string \"key\"", emit_event_fn)
+    end
+  end
+
+  defp execute_history_search(agent_id, caps, effect_id, input, emit_event_fn) do
+    grant = Map.get(caps, "history.read", %{})
+    max_results = min(Map.get(grant, "max_results", 50), 50)
+    allow_kinds = Map.get(grant, "allow_kinds", ["*"])
+    query = Map.get(input, "query")
+    since_seq = if is_integer(Map.get(input, "since_seq")), do: input["since_seq"], else: 0
+
+    req_limit =
+      case Map.get(input, "limit") do
+        n when is_integer(n) and n > 0 -> min(n, max_results)
+        _ -> min(20, max_results)
+      end
+
+    req_kinds =
+      input
+      |> Map.get("kinds", [])
+      |> List.wrap()
+      |> Enum.filter(&is_binary/1)
+
+    effective_kinds =
+      cond do
+        "*" in allow_kinds -> req_kinds
+        req_kinds == [] -> allow_kinds
+        true -> Enum.filter(req_kinds, &(&1 in allow_kinds))
+      end
+
+    events =
+      if req_kinds != [] and effective_kinds == [] do
+        []
+      else
+        # Host ALWAYS binds agent_id strictly to the calling actor (no cross-agent log inspection).
+        Store.search_events(agent_id, query,
+          kinds: effective_kinds,
+          since_seq: since_seq,
+          limit: req_limit
+        )
+      end
+
+    emit_event_fn.("effect.completed", %{
+      "effect_id" => effect_id,
+      "kind" => "history.search",
+      "count" => length(events)
+    })
+
+    %{
+      "effect_id" => effect_id,
+      "kind" => "history.search",
+      "status" => "ok",
+      "events" => events,
+      "count" => length(events)
+    }
+  end
+
+  defp memory_error(effect_id, kind, reason, emit_event_fn) do
+    emit_event_fn.("effect.completed", %{
+      "effect_id" => effect_id,
+      "kind" => kind,
+      "status" => "error",
+      "reason" => reason
+    })
+
+    %{
+      "effect_id" => effect_id,
+      "kind" => kind,
+      "status" => "error",
+      "reason" => reason
+    }
+  end
+
   defp grant_attenuate_ok?(cap_key, parent_grant, child_grant, parent_agent_id)
        when is_map(parent_grant) and is_map(child_grant) do
     parent_grant = effective_grant(cap_key, parent_grant, parent_agent_id)
@@ -838,6 +1184,8 @@ defmodule OxRuntime.CapabilityProxy do
       "allow_regions",
       "allow_methods",
       "allow_path_prefixes",
+      "allow_prefixes",
+      "allow_kinds",
       "allow_targets",
       "allow_actions",
       "allow_runtimes",
@@ -850,6 +1198,13 @@ defmodule OxRuntime.CapabilityProxy do
     numeric_keys = [
       "max_tokens_per_call",
       "max_bytes",
+      "max_entries",
+      "max_results",
+      "max_rows",
+      "max_result_bytes",
+      "max_memory_mb",
+      "max_threads",
+      "max_sql_bytes",
       "max_response_bytes",
       "max_timeout_ms",
       "max_fuel",
@@ -938,7 +1293,14 @@ defmodule OxRuntime.CapabilityProxy do
           false
       end
 
-    lists_ok? and numerics_ok? and bools_ok? and ns_ok?
+    duckdb_ok? =
+      if cap_key == "duckdb.query" do
+        duckdb_attenuate_ok?(parent_grant, child_grant)
+      else
+        true
+      end
+
+    lists_ok? and numerics_ok? and bools_ok? and ns_ok? and duckdb_ok?
   end
 
   defp grant_attenuate_ok?(_cap_key, parent_grant, child_grant, _parent_agent_id)
@@ -950,6 +1312,33 @@ defmodule OxRuntime.CapabilityProxy do
     parent_grant == child_grant
   end
 
+  defp duckdb_attenuate_ok?(parent_grant, child_grant) do
+    parent_ro = Map.get(parent_grant, "read_only", true) != false
+    child_ro = Map.get(child_grant, "read_only", true) != false
+    ro_ok? = not parent_ro or child_ro
+
+    parent_prefixes = Map.get(parent_grant, "allow_prefixes", [])
+    parent_views = Map.get(parent_grant, "views", %{})
+    child_views = Map.get(child_grant, "views", %{})
+
+    views_ok? =
+      is_map(child_views) and
+        Enum.all?(child_views, fn {vname, child_spec} ->
+          child_uri = extract_view_uri(child_spec)
+          parent_uri = extract_view_uri(Map.get(parent_views, vname))
+
+          is_binary(child_uri) and
+            ((is_binary(parent_uri) and child_uri == parent_uri) or
+               DuckDB.allowed_s3_uri?(child_uri, parent_prefixes))
+        end)
+
+    ro_ok? and views_ok?
+  end
+
+  defp extract_view_uri(uri) when is_binary(uri), do: uri
+  defp extract_view_uri(%{"path" => uri}) when is_binary(uri), do: uri
+  defp extract_view_uri(_), do: nil
+
   defp effective_grant(cap_key, grant, parent_agent_id \\ nil)
 
   defp effective_grant("kv", grant, parent_agent_id) do
@@ -957,6 +1346,50 @@ defmodule OxRuntime.CapabilityProxy do
       {:error, id} when is_binary(id) and id != "" -> Map.put(grant, "namespace", id)
       _ -> grant
     end
+  end
+
+  defp effective_grant("memory", grant, parent_agent_id) do
+    base =
+      Map.merge(
+        %{
+          "max_bytes" => 32_768,
+          "max_entries" => 500
+        },
+        grant
+      )
+
+    case {Map.fetch(base, "namespace"), parent_agent_id} do
+      {:error, id} when is_binary(id) and id != "" -> Map.put(base, "namespace", id)
+      _ -> base
+    end
+  end
+
+  defp effective_grant("history.read", grant, _parent_agent_id) do
+    Map.merge(
+      %{
+        "max_results" => 50,
+        "allow_kinds" => ["*"]
+      },
+      grant
+    )
+  end
+
+  defp effective_grant("duckdb.query", grant, _parent_agent_id) do
+    Map.merge(
+      %{
+        "allow_prefixes" => [],
+        "allow_regions" => [],
+        "views" => %{},
+        "read_only" => true,
+        "max_rows" => 500,
+        "max_result_bytes" => 262_144,
+        "max_memory_mb" => 512,
+        "max_threads" => 2,
+        "max_timeout_ms" => 30_000,
+        "max_sql_bytes" => 32_768
+      },
+      grant
+    )
   end
 
   defp effective_grant("code.eval", grant, _parent_agent_id) do
@@ -1084,6 +1517,16 @@ defmodule OxRuntime.CapabilityProxy do
           _ ->
             false
         end)
+
+      _ ->
+        false
+    end)
+  end
+
+  defp allowlist_subset?("allow_prefixes", parent_list, child_list) do
+    Enum.all?(child_list, fn
+      child_prefix when is_binary(child_prefix) ->
+        DuckDB.allowed_s3_uri?(child_prefix, parent_list)
 
       _ ->
         false

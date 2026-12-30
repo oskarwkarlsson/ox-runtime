@@ -71,6 +71,45 @@ defmodule OxRuntime.Store do
     PRIMARY KEY (agent_id, effect_id),
     FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
   );
+
+  CREATE TABLE IF NOT EXISTS memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    namespace TEXT NOT NULL,
+    key TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    tags_text TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE(namespace, key)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_memories_ns_updated ON memories(namespace, updated_at_ms DESC);
+
+  CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    key,
+    content,
+    tags_text,
+    content='memories',
+    content_rowid='id',
+    tokenize='porter unicode61'
+  );
+
+  CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts(rowid, key, content, tags_text)
+    VALUES (new.id, new.key, new.content, new.tags_text);
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, key, content, tags_text)
+    VALUES ('delete', old.id, old.key, old.content, old.tags_text);
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, key, content, tags_text)
+    VALUES ('delete', old.id, old.key, old.content, old.tags_text);
+    INSERT INTO memories_fts(rowid, key, content, tags_text)
+    VALUES (new.id, new.key, new.content, new.tags_text);
+  END;
   """
 
   # -- Client API --
@@ -165,6 +204,36 @@ defmodule OxRuntime.Store do
   @impl OxRuntime.StoreBehaviour
   def kv_delete(namespace, key, server \\ __MODULE__) do
     GenServer.call(server, {:kv_delete, namespace, key})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def kv_list(namespace, prefix \\ "", limit \\ 100, server \\ __MODULE__) do
+    GenServer.call(server, {:kv_list, namespace, prefix, limit})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def memory_put(namespace, key, content, tags \\ [], max_entries \\ nil, server \\ __MODULE__) do
+    GenServer.call(server, {:memory_put, namespace, key, content, tags, max_entries})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def memory_delete(namespace, key, server \\ __MODULE__) do
+    GenServer.call(server, {:memory_delete, namespace, key})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def memory_list(namespace, opts \\ [], server \\ __MODULE__) do
+    GenServer.call(server, {:memory_list, namespace, opts})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def memory_search(namespace, query, opts \\ [], server \\ __MODULE__) do
+    GenServer.call(server, {:memory_search, namespace, query, opts})
+  end
+
+  @impl OxRuntime.StoreBehaviour
+  def search_events(agent_id, query \\ nil, opts \\ [], server \\ __MODULE__) do
+    GenServer.call(server, {:search_events, agent_id, query, opts})
   end
 
   @impl OxRuntime.StoreBehaviour
@@ -570,6 +639,214 @@ defmodule OxRuntime.Store do
     {:reply, res, state}
   end
 
+  def handle_call({:kv_list, namespace, prefix, limit}, _from, %{conn: conn} = state) do
+    safe_limit = clamp_limit(limit, 100, 200)
+    prefix_str = if is_binary(prefix), do: prefix, else: ""
+
+    keys =
+      if prefix_str == "" do
+        conn
+        |> query_all(
+          "SELECT key FROM kv WHERE namespace = ?1 ORDER BY updated_at_ms DESC LIMIT ?2",
+          [namespace, safe_limit]
+        )
+        |> Enum.map(fn [k] -> k end)
+      else
+        pattern = escape_like(prefix_str) <> "%"
+
+        conn
+        |> query_all(
+          "SELECT key FROM kv WHERE namespace = ?1 AND key LIKE ?2 ESCAPE '\\' ORDER BY updated_at_ms DESC LIMIT ?3",
+          [namespace, pattern, safe_limit]
+        )
+        |> Enum.map(fn [k] -> k end)
+      end
+
+    {:reply, keys, state}
+  end
+
+  def handle_call(
+        {:memory_put, namespace, key, content, tags, max_entries},
+        _from,
+        %{conn: conn} = state
+      ) do
+    norm_tags = normalize_tags(tags)
+    tags_json = Jason.encode!(norm_tags)
+    tags_text = Enum.join(norm_tags, " ")
+    now = System.system_time(:millisecond)
+
+    over_cap? =
+      if is_integer(max_entries) and max_entries > 0 do
+        exists? =
+          query_all(conn, "SELECT 1 FROM memories WHERE namespace = ?1 AND key = ?2 LIMIT 1", [
+            namespace,
+            key
+          ]) != []
+
+        if exists? do
+          false
+        else
+          case query_all(conn, "SELECT COUNT(*) FROM memories WHERE namespace = ?1", [namespace]) do
+            [[count]] when is_integer(count) -> count >= max_entries
+            _ -> false
+          end
+        end
+      else
+        false
+      end
+
+    res =
+      if over_cap? do
+        {:error, :max_entries_exceeded}
+      else
+        sql = """
+        INSERT INTO memories (namespace, key, content, tags_json, tags_text, updated_at_ms)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(namespace, key) DO UPDATE SET
+          content = excluded.content,
+          tags_json = excluded.tags_json,
+          tags_text = excluded.tags_text,
+          updated_at_ms = excluded.updated_at_ms
+        """
+
+        exec_params(conn, sql, [namespace, key, content, tags_json, tags_text, now])
+      end
+
+    {:reply, res, state}
+  end
+
+  def handle_call({:memory_delete, namespace, key}, _from, %{conn: conn} = state) do
+    res =
+      exec_params(conn, "DELETE FROM memories WHERE namespace = ?1 AND key = ?2", [namespace, key])
+
+    {:reply, res, state}
+  end
+
+  def handle_call({:memory_list, namespace, opts}, _from, %{conn: conn} = state) do
+    limit = clamp_limit(Keyword.get(opts, :limit, 25), 25, 50)
+    tag = normalize_single_tag(Keyword.get(opts, :tag))
+    rows = do_memory_list(conn, namespace, tag, limit)
+    {:reply, rows, state}
+  end
+
+  def handle_call({:memory_search, namespace, query, opts}, _from, %{conn: conn} = state) do
+    limit = clamp_limit(Keyword.get(opts, :limit, 10), 10, 50)
+    tag = normalize_single_tag(Keyword.get(opts, :tag))
+    tokens = extract_fts_tokens(query)
+
+    rows =
+      case tokens do
+        [] ->
+          do_memory_list(conn, namespace, tag, limit)
+
+        [single] ->
+          run_fts_memory_query(conn, namespace, "\"#{single}\"", tag, limit)
+
+        many ->
+          and_q = Enum.map_join(many, " ", &"\"#{&1}\"")
+
+          case run_fts_memory_query(conn, namespace, and_q, tag, limit) do
+            [] ->
+              or_q = Enum.map_join(many, " OR ", &"\"#{&1}\"")
+              run_fts_memory_query(conn, namespace, or_q, tag, limit)
+
+            hits ->
+              hits
+          end
+      end
+
+    {:reply, rows, state}
+  end
+
+  def handle_call({:search_events, agent_id, query, opts}, _from, %{conn: conn} = state) do
+    limit = clamp_limit(Keyword.get(opts, :limit, 20), 20, 50)
+    since_seq = max(Keyword.get(opts, :since_seq, 0) || 0, 0)
+
+    kinds =
+      opts
+      |> Keyword.get(:kinds, [])
+      |> List.wrap()
+      |> Enum.filter(&(is_binary(&1) and &1 != "" and &1 != "*"))
+      |> Enum.take(20)
+
+    tokens =
+      if is_binary(query) do
+        query
+        |> String.trim()
+        |> String.split(~r/\s+/, trim: true)
+        |> Enum.take(6)
+      else
+        []
+      end
+
+    {clauses, params, next_idx} = {["agent_id = ?1"], [agent_id], 2}
+
+    {clauses, params, next_idx} =
+      if since_seq > 0 do
+        {clauses ++ ["seq > ?#{next_idx}"], params ++ [since_seq], next_idx + 1}
+      else
+        {clauses, params, next_idx}
+      end
+
+    {clauses, params, next_idx} =
+      if kinds != [] do
+        placeholders =
+          kinds
+          |> Enum.with_index(next_idx)
+          |> Enum.map_join(", ", fn {_k, i} -> "?#{i}" end)
+
+        {clauses ++ ["kind IN (#{placeholders})"], params ++ kinds, next_idx + length(kinds)}
+      else
+        {clauses, params, next_idx}
+      end
+
+    {clauses, params, next_idx} =
+      Enum.reduce(tokens, {clauses, params, next_idx}, fn tok, {c, p, idx} ->
+        like = "%" <> escape_like(String.downcase(tok)) <> "%"
+
+        {
+          c ++
+            [
+              "(LOWER(kind) LIKE ?#{idx} ESCAPE '\\' OR LOWER(payload_json) LIKE ?#{idx} ESCAPE '\\')"
+            ],
+          p ++ [like],
+          idx + 1
+        }
+      end)
+
+    sql = """
+    SELECT seq, kind, payload_json, ts_ms
+    FROM events
+    WHERE #{Enum.join(clauses, " AND ")}
+    ORDER BY seq DESC
+    LIMIT ?#{next_idx}
+    """
+
+    events =
+      conn
+      |> query_all(sql, params ++ [limit])
+      |> Enum.map(fn [seq, kind, payload_json, ts_ms] ->
+        payload =
+          if byte_size(payload_json) > 2_000 do
+            %{"_truncated" => true, "preview" => String.slice(payload_json, 0, 2_000)}
+          else
+            case Jason.decode(payload_json) do
+              {:ok, decoded} -> decoded
+              _ -> %{"raw" => payload_json}
+            end
+          end
+
+        %{
+          "seq" => seq,
+          "kind" => kind,
+          "payload" => payload,
+          "ts_ms" => ts_ms
+        }
+      end)
+
+    {:reply, events, state}
+  end
+
   def handle_call({:put_approval, agent_id, effect}, _from, %{conn: conn} = state) do
     now = System.system_time(:millisecond)
 
@@ -685,6 +962,124 @@ defmodule OxRuntime.Store do
       {:row, row} -> collect_rows(conn, stmt, [row | acc])
       :done -> Enum.reverse(acc)
     end
+  end
+
+  defp do_memory_list(conn, namespace, nil, limit) do
+    sql = """
+    SELECT key, content, tags_json, updated_at_ms
+    FROM memories
+    WHERE namespace = ?1
+    ORDER BY updated_at_ms DESC
+    LIMIT ?2
+    """
+
+    conn
+    |> query_all(sql, [namespace, limit])
+    |> Enum.map(&row_to_memory/1)
+  end
+
+  defp do_memory_list(conn, namespace, tag, limit) do
+    sql = """
+    SELECT m.key, m.content, m.tags_json, m.updated_at_ms
+    FROM memories m
+    WHERE m.namespace = ?1
+      AND EXISTS (SELECT 1 FROM json_each(m.tags_json) WHERE lower(value) = ?2)
+    ORDER BY m.updated_at_ms DESC
+    LIMIT ?3
+    """
+
+    conn
+    |> query_all(sql, [namespace, tag, limit])
+    |> Enum.map(&row_to_memory/1)
+  end
+
+  defp run_fts_memory_query(conn, namespace, fts_expr, nil, limit) do
+    sql = """
+    SELECT m.key, m.content, m.tags_json, m.updated_at_ms
+    FROM memories m
+    JOIN memories_fts ON memories_fts.rowid = m.id
+    WHERE m.namespace = ?1
+      AND memories_fts MATCH ?2
+    ORDER BY bm25(memories_fts), m.updated_at_ms DESC
+    LIMIT ?3
+    """
+
+    conn
+    |> query_all(sql, [namespace, fts_expr, limit])
+    |> Enum.map(&row_to_memory/1)
+  end
+
+  defp run_fts_memory_query(conn, namespace, fts_expr, tag, limit) do
+    sql = """
+    SELECT m.key, m.content, m.tags_json, m.updated_at_ms
+    FROM memories m
+    JOIN memories_fts ON memories_fts.rowid = m.id
+    WHERE m.namespace = ?1
+      AND memories_fts MATCH ?2
+      AND EXISTS (SELECT 1 FROM json_each(m.tags_json) WHERE lower(value) = ?3)
+    ORDER BY bm25(memories_fts), m.updated_at_ms DESC
+    LIMIT ?4
+    """
+
+    conn
+    |> query_all(sql, [namespace, fts_expr, tag, limit])
+    |> Enum.map(&row_to_memory/1)
+  end
+
+  defp row_to_memory([key, content, tags_json, updated_at_ms]) do
+    tags =
+      case Jason.decode(tags_json) do
+        {:ok, list} when is_list(list) -> list
+        _ -> []
+      end
+
+    %{
+      "key" => key,
+      "content" => content,
+      "tags" => tags,
+      "updated_at_ms" => updated_at_ms
+    }
+  end
+
+  defp extract_fts_tokens(query) when is_binary(query) do
+    ~r/[[:alnum:]_]+/u
+    |> Regex.scan(query)
+    |> List.flatten()
+    |> Enum.map(&String.downcase/1)
+    |> Enum.uniq()
+    |> Enum.take(12)
+  end
+
+  defp extract_fts_tokens(_), do: []
+
+  defp normalize_tags(tags) when is_list(tags) do
+    tags
+    |> Enum.filter(&is_binary/1)
+    |> Enum.map(&(&1 |> String.trim() |> String.downcase()))
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+    |> Enum.take(16)
+  end
+
+  defp normalize_tags(_), do: []
+
+  defp normalize_single_tag(tag) when is_binary(tag) do
+    case tag |> String.trim() |> String.downcase() do
+      "" -> nil
+      t -> t
+    end
+  end
+
+  defp normalize_single_tag(_), do: nil
+
+  defp clamp_limit(n, _default, max_val) when is_integer(n) and n > 0, do: min(n, max_val)
+  defp clamp_limit(_, default, _max_val), do: default
+
+  defp escape_like(str) do
+    str
+    |> String.replace("\\", "\\\\")
+    |> String.replace("%", "\\%")
+    |> String.replace("_", "\\_")
   end
 
   defp row_to_agent([id, name, spec_json, status, sha256, version, last_seq, created, updated]) do

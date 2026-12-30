@@ -15,10 +15,11 @@ defmodule OxRuntime.TerminalChat do
 
   @preset_menu [
     {"1", "architect", "Root setup agent that helps design & spawn child agents (default)"},
-    {"2", "analyst", "Chat + sandboxed JS/C++23 code execution + KV"},
-    {"3", "chat", "Pure conversational agent (zero external tools)"},
+    {"2", "analyst", "Chat + JS/C++23 sandbox + KV + FTS5 memory + history + timers"},
+    {"3", "chat", "Pure conversational agent (zero external tools; durable memory/history)"},
     {"4", "researcher", "Analyst + allowlisted HTTPS GET"},
-    {"5", "aws-operator", "Analyst + Pod IAM AWS requests (approval-gated)"}
+    {"5", "aws-operator", "Analyst + Pod IAM AWS requests (approval-gated)"},
+    {"6", "data-analyst", "Analyst + hardened DuckDB SQL for Hive-partitioned S3 Parquet"}
   ]
 
   @doc """
@@ -139,6 +140,7 @@ defmodule OxRuntime.TerminalChat do
           |> maybe_put_nonempty("greeting", opts[:greeting])
           |> maybe_put_csv("allow_hosts", opts[:allow_hosts])
           |> maybe_put_csv("allow_services", opts[:allow_services])
+          |> maybe_put_csv("allow_s3_prefixes", opts[:allow_s3_prefixes])
           |> maybe_put_csv("allow_regions", opts[:allow_regions])
           |> maybe_put_no_approval(opts[:no_approval])
 
@@ -152,10 +154,14 @@ defmodule OxRuntime.TerminalChat do
     with {:ok, name} <- prompt_valid_name(opts[:name] || "architect"),
          {:ok, preset} <- prompt_preset(opts[:preset]),
          {:ok, hosts} <- prompt_optional_hosts(preset, opts[:allow_hosts]),
-         {:ok, services, regions} <-
+         {:ok, services, aws_regions} <-
            prompt_optional_aws(preset, opts[:allow_services], opts[:allow_regions]),
+         {:ok, s3_prefixes, s3_regions} <-
+           prompt_optional_s3_prefixes(preset, opts[:allow_s3_prefixes], opts[:allow_regions]),
          {:ok, prompt} <- prompt_purpose(preset, opts[:prompt]),
          {:ok, model} <- prompt_model(opts[:model]) do
+      regions = Enum.uniq(aws_regions ++ s3_regions)
+
       payload =
         %{"name" => name, "preset" => preset}
         |> maybe_put_nonempty("prompt", prompt)
@@ -163,6 +169,7 @@ defmodule OxRuntime.TerminalChat do
         |> maybe_put_nonempty("provider", opts[:provider])
         |> maybe_put_list("allow_hosts", hosts)
         |> maybe_put_list("allow_services", services)
+        |> maybe_put_list("allow_s3_prefixes", s3_prefixes)
         |> maybe_put_list("allow_regions", regions)
         |> maybe_put_no_approval(opts[:no_approval])
 
@@ -217,7 +224,7 @@ defmodule OxRuntime.TerminalChat do
             {:ok, name}
 
           nil ->
-            IO.puts("Please enter 1-5 or a preset name (#{Enum.join(Presets.list(), ", ")}).")
+            IO.puts("Please enter 1-6 or a preset name (#{Enum.join(Presets.list(), ", ")}).")
             prompt_preset(nil)
         end
     end
@@ -280,6 +287,44 @@ defmodule OxRuntime.TerminalChat do
   end
 
   defp prompt_optional_aws(_, _, _), do: {:ok, [], []}
+
+  defp prompt_optional_s3_prefixes(preset, s3_opt, reg_opt)
+       when is_binary(s3_opt) and s3_opt != "" do
+    _ = preset
+    {:ok, parse_csv(s3_opt), parse_csv(reg_opt || "")}
+  end
+
+  defp prompt_optional_s3_prefixes(preset, _, reg_opt)
+       when preset in ["data-analyst", "architect"] do
+    hint =
+      if preset == "architect" do
+        "Allow DuckDB S3 Parquet prefixes (comma-separated s3://bucket/prefix/, Enter for none): "
+      else
+        "Allow S3 Parquet prefixes (comma-separated, e.g. s3://my-lake/warehouse/): "
+      end
+
+    case ask_line(hint) do
+      :eof ->
+        {:error, :cancelled}
+
+      "" ->
+        {:ok, [], []}
+
+      raw_prefixes ->
+        prefixes = parse_csv(raw_prefixes)
+
+        if is_binary(reg_opt) and reg_opt != "" do
+          {:ok, prefixes, parse_csv(reg_opt)}
+        else
+          case ask_line("Allow AWS regions for S3 (comma-separated, Enter for default): ") do
+            :eof -> {:error, :cancelled}
+            raw_regs -> {:ok, prefixes, parse_csv(raw_regs)}
+          end
+        end
+    end
+  end
+
+  defp prompt_optional_s3_prefixes(_, _, _), do: {:ok, [], []}
 
   defp prompt_purpose(_preset, opt_prompt) when is_binary(opt_prompt) and opt_prompt != "" do
     {:ok, String.trim(opt_prompt)}
@@ -540,6 +585,27 @@ defmodule OxRuntime.TerminalChat do
 
         ms = if p["compile_ms"], do: " #{p["compile_ms"]}ms", else: ""
         IO.puts("[tool] wasm.compile -> #{status}#{sha}#{ms}")
+        ui
+
+      kind == "duckdb.query" ->
+        rows = if is_integer(p["row_count"]), do: " #{p["row_count"]} rows", else: ""
+        trunc_tag = if p["truncated"] == true, do: " (truncated)", else: ""
+        ms = if p["duration_ms"], do: " #{p["duration_ms"]}ms", else: ""
+        reason = if p["reason"], do: " (#{p["reason"]})", else: ""
+        IO.puts("[tool] duckdb.query -> #{status}#{rows}#{trunc_tag}#{ms}#{reason}")
+        ui
+
+      kind in [
+        "memory.put",
+        "memory.search",
+        "memory.list",
+        "memory.delete",
+        "history.search",
+        "kv.list"
+      ] ->
+        count = if is_integer(p["count"]), do: " (#{p["count"]})", else: ""
+        key = if is_binary(p["key"]), do: " key=#{p["key"]}", else: ""
+        IO.puts("[tool] #{kind} -> #{status}#{key}#{count}")
         ui
 
       kind == "actor.spawn" and status == "ok" ->

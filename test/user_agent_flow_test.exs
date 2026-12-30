@@ -245,8 +245,14 @@ defmodule OxRuntime.UserAgentFlowTest do
     refute Map.has_key?(chat_spec["capabilities"], "code.eval")
     refute Map.has_key?(chat_spec["capabilities"], "http.request")
     refute Map.has_key?(chat_spec["capabilities"], "actor.spawn")
+    refute Map.has_key?(chat_spec["capabilities"], "duckdb.query")
+    assert Map.has_key?(chat_spec["capabilities"], "memory")
+    assert Map.has_key?(chat_spec["capabilities"], "history.read")
     assert chat_init["system_prompt"] == "Be brief."
-    assert chat_init["enabled_tools"] == ["update_purpose"]
+    assert "update_purpose" in chat_init["enabled_tools"]
+    assert "memory_search" in chat_init["enabled_tools"]
+    assert "history_search" in chat_init["enabled_tools"]
+    refute "eval_code" in chat_init["enabled_tools"]
 
     assert {:ok, {arch_spec, arch_init}} =
              Presets.build(%{"name" => "root-arch", "preset" => "architect"})

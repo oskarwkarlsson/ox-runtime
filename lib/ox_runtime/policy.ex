@@ -31,6 +31,19 @@ defmodule OxRuntime.Policy do
     :allow_insecure_http
   ]
 
+  @host_only_duckdb_keys [
+    "allow_local_paths",
+    "allow_local_prefixes",
+    "s3_endpoint",
+    "s3_url_style",
+    "s3_use_ssl",
+    :allow_local_paths,
+    :allow_local_prefixes,
+    :s3_endpoint,
+    :s3_url_style,
+    :s3_use_ssl
+  ]
+
   @spec clamp_spec(map()) :: {:ok, map()} | {:error, term()}
   def clamp_spec(spec) when is_map(spec) do
     policy = load_policy()
@@ -122,6 +135,9 @@ defmodule OxRuntime.Policy do
         |> clamp_code_eval_capability(policy)
         |> clamp_wasm_compile_capability()
         |> clamp_actor_spawn_capability()
+        |> clamp_duckdb_capability()
+        |> clamp_memory_capability()
+        |> clamp_history_capability()
 
       {:ok, sanitized}
     end
@@ -205,6 +221,56 @@ defmodule OxRuntime.Policy do
         ]
 
         Map.put(caps, "actor.spawn", clamp_map_ceilings(spawn_grant, ceilings))
+
+      _ ->
+        caps
+    end
+  end
+
+  defp clamp_duckdb_capability(caps) do
+    case Map.get(caps, "duckdb.query") do
+      duckdb_grant when is_map(duckdb_grant) ->
+        cleaned =
+          duckdb_grant
+          |> Map.drop(@host_only_duckdb_keys)
+          |> Map.put("read_only", true)
+          |> clamp_map_ceilings([
+            {"max_rows", 5_000},
+            {"max_result_bytes", 4 * 1024 * 1024},
+            {"max_memory_mb", 2_048},
+            {"max_threads", 4},
+            {"max_timeout_ms", 120_000},
+            {"max_sql_bytes", 131_072}
+          ])
+
+        Map.put(caps, "duckdb.query", cleaned)
+
+      _ ->
+        caps
+    end
+  end
+
+  defp clamp_memory_capability(caps) do
+    case Map.get(caps, "memory") do
+      mem_grant when is_map(mem_grant) ->
+        clamped =
+          clamp_map_ceilings(mem_grant, [
+            {"max_bytes", 65_536},
+            {"max_entries", 2_000}
+          ])
+
+        Map.put(caps, "memory", clamped)
+
+      _ ->
+        caps
+    end
+  end
+
+  defp clamp_history_capability(caps) do
+    case Map.get(caps, "history.read") do
+      hist_grant when is_map(hist_grant) ->
+        clamped = clamp_map_ceilings(hist_grant, [{"max_results", 50}])
+        Map.put(caps, "history.read", clamped)
 
       _ ->
         caps

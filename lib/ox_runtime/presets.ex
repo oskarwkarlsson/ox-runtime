@@ -6,16 +6,17 @@ defmodule OxRuntime.Presets do
 
   Presets:
   - `"architect"` — Root setup agent that helps users design, refine, and spawn
-    attenuated child agents (`actor.spawn` + `wasm.compile` + `code.eval` + `kv`).
-  - `"analyst"` — Conversational agent with sandboxed JS/C++23 `code.eval` and `kv`.
-  - `"chat"` — Pure conversational LLM agent (zero external egress/code tools; supports durable purpose updates).
+    attenuated child agents (`actor.spawn` + `wasm.compile` + `code.eval` + `kv` + `memory` + `history.read` + `timer.schedule` + optional `duckdb.query`).
+  - `"analyst"` — Conversational agent with sandboxed JS/C++23 `code.eval`, `kv`, FTS5 `memory`, `history.read`, and `timer.schedule`.
+  - `"data-analyst"` — `"analyst"` + hardened read-only `duckdb.query` for Hive-partitioned S3 Parquet joins (`allow_s3_prefixes` / `duckdb_views`).
+  - `"chat"` — Pure conversational LLM agent (zero external egress/code tools; supports durable purpose updates, FTS5 `memory`, and `history.read`).
   - `"researcher"` — `"analyst"` + allowlisted HTTPS `http.request` (`allow_hosts`).
   - `"aws-operator"` — `"analyst"` + scoped Pod IAM `aws.request` (approval-gated by default).
   """
 
   alias OxRuntime.{LlmProvider, Templates}
 
-  @presets ~w(architect analyst chat researcher aws-operator)
+  @presets ~w(architect analyst data-analyst chat researcher aws-operator)
   @name_regex ~r/\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\z/
 
   @architect_system_prompt """
@@ -33,7 +34,7 @@ defmodule OxRuntime.Presets do
   """
 
   @architect_greeting """
-  Hi! I'm your ox-runtime Architect agent. Tell me about an agent you'd like to create—its name, purpose, and what it should be able to do (chat, JS/C++23 code sandbox, HTTPS, AWS, or custom WASM)—and we'll shape its prompt and spawn it together.
+  Hi! I'm your ox-runtime Architect agent. Tell me about an agent you'd like to create—its name, purpose, and what it should be able to do (chat, JS/C++23 code sandbox, DuckDB S3 Parquet SQL, long-term memory, timers, HTTPS, AWS, or custom WASM)—and we'll shape its prompt and spawn it together.
   """
 
   @spec list() :: [String.t()]
@@ -178,8 +179,16 @@ defmodule OxRuntime.Presets do
 
   defp default_prompt("architect", _name, base_architect), do: base_architect
 
+  defp default_prompt("data-analyst", name, _base_architect) do
+    """
+    You are #{name}, a long-lived analytical data agent running on ox-runtime.
+    Use `duckdb_query` to inspect and join Hive-partitioned Parquet datasets on S3, `eval_code` for post-processing/modeling, `memory_put`/`memory_search` to persist discovered schemas, partition keys, and useful query patterns across sessions, and `history_search` to inspect past runs.
+    """
+    |> String.trim()
+  end
+
   defp default_prompt(preset, name, _base_architect) do
-    "You are #{name}, a helpful long-lived agent running on ox-runtime (preset: #{preset}). Stay concise, accurate, and aligned with the user's stated purpose."
+    "You are #{name}, a helpful long-lived agent running on ox-runtime (preset: #{preset}). Stay concise, accurate, and aligned with the user's stated purpose. Use `memory_put`/`memory_search` to remember key context across sessions and `history_search` to recall earlier turns."
   end
 
   defp architect_prompt_with_ceiling(provider, caps) do
@@ -238,8 +247,23 @@ defmodule OxRuntime.Presets do
         "default_provider" => provider,
         "models" => ["*"],
         "max_tokens_per_call" => 4096
-      }
+      },
+      "memory" => %{"max_bytes" => 32_768, "max_entries" => 500},
+      "history.read" => %{"max_results" => 50, "allow_kinds" => ["*"]}
     }
+
+    analyst_extras = %{
+      "code.eval" => %{"allow_runtimes" => ["js", "cpp", "c"], "max_fuel" => 50_000_000},
+      "kv" => %{},
+      "timer.schedule" => %{}
+    }
+
+    s3_prefixes = normalize_string_list(Map.get(params, "allow_s3_prefixes"))
+
+    duckdb_views =
+      if is_map(Map.get(params, "duckdb_views")), do: params["duckdb_views"], else: %{}
+
+    regions = normalize_string_list(Map.get(params, "allow_regions"))
 
     caps =
       case preset do
@@ -247,48 +271,42 @@ defmodule OxRuntime.Presets do
           base
 
         "analyst" ->
-          Map.merge(base, %{
-            "code.eval" => %{"allow_runtimes" => ["js", "cpp", "c"], "max_fuel" => 50_000_000},
-            "kv" => %{}
-          })
+          Map.merge(base, analyst_extras)
+
+        "data-analyst" ->
+          base
+          |> Map.merge(analyst_extras)
+          |> maybe_put_duckdb(s3_prefixes, regions, duckdb_views, true)
 
         "researcher" ->
           hosts = normalize_string_list(Map.get(params, "allow_hosts"))
 
           base
-          |> Map.merge(%{
-            "code.eval" => %{"allow_runtimes" => ["js", "cpp", "c"], "max_fuel" => 50_000_000},
-            "kv" => %{}
-          })
+          |> Map.merge(analyst_extras)
           |> maybe_put_http(hosts)
 
         "aws-operator" ->
           services = normalize_string_list(Map.get(params, "allow_services"))
-          regions = normalize_string_list(Map.get(params, "allow_regions"))
 
           base
-          |> Map.merge(%{
-            "code.eval" => %{"allow_runtimes" => ["js", "cpp", "c"], "max_fuel" => 50_000_000},
-            "kv" => %{}
-          })
+          |> Map.merge(analyst_extras)
           |> maybe_put_aws(services, regions)
           |> put_default_approvals(["aws.request"], params)
 
         "architect" ->
           hosts = normalize_string_list(Map.get(params, "allow_hosts"))
           services = normalize_string_list(Map.get(params, "allow_services"))
-          regions = normalize_string_list(Map.get(params, "allow_regions"))
 
           base
           |> Map.put("actor.send", %{"allow" => ["operator:*", "agt_*"]})
+          |> Map.merge(analyst_extras)
           |> Map.merge(%{
-            "code.eval" => %{"allow_runtimes" => ["js", "cpp", "c"], "max_fuel" => 50_000_000},
-            "kv" => %{},
             "wasm.compile" => %{"allow_runtimes" => ["cpp", "c"]},
             "actor.spawn" => %{"max_depth" => 2, "max_children" => 16}
           })
           |> maybe_put_http(hosts)
           |> maybe_put_aws(services, regions)
+          |> maybe_put_duckdb(s3_prefixes, regions, duckdb_views, false)
           |> put_default_approvals(["actor.spawn"], params)
       end
 
@@ -323,6 +341,29 @@ defmodule OxRuntime.Presets do
     })
   end
 
+  defp maybe_put_duckdb(caps, [], _regions, views, false) when map_size(views) == 0, do: caps
+
+  defp maybe_put_duckdb(caps, prefixes, regions, views, _always?) do
+    eff_regions =
+      if regions == [] do
+        [System.get_env("AWS_REGION") || System.get_env("AWS_DEFAULT_REGION") || "us-east-1"]
+      else
+        regions
+      end
+
+    Map.put(caps, "duckdb.query", %{
+      "allow_prefixes" => prefixes,
+      "allow_regions" => eff_regions,
+      "views" => views,
+      "read_only" => true,
+      "max_rows" => 500,
+      "max_result_bytes" => 262_144,
+      "max_memory_mb" => 512,
+      "max_threads" => 2,
+      "max_timeout_ms" => 30_000
+    })
+  end
+
   defp put_default_approvals(caps, defaults, params) do
     case Map.fetch(params, "require_approval") do
       {:ok, false} -> caps
@@ -346,9 +387,22 @@ defmodule OxRuntime.Presets do
   defp enabled_tools_for(preset, caps) do
     tools = []
     tools = if Map.has_key?(caps, "code.eval"), do: tools ++ ["eval_code"], else: tools
+    tools = if Map.has_key?(caps, "duckdb.query"), do: tools ++ ["duckdb_query"], else: tools
     tools = if Map.has_key?(caps, "http.request"), do: tools ++ ["http_get"], else: tools
     tools = if Map.has_key?(caps, "aws.request"), do: tools ++ ["aws_request"], else: tools
-    tools = if Map.has_key?(caps, "kv"), do: tools ++ ["kv_get", "kv_put"], else: tools
+    tools = if Map.has_key?(caps, "kv"), do: tools ++ ["kv_get", "kv_put", "kv_list"], else: tools
+
+    tools =
+      if Map.has_key?(caps, "memory"),
+        do: tools ++ ["memory_put", "memory_search", "memory_list", "memory_delete"],
+        else: tools
+
+    tools = if Map.has_key?(caps, "history.read"), do: tools ++ ["history_search"], else: tools
+
+    tools =
+      if Map.has_key?(caps, "timer.schedule"),
+        do: tools ++ ["schedule_timer", "cancel_timer"],
+        else: tools
 
     tools =
       if Map.has_key?(caps, "wasm.compile"), do: tools ++ ["compile_wasm_agent"], else: tools
@@ -362,12 +416,7 @@ defmodule OxRuntime.Presets do
         tools
       end
 
-    # Allow purpose refinement for conversational agents.
-    if preset != "chat" do
-      tools ++ ["update_purpose"]
-    else
-      ["update_purpose"]
-    end
+    tools ++ ["update_purpose"]
   end
 
   defp build_limits(params) do

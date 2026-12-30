@@ -27,13 +27,14 @@ defmodule Mix.Tasks.Ox.New do
     --url URL              Remote gateway URL (or $OX_RUNTIME_API_URL)
     --token TOKEN          Bearer token for --url (or $OX_RUNTIME_API_TOKEN)
     --name NAME            Agent name (enables non-interactive mode)
-    --preset PRESET        architect | analyst | chat | researcher | aws-operator
+    --preset PRESET        architect | analyst | data-analyst | chat | researcher | aws-operator
     --prompt TEXT          Initial system prompt / purpose
     --model MODEL          LLM model name (default: "default")
     --provider PROVIDER    LLM provider (litellm | openai | anthropic)
     --allow-hosts CSV      Allowlisted HTTPS hosts (researcher / architect)
     --allow-services CSV   Allowlisted AWS services (aws-operator / architect)
-    --allow-regions CSV    Allowlisted AWS regions (aws-operator / architect)
+    --allow-s3-prefixes CSV Allowlisted S3 Parquet prefixes for DuckDB (data-analyst / architect)
+    --allow-regions CSV    Allowlisted AWS regions (aws-operator / data-analyst / architect)
     --no-approval          Disable default approval gates (e.g. actor.spawn)
     --no-chat              Create agent and exit without attaching live chat
     --from ADDR            Operator principal address (local UDS only)
@@ -60,6 +61,7 @@ defmodule Mix.Tasks.Ox.New do
           greeting: :string,
           allow_hosts: :string,
           allow_services: :string,
+          allow_s3_prefixes: :string,
           allow_regions: :string,
           no_approval: :boolean,
           no_chat: :boolean
