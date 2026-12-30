@@ -71,11 +71,11 @@ defmodule OxRuntime.Presets do
 
     with :ok <- validate_name(name),
          :ok <- validate_preset(preset),
+         {:ok, provider} <- resolve_provider(params),
          {:ok, sha256} <- resolve_artifact_sha(params, template_name) do
-      provider = resolve_provider(params)
       model = resolve_model(params)
       owner = resolve_owner(params)
-      caps = build_capabilities(preset, provider, params)
+      caps = build_capabilities(preset, provider, owner, params)
       prompt = resolve_prompt(params, preset, name, provider, caps)
       greeting = resolve_greeting(params, preset)
       limits = build_limits(params)
@@ -98,7 +98,7 @@ defmodule OxRuntime.Presets do
           "enabled_tools" => enabled_tools
         }
         |> maybe_put("greeting", greeting)
-        |> maybe_merge_init(Map.get(params, "init"))
+        |> maybe_merge_safe_init(Map.get(params, "init"), owner, provider)
 
       {:ok, {spec, init_config}}
     end
@@ -132,9 +132,15 @@ defmodule OxRuntime.Presets do
   defp resolve_artifact_sha(_params, _), do: {:error, :invalid_template}
 
   defp resolve_provider(params) do
-    case Map.get(params, "provider") do
-      p when is_binary(p) and p != "" -> String.downcase(String.trim(p))
-      _ -> LlmProvider.default_provider_name()
+    name =
+      case Map.get(params, "provider") do
+        p when is_binary(p) and p != "" -> String.downcase(String.trim(p))
+        _ -> LlmProvider.default_provider_name()
+      end
+
+    case LlmProvider.resolve(name) do
+      {:ok, _} -> {:ok, name}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -192,10 +198,7 @@ defmodule OxRuntime.Presets do
   end
 
   defp architect_prompt_with_ceiling(provider, caps) do
-    ceiling =
-      caps
-      |> Map.drop(["approval.required_for"])
-      |> Jason.encode!()
+    ceiling = Jason.encode!(caps)
 
     example_caps =
       %{
@@ -207,14 +210,16 @@ defmodule OxRuntime.Presets do
           "max_tokens_per_call" => 2048
         },
         "code.eval" => %{"allow_runtimes" => ["js", "cpp", "c"], "max_fuel" => 50_000_000},
-        "kv" => %{}
+        "kv" => %{},
+        "memory" => %{"max_bytes" => 32_768, "max_entries" => 500},
+        "history.read" => %{"max_results" => 50, "allow_kinds" => ["*"]}
       }
       |> Jason.encode!()
 
     """
     #{architect_prompt()}
 
-    Your granted capability ceiling (children MUST attenuate within these bounds):
+    Your granted capability ceiling (children MUST attenuate within these bounds and MUST preserve any `approval.required_for` gates for capabilities they hold):
     #{ceiling}
 
     Example `spawn_agent` capabilities payload for a sandboxed analyst child:
@@ -239,9 +244,16 @@ defmodule OxRuntime.Presets do
     end
   end
 
-  defp build_capabilities(preset, provider, params) do
+  defp build_capabilities(preset, provider, owner, params) do
+    send_allow =
+      if String.starts_with?(owner, "operator:") do
+        ["operator:*"]
+      else
+        ["operator:*", owner]
+      end
+
     base = %{
-      "actor.send" => %{"allow" => ["operator:*"]},
+      "actor.send" => %{"allow" => send_allow},
       "llm.invoke" => %{
         "providers" => [provider],
         "default_provider" => provider,
@@ -303,7 +315,7 @@ defmodule OxRuntime.Presets do
           services = normalize_string_list(Map.get(params, "allow_services"))
 
           base
-          |> Map.put("actor.send", %{"allow" => ["operator:*", "agt_*"]})
+          |> Map.put("actor.send", %{"allow" => Enum.uniq(send_allow ++ ["agt_*"])})
           |> Map.merge(analyst_extras)
           |> Map.merge(%{
             "wasm.compile" => %{"allow_runtimes" => ["cpp", "c"]},
@@ -423,14 +435,18 @@ defmodule OxRuntime.Presets do
 
     tools =
       if Map.has_key?(caps, "s3") do
+        read_prefixes = get_in(caps, ["s3", "allow_prefixes"]) || []
         write_prefixes = get_in(caps, ["s3", "allow_write_prefixes"]) || []
-        base_s3 = ["s3_list", "s3_head", "s3_get"]
 
-        tools ++
-          if(is_list(write_prefixes) and write_prefixes != [],
-            do: base_s3 ++ ["s3_put"],
-            else: base_s3
-          )
+        read_tools =
+          if is_list(read_prefixes) and read_prefixes != [],
+            do: ["s3_list", "s3_head", "s3_get"],
+            else: []
+
+        write_tools =
+          if is_list(write_prefixes) and write_prefixes != [], do: ["s3_put"], else: []
+
+        tools ++ read_tools ++ write_tools
       else
         tools
       end
@@ -457,7 +473,8 @@ defmodule OxRuntime.Presets do
     tools = if Map.has_key?(caps, "actor.spawn"), do: tools ++ ["spawn_agent"], else: tools
 
     tools =
-      if preset == "architect" or Map.has_key?(caps, "actor.spawn") do
+      if Map.has_key?(caps, "actor.send") and
+           (preset == "architect" or Map.has_key?(caps, "actor.spawn")) do
         tools ++ ["send_agent_message"]
       else
         tools
@@ -491,6 +508,13 @@ defmodule OxRuntime.Presets do
   defp maybe_put(map, _key, nil), do: map
   defp maybe_put(map, key, val), do: Map.put(map, key, val)
 
-  defp maybe_merge_init(base, extra) when is_map(extra), do: Map.merge(base, extra)
-  defp maybe_merge_init(base, _), do: base
+  defp maybe_merge_safe_init(base, extra, owner, provider) when is_map(extra) do
+    # Never let raw init clobber authenticated owner or validated provider.
+    base
+    |> Map.merge(Map.drop(extra, ["owner", "provider"]))
+    |> Map.put("owner", owner)
+    |> Map.put("provider", provider)
+  end
+
+  defp maybe_merge_safe_init(base, _, _owner, _provider), do: base
 end

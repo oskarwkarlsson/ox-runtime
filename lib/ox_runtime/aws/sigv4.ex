@@ -48,11 +48,13 @@ defmodule OxRuntime.Aws.SigV4 do
 
     all_headers =
       (base_headers ++ extra_headers)
+      |> Enum.group_by(fn {k, _} -> k end, fn {_, v} -> normalize_header_val(v) end)
+      |> Enum.map(fn {k, vals} -> {k, Enum.join(vals, ",")} end)
       |> Enum.sort_by(fn {k, _} -> k end)
 
     canonical_headers =
       all_headers
-      |> Enum.map_join("", fn {k, v} -> "#{k}:#{normalize_header_val(v)}\n" end)
+      |> Enum.map_join("", fn {k, v} -> "#{k}:#{v}\n" end)
 
     signed_headers =
       all_headers
@@ -132,7 +134,8 @@ defmodule OxRuntime.Aws.SigV4 do
 
   defp do_encode_s3_segment(<<"%", h1, h2, rest::binary>>, acc) do
     if hex_digit?(h1) and hex_digit?(h2) do
-      do_encode_s3_segment(rest, acc <> <<"%", h1, h2>>)
+      upper = String.upcase(<<h1, h2>>)
+      do_encode_s3_segment(rest, acc <> "%" <> upper)
     else
       do_encode_s3_segment(<<h1, h2, rest::binary>>, acc <> "%25")
     end
@@ -155,7 +158,7 @@ defmodule OxRuntime.Aws.SigV4 do
 
   defp encode_canonical_query(query) do
     query
-    |> URI.query_decoder()
+    |> URI.query_decoder(:rfc3986)
     |> Enum.map(fn {k, v} -> {uri_encode_rfc3986(k), uri_encode_rfc3986(v)} end)
     |> Enum.sort()
     |> Enum.map_join("&", fn {k, v} -> "#{k}=#{v}" end)

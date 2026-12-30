@@ -595,4 +595,114 @@ defmodule OxRuntime.S3ToolTest do
     assert Agent.get(uploaded, & &1) == "# Daily Report\nStatus: Hive lake ready!"
     :ok = OxRuntime.stop_agent(agent_id)
   end
+
+  test "S3Client filters sibling prefixes on s3.list, encodes RFC 3986 spaces, handles 206 UTF-8 split, XML numeric entities, and normalizes transport/SSRF errors" do
+    {:ok, captured_queries} = Agent.start_link(fn -> [] end)
+
+    s3_port =
+      start_mock_http_server(fn req ->
+        Agent.update(captured_queries, fn acc -> [req.query | acc] end)
+
+        cond do
+          req.method == "GET" and req.path == "/my-lake" and
+              String.contains?(req.query, "list-type=2") ->
+            xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+              <IsTruncated>false</IsTruncated>
+              <CommonPrefixes><Prefix>warehouse/my data/</Prefix></CommonPrefixes>
+              <CommonPrefixes><Prefix>warehouse-secrets/private/</Prefix></CommonPrefixes>
+              <Contents>
+                <Key>warehouse/it&#39;s_ok&#x26;good.json</Key>
+                <Size>12</Size>
+                <ETag>"e1"</ETag>
+              </Contents>
+              <Contents>
+                <Key>warehouse-secrets/api_keys.txt</Key>
+                <Size>99</Size>
+                <ETag>"e2"</ETag>
+              </Contents>
+            </ListBucketResult>
+            """
+
+            {"200 OK", [{"content-type", "application/xml"}], xml}
+
+          req.method == "GET" and req.path == "/my-lake/warehouse/emoji.txt" ->
+            # Slice right in the middle of the 4-byte UTF-8 rocket emoji 🚀 (<<240, 159, 154, 128>>)
+            partial_bytes = <<"hello ", 240, 159>>
+
+            {"206 Partial Content",
+             [{"content-type", "text/plain"}, {"content-range", "bytes 0-7/10"}], partial_bytes}
+
+          req.method == "GET" and req.path == "/my-lake/warehouse/big.txt" ->
+            {"200 OK", [{"content-type", "text/plain"}], String.duplicate("a", 2_000)}
+
+          true ->
+            {"404 Not Found", [], ""}
+        end
+      end)
+
+    Application.put_env(:ox_runtime, :s3_endpoint_override, "http://127.0.0.1:#{s3_port}")
+
+    # Grant WITHOUT trailing slash on prefix: must still NOT leak `warehouse-secrets/`!
+    grant = %{
+      "allow_prefixes" => ["s3://my-lake/warehouse"],
+      "allow_regions" => ["eu-north-1"],
+      "max_get_bytes" => 100
+    }
+
+    assert {:ok, list_res} =
+             S3Client.execute("s3.list", %{"uri" => "s3://my-lake/warehouse/my data/"}, grant)
+
+    # Sibling prefix & sibling object are strictly filtered out
+    assert list_res["prefixes"] == ["s3://my-lake/warehouse/my data/"]
+    assert Enum.map(list_res["objects"], & &1["key"]) == ["warehouse/it's_ok&good.json"]
+
+    # Query string uses RFC 3986 `%20`, never `+`, matching SigV4 canonical query string
+    [last_q | _] = Agent.get(captured_queries, & &1)
+    assert String.contains?(last_q, "my%20data")
+    refute String.contains?(last_q, "+")
+
+    # Partial 206 read slicing mid-UTF-8 multibyte rune trims trailing partial bytes cleanly
+    assert {:ok, emoji_res} =
+             S3Client.execute(
+               "s3.get",
+               %{"uri" => "s3://my-lake/warehouse/emoji.txt", "offset" => 0, "length" => 8},
+               grant
+             )
+
+    assert emoji_res["partial"] == true
+    assert emoji_res["body"] == "hello "
+
+    # Oversized GET returns actionable hint referencing offset/length & max_get_bytes
+    assert {:error, %{"status" => "denied", "reason" => big_reason}} =
+             S3Client.execute("s3.get", %{"uri" => "s3://my-lake/warehouse/big.txt"}, grant)
+
+    assert String.contains?(big_reason, "max_get_bytes")
+
+    # Empty allow_regions fails closed; malformed region denied
+    assert {:error, %{"status" => "denied"}} =
+             S3Client.execute(
+               "s3.list",
+               %{"uri" => "s3://my-lake/warehouse/"},
+               Map.put(grant, "allow_regions", [])
+             )
+
+    assert {:error, %{"status" => "denied"}} =
+             S3Client.execute(
+               "s3.list",
+               %{"uri" => "s3://my-lake/warehouse/", "region" => "evil.com/"},
+               grant
+             )
+
+    # SSRF / transport failure returns normalized map (never raw tuple crash)
+    Application.delete_env(:ox_runtime, :s3_endpoint_override)
+
+    assert {:error, %{"status" => "error", "reason" => _}} =
+             S3Client.execute(
+               "s3.head",
+               %{"uri" => "s3://my-lake/warehouse/missing.txt"},
+               Map.put(grant, "s3_endpoint", "http://169.254.169.254")
+             )
+  end
 end

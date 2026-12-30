@@ -36,7 +36,7 @@ defmodule OxRuntime.CapabilityProxy do
     agent_id = agent_meta.agent_id
     caps = Map.get(agent_meta.spec, "capabilities", %{})
     kind = Map.get(effect, "kind", "")
-    effect_id = Map.get(effect, "effect_id") || ID.generate("eff")
+    effect_id = safe_effect_id(Map.get(effect, "effect_id"))
     input = Map.get(effect, "input", %{})
 
     case kind do
@@ -301,10 +301,16 @@ defmodule OxRuntime.CapabilityProxy do
       when is_map(parent_limits) and is_map(child_limits) do
     parent_ok? =
       Enum.all?(parent_limits, fn {k, parent_val} ->
-        if is_number(parent_val) do
+        if is_number(parent_val) and parent_val > 0 do
           case Map.get(child_limits, k) do
-            child_val when is_number(child_val) -> child_val <= parent_val
-            _ -> false
+            child_val when k == "budget_usd" and is_number(child_val) ->
+              child_val > 0 and child_val <= parent_val
+
+            child_val when is_integer(child_val) ->
+              child_val > 0 and child_val <= parent_val
+
+            _ ->
+              false
           end
         else
           true
@@ -314,8 +320,12 @@ defmodule OxRuntime.CapabilityProxy do
     child_ok? =
       Enum.all?(child_limits, fn {k, child_val} ->
         case Map.get(parent_limits, k) do
-          parent_val when is_number(parent_val) and is_number(child_val) ->
-            child_val <= parent_val
+          parent_val when is_number(parent_val) and parent_val > 0 ->
+            if k == "budget_usd" do
+              is_number(child_val) and child_val > 0 and child_val <= parent_val
+            else
+              is_integer(child_val) and child_val > 0 and child_val <= parent_val
+            end
 
           _ ->
             true
@@ -329,7 +339,7 @@ defmodule OxRuntime.CapabilityProxy do
     caps = Map.get(agent_meta.spec, "capabilities", %{})
     approval_required = Map.get(caps, "approval.required_for", [])
     kind = Map.get(effect, "kind", "")
-    effect_id = Map.get(effect, "effect_id") || ID.generate("eff")
+    effect_id = safe_effect_id(Map.get(effect, "effect_id"))
     input = Map.get(effect, "input", %{})
     normalized = %{"effect_id" => effect_id, "kind" => kind, "input" => input}
 
@@ -573,30 +583,39 @@ defmodule OxRuntime.CapabilityProxy do
       true ->
         name =
           case Map.get(input, "name") do
-            n when is_binary(n) and n != "" -> n
+            n when is_binary(n) and n != "" -> String.trim(n)
             _ -> "child-of-#{agent_meta.agent_id}"
           end
 
-        version =
-          case child_ver do
-            v when is_binary(v) and v != "" -> v
-            _ -> parent_ver
-          end
+        cond do
+          not OxRuntime.Presets.valid_name?(name) ->
+            {:error, "invalid child agent name #{inspect(name)}"}
 
-        child_spec = %{
-          "name" => name,
-          "parent_agent_id" => agent_meta.agent_id,
-          "spawn_depth" => child_depth,
-          "artifact" => %{
-            "sha256" => child_sha,
-            "version" => version,
-            "abi" => "ox-step-v0"
-          },
-          "capabilities" => child_caps,
-          "limits" => child_limits
-        }
+          match?({:ok, %{status: st}} when st != "terminated", Store.get_agent_by_name(name)) ->
+            {:error, "child agent name #{inspect(name)} is already in use by an active agent"}
 
-        {:ok, {child_spec, child_init}}
+          true ->
+            version =
+              case child_ver do
+                v when is_binary(v) and v != "" -> v
+                _ -> parent_ver
+              end
+
+            child_spec = %{
+              "name" => name,
+              "parent_agent_id" => agent_meta.agent_id,
+              "spawn_depth" => child_depth,
+              "artifact" => %{
+                "sha256" => child_sha,
+                "version" => version,
+                "abi" => "ox-step-v0"
+              },
+              "capabilities" => child_caps,
+              "limits" => child_limits
+            }
+
+            {:ok, {child_spec, child_init}}
+        end
     end
   end
 
@@ -697,11 +716,12 @@ defmodule OxRuntime.CapabilityProxy do
     msg_kind = Map.get(input, "kind", "actor.message")
 
     cond do
-      not is_binary(msg_kind) or reserved_runtime_kind?(msg_kind) ->
+      not is_binary(msg_kind) or reserved_runtime_kind?(msg_kind) or
+          String.starts_with?(msg_kind, "purpose.") ->
         emit_event_fn.("capability.denied", %{
           "effect_id" => effect_id,
           "kind" => "send_message",
-          "reason" => "message kind #{inspect(msg_kind)} is reserved for the runtime"
+          "reason" => "message kind #{inspect(msg_kind)} is reserved for operators/runtime"
         })
 
       is_binary(to) and to != "" and target_allowed?(to, allow) ->
@@ -752,23 +772,42 @@ defmodule OxRuntime.CapabilityProxy do
     timer_id = if is_nil(raw_timer_id), do: ID.generate("tmr"), else: raw_timer_id
     delay_ms = Map.get(input, "delay_ms", 0)
     payload = Map.get(input, "payload", %{})
+    max_delay = TimerWheel.max_delay_ms()
 
-    if is_binary(timer_id) and timer_id != "" and is_integer(delay_ms) and delay_ms >= 0 do
-      :ok = TimerWheel.schedule(timer_id, agent_id, delay_ms, payload)
+    cond do
+      not (is_binary(timer_id) and timer_id != "" and byte_size(timer_id) <= 128) ->
+        emit_event_fn.("effect.completed", %{
+          "effect_id" => effect_id,
+          "kind" => "timer.schedule",
+          "status" => "error",
+          "reason" => "timer_id must be a non-empty string (<= 128 bytes)"
+        })
 
-      emit_event_fn.("effect.completed", %{
-        "effect_id" => effect_id,
-        "kind" => "timer.schedule",
-        "timer_id" => timer_id,
-        "delay_ms" => delay_ms
-      })
-    else
-      emit_event_fn.("effect.completed", %{
-        "effect_id" => effect_id,
-        "kind" => "timer.schedule",
-        "status" => "error",
-        "reason" => "timer_id must be a non-empty string and delay_ms a non-negative integer"
-      })
+      not (is_integer(delay_ms) and delay_ms >= 0 and delay_ms <= max_delay) ->
+        emit_event_fn.("capability.denied", %{
+          "effect_id" => effect_id,
+          "kind" => "timer.schedule",
+          "reason" => "delay_ms must be an integer between 0 and #{max_delay}"
+        })
+
+      true ->
+        case TimerWheel.schedule(timer_id, agent_id, delay_ms, payload) do
+          :ok ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => "timer.schedule",
+              "timer_id" => timer_id,
+              "delay_ms" => delay_ms
+            })
+
+          {:error, reason} ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => "timer.schedule",
+              "status" => "error",
+              "reason" => inspect(reason)
+            })
+        end
     end
   end
 
@@ -796,44 +835,51 @@ defmodule OxRuntime.CapabilityProxy do
   defp run_effect(agent_meta, caps, effect_id, "kv.put", input, emit_event_fn) do
     ns = get_in(caps, ["kv", "namespace"]) || agent_meta.agent_id
     key = Map.get(input, "key")
-    max_bytes = get_in(caps, ["kv", "max_bytes"])
 
-    if is_binary(key) and key != "" do
-      case Jason.encode(Map.get(input, "value")) do
-        {:ok, val} ->
-          if is_integer(max_bytes) and byte_size(val) > max_bytes do
-            emit_event_fn.("capability.denied", %{
-              "effect_id" => effect_id,
-              "kind" => "kv.put",
-              "key" => key,
-              "reason" => "kv value (#{byte_size(val)} bytes) exceeds max_bytes (#{max_bytes})"
-            })
-          else
-            :ok = Store.kv_put(ns, key, val)
+    max_bytes =
+      case get_in(caps, ["kv", "max_bytes"]) do
+        n when is_integer(n) and n > 0 -> n
+        _ -> 65_536
+      end
 
+    cond do
+      not (is_binary(key) and key != "" and byte_size(key) <= 256) ->
+        emit_event_fn.("effect.completed", %{
+          "effect_id" => effect_id,
+          "kind" => "kv.put",
+          "status" => "error",
+          "reason" => "missing required key \"key\" (1..256 bytes)"
+        })
+
+      true ->
+        case Jason.encode(Map.get(input, "value")) do
+          {:ok, val} ->
+            if byte_size(val) > max_bytes do
+              emit_event_fn.("capability.denied", %{
+                "effect_id" => effect_id,
+                "kind" => "kv.put",
+                "key" => key,
+                "reason" => "kv value (#{byte_size(val)} bytes) exceeds max_bytes (#{max_bytes})"
+              })
+            else
+              :ok = Store.kv_put(ns, key, val)
+
+              emit_event_fn.("effect.completed", %{
+                "effect_id" => effect_id,
+                "kind" => "kv.put",
+                "key" => key
+              })
+            end
+
+          {:error, reason} ->
             emit_event_fn.("effect.completed", %{
               "effect_id" => effect_id,
               "kind" => "kv.put",
-              "key" => key
+              "key" => key,
+              "status" => "error",
+              "reason" => "value not JSON-encodable: #{inspect(reason)}"
             })
-          end
-
-        {:error, reason} ->
-          emit_event_fn.("effect.completed", %{
-            "effect_id" => effect_id,
-            "kind" => "kv.put",
-            "key" => key,
-            "status" => "error",
-            "reason" => "value not JSON-encodable: #{inspect(reason)}"
-          })
-      end
-    else
-      emit_event_fn.("effect.completed", %{
-        "effect_id" => effect_id,
-        "kind" => "kv.put",
-        "status" => "error",
-        "reason" => "missing required key \"key\""
-      })
+        end
     end
   end
 
@@ -1011,18 +1057,35 @@ defmodule OxRuntime.CapabilityProxy do
   defp execute_memory_put(agent_id, caps, effect_id, input, emit_event_fn) do
     grant = Map.get(caps, "memory", %{})
     ns = Map.get(grant, "namespace") || agent_id
-    max_bytes = Map.get(grant, "max_bytes", 32_768)
-    max_entries = Map.get(grant, "max_entries", 500)
+
+    max_bytes =
+      case Map.get(grant, "max_bytes") do
+        n when is_integer(n) and n > 0 -> n
+        _ -> 32_768
+      end
+
+    max_entries =
+      case Map.get(grant, "max_entries") do
+        n when is_integer(n) and n > 0 -> n
+        _ -> 500
+      end
+
     key = Map.get(input, "key")
     content = Map.get(input, "content")
-    tags = Map.get(input, "tags", [])
+
+    tags =
+      input
+      |> Map.get("tags", [])
+      |> List.wrap()
+      |> Enum.filter(&(is_binary(&1) and byte_size(&1) <= 64))
+      |> Enum.take(16)
 
     cond do
-      not (is_binary(key) and String.trim(key) != "") ->
+      not (is_binary(key) and String.trim(key) != "" and byte_size(key) <= 256) ->
         memory_error(
           effect_id,
           "memory.put",
-          "missing required non-empty string \"key\"",
+          "missing required non-empty string \"key\" (<= 256 bytes)",
           emit_event_fn
         )
 
@@ -1034,7 +1097,7 @@ defmodule OxRuntime.CapabilityProxy do
           emit_event_fn
         )
 
-      is_integer(max_bytes) and byte_size(content) > max_bytes ->
+      byte_size(content) > max_bytes ->
         reason = "memory content (#{byte_size(content)} bytes) exceeds max_bytes (#{max_bytes})"
 
         emit_event_fn.("capability.denied", %{
@@ -1091,10 +1154,11 @@ defmodule OxRuntime.CapabilityProxy do
 
   defp execute_memory_search(agent_id, caps, effect_id, input, emit_event_fn) do
     ns = get_in(caps, ["memory", "namespace"]) || agent_id
-    query = Map.get(input, "query", "")
-    tag = Map.get(input, "tag")
+    raw_query = Map.get(input, "query", "")
+    query = if is_binary(raw_query), do: raw_query, else: ""
+    tag = if is_binary(Map.get(input, "tag")), do: input["tag"], else: nil
     limit = if is_integer(Map.get(input, "limit")), do: input["limit"], else: 10
-    results = Store.memory_search(ns, to_string(query), tag: tag, limit: limit)
+    results = Store.memory_search(ns, query, tag: tag, limit: limit)
 
     emit_event_fn.("effect.completed", %{
       "effect_id" => effect_id,
@@ -1183,7 +1247,7 @@ defmodule OxRuntime.CapabilityProxy do
       end
 
     events =
-      if req_kinds != [] and effective_kinds == [] do
+      if "*" not in allow_kinds and effective_kinds == [] do
         []
       else
         # Host ALWAYS binds agent_id strictly to the calling actor (no cross-agent log inspection).
@@ -1306,10 +1370,13 @@ defmodule OxRuntime.CapabilityProxy do
           :error ->
             true
 
-          {:ok, parent_val} when is_number(parent_val) ->
+          {:ok, parent_val} when is_integer(parent_val) and parent_val > 0 ->
             case Map.fetch(child_grant, key) do
-              {:ok, child_val} when is_number(child_val) -> child_val <= parent_val
-              _ -> false
+              {:ok, child_val} when is_integer(child_val) ->
+                child_val > 0 and child_val <= parent_val
+
+              _ ->
+                false
             end
 
           {:ok, _} ->
@@ -1395,12 +1462,19 @@ defmodule OxRuntime.CapabilityProxy do
   defp extract_view_uri(%{"path" => uri}) when is_binary(uri), do: uri
   defp extract_view_uri(_), do: nil
 
+  defp safe_effect_id(eid) when is_binary(eid) and byte_size(eid) > 0 and byte_size(eid) <= 128,
+    do: eid
+
+  defp safe_effect_id(_), do: ID.generate("eff")
+
   defp effective_grant(cap_key, grant, parent_agent_id \\ nil)
 
   defp effective_grant("kv", grant, parent_agent_id) do
-    case {Map.fetch(grant, "namespace"), parent_agent_id} do
-      {:error, id} when is_binary(id) and id != "" -> Map.put(grant, "namespace", id)
-      _ -> grant
+    base = Map.merge(%{"max_bytes" => 65_536}, grant)
+
+    case {Map.fetch(base, "namespace"), parent_agent_id} do
+      {:error, id} when is_binary(id) and id != "" -> Map.put(base, "namespace", id)
+      _ -> base
     end
   end
 
@@ -1567,11 +1641,18 @@ defmodule OxRuntime.CapabilityProxy do
   end
 
   defp allowlist_subset?("allow_methods", parent_list, child_list) do
-    parent_norm = Enum.map(parent_list, &String.upcase(to_string(&1)))
+    parent_norm =
+      parent_list
+      |> Enum.filter(&is_binary/1)
+      |> Enum.map(&String.upcase/1)
 
-    Enum.all?(child_list, fn method ->
-      m = String.upcase(to_string(method))
-      "*" in parent_norm or m in parent_norm
+    Enum.all?(child_list, fn
+      method when is_binary(method) ->
+        m = String.upcase(method)
+        "*" in parent_norm or m in parent_norm
+
+      _ ->
+        false
     end)
   end
 
@@ -1630,7 +1711,9 @@ defmodule OxRuntime.CapabilityProxy do
 
   defp allowlist_subset?("providers", parent_list, child_list) do
     parent_norm =
-      Enum.map(parent_list, &(&1 |> to_string() |> String.trim() |> String.downcase()))
+      parent_list
+      |> Enum.filter(&is_binary/1)
+      |> Enum.map(&(&1 |> String.trim() |> String.downcase()))
 
     Enum.all?(child_list, fn
       child_item when is_binary(child_item) ->

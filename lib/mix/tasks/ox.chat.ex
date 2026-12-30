@@ -32,7 +32,7 @@ defmodule Mix.Tasks.Ox.Chat do
 
   @impl true
   def run(args) do
-    {opts, positional, _} =
+    {opts, positional, invalid} =
       OptionParser.parse(args,
         strict: [
           socket: :string,
@@ -42,6 +42,14 @@ defmodule Mix.Tasks.Ox.Chat do
           from: :string
         ]
       )
+
+    if invalid != [] do
+      Mix.raise("ox.chat invalid options: #{inspect(invalid)}")
+    end
+
+    if is_integer(opts[:since]) and opts[:since] < 0 do
+      Mix.raise("ox.chat --since must be >= 0")
+    end
 
     target =
       case positional do

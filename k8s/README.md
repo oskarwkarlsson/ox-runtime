@@ -13,7 +13,7 @@ Effective Agent Permissions  =  Pod IAM Role  ∩  AgentSpec.capabilities
 - Host-side `HttpClient` enforces `allow_hosts`, `allow_methods`, `allow_path_prefixes`, HTTPS-only, `autoredirect: false`, and an SSRF blocklist covering `169.254.0.0/16` (IMDS/Pod Identity), loopback, and RFC1918 ranges.
 - Host-side `AwsClient` signs requests with SigV4 using the pod's IAM role (`OxRuntime.Aws.Credentials`), gated by `allow_services`, `allow_regions`, `allow_methods`, and `allow_path_prefixes`. Credentials never enter WASM memory or return to guests.
 - Host-side `S3Client` (`s3.list`, `s3.head`, `s3.get`, opt-in approval-gated `s3.put`) provides ergonomic, prefix-scoped JSON object browsing/reading/writing backed by the pod's IAM role (`allow_prefixes` for read, separate `allow_write_prefixes` for write, XXE-immune XML parsing, UTF-8 text guard hinting `duckdb_query` for Parquet).
-- Host-side `DuckDB` (`duckdb.query`) runs read-only analytical SQL against allowlisted Hive-partitioned S3 Parquet prefixes and named views inside an isolated, short-lived DuckDB OS process (`Port`) with `disabled_filesystems = 'LocalFileSystem'`, pre-bundled `httpfs`/`parquet`/`json` extensions (`/app/priv/duckdb_extensions`), host-injected short-lived Pod IAM STS `CREATE TEMPORARY SECRET` (passed via `0600` temp init file, never in argv/env), `lock_configuration = true`, and strict memory/thread/row/timeout ceilings.
+- Host-side `DuckDB` (`duckdb.query`) runs read-only analytical SQL against allowlisted Hive-partitioned S3 Parquet prefixes and named views inside an isolated, short-lived DuckDB OS process (`Port`, pod-wide concurrency capped) with `disabled_filesystems = 'LocalFileSystem,HTTPFileSystem,HuggingFaceFileSystem'`, blocked CLI shell/dynamic-SQL functions, pre-bundled `httpfs`/`parquet`/`json` extensions (`/app/priv/duckdb_extensions`, root-owned read-only), prefix-scoped host-injected short-lived Pod IAM STS `CREATE TEMPORARY SECRET` (passed via `0600` temp init file, never in argv/env, reliably cleaned up with `SIGKILL` on timeout/caller-exit), `lock_configuration = true`, and strict memory (`<= 1024MB`)/thread/row/timeout ceilings.
 - Host-side 3-layer memory (`memory.*` backed by SQLite FTS5, `kv.list`, and self-only `history.search` bound strictly to the calling `agent_id`) plus durable `timer.schedule` wakeups let long-lived agents persist discovered S3 schemas, search past runs, and wake up proactively across hibernation and restarts.
 - LLM API keys (`OPENAI_API_KEY`, `LITELLM_API_KEY`, `ANTHROPIC_API_KEY`) and proxy URLs (`LITELLM_BASE_URL`) live strictly in the host environment—guests only reference logical provider names (`"litellm"`, `"openai"`, `"anthropic"`) and model aliases.
 
@@ -55,11 +55,12 @@ kubectl rollout status deployment/ox-runtime
 
 ## Read-Only Root Filesystem (`RELEASE_*` Env Vars)
 
-The container runs as non-root (`1000:1000`) with `readOnlyRootFilesystem: true` and an `emptyDir` mounted at `/tmp`. Both `Dockerfile` and `k8s/deployment.yaml` configure:
+The container runs as non-root (`1000:1000`) with `readOnlyRootFilesystem: true`, root-owned (`0:0`) read-only binaries/extensions under `/app`, and a `1Gi` `emptyDir` mounted at `/tmp`. Both `Dockerfile` and `k8s/deployment.yaml` configure:
 
 - `RELEASE_TMP=/tmp` — Mix release runtime config (`config/runtime.exs`) evaluates into `/tmp` instead of `/app/tmp`.
 - `RELEASE_DISTRIBUTION=none` — disables Erlang distribution so startup never attempts to write `.erlang.cookie` or bind EPMD.
 - `HOME=/tmp` — ensures any tool or library resolving `$HOME` uses a writable directory.
+- `ERL_CRASH_DUMP=/dev/null` — prevents Erlang crash dumps from writing sensitive memory snapshots to `/tmp` or `/app`.
 
 If you need `ox_runtime remote` (distributed Erlang), switch `RELEASE_DISTRIBUTION` to `sname` and provide `RELEASE_COOKIE` via a Kubernetes Secret.
 

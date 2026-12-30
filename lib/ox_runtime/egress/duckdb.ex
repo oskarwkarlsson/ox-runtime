@@ -4,24 +4,27 @@ defmodule OxRuntime.Egress.DuckDB do
   Parquet (and CSV/JSON) datasets on S3 using the Kubernetes Pod IAM role.
 
   Security boundaries (defense in depth):
-  1. **Crash/OOM isolation:** Runs in a short-lived, bounded OS process via an
-     Erlang `Port` with a sanitized environment (never leaks host LLM/API tokens
-     and cannot crash the BEAM VM).
-  2. **Strict read-only SQL validation:** Strips comments, rejects multi-statement
-     SQL, dot-commands (`.shell`, `.read`, etc.), DDL/DML/admin statements
-     (`ATTACH`, `COPY`, `SET`, `PRAGMA`, `INSTALL`, `LOAD`, `CALL`, etc.), and
-     secret/config introspection functions (`duckdb_secrets`, `current_setting`, etc.).
-  3. **S3 prefix allowlist & named views:** Every `s3://` URI (both in configured
-     views and ad-hoc queries) must match `allow_prefixes` with strict bucket/path
-     boundaries; `http://`, `https://`, `file://`, and path traversal (`..`) are
-     blocked.
-  4. **Engine lockdown:** Bootstrap SQL (passed via a `0600` temp `-init` file,
-     never in CLI args) injects short-lived Pod IAM credentials via
-     `CREATE TEMPORARY SECRET`, disables extension auto-install/load, sets
-     `memory_limit` + `threads` + `temp_directory`, executes
-     `SET disabled_filesystems = 'LocalFileSystem'` (in production), and locks
-     configuration via `SET lock_configuration = true` before running agent SQL
-     via `-c`.
+  1. **Crash/OOM/cancellation isolation:** Runs in a short-lived, bounded OS
+     process owned by a monitored worker process (pod-wide concurrency capped).
+     Even if the calling BEAM Task is killed mid-query (`/steer`, `stop`,
+     `hibernate`), the monitor catches `:DOWN`, `SIGKILL`s the DuckDB OS PID
+     before closing the port, and deletes the ephemeral `0700` temp directory
+     containing `boot.sql` and spill files.
+  2. **Strict read-only SQL validation:** Rejects bare `\\r`, `E'...'` escape
+     strings, dollar-quoted strings (including Unicode tags), multi-statement
+     SQL, CLI dot-commands, DDL/DML/admin statements, shell/file/introspection
+     functions (`edit`, `readfile`, `writefile`, `query`, `json_execute_serialized_sql`,
+     `duckdb_*`, `pragma_*`, `shell_*`, `getenv`, `current_setting`), and dynamic
+     table-function URI expressions.
+  3. **S3 prefix allowlist & scoped temporary secrets:** Every `s3://` URI must
+     match `allow_prefixes` with strict bucket/directory boundaries; temporary
+     S3 secrets are scoped strictly per allowlisted prefix (`SCOPE 's3://...'`).
+  4. **Engine lockdown:** Bootstrap SQL (in a `0600` temp `-init` file, never in
+     CLI args) disables extension autoload/install, sets `memory_limit`, `threads`,
+     and `temp_directory`, executes
+     `SET disabled_filesystems = 'LocalFileSystem,HTTPFileSystem,HuggingFaceFileSystem'`
+     (in production), and locks configuration via `SET lock_configuration = true`
+     before running agent SQL via `-c`.
   """
 
   alias OxRuntime.Aws.Credentials
@@ -33,8 +36,10 @@ defmodule OxRuntime.Egress.DuckDB do
   @default_max_timeout_ms 30_000
   @default_max_sql_bytes 32_768
   @default_max_temp_mb 128
+  @default_max_concurrent 4
 
-  @allowed_first_keywords ~w(select with describe desc show summarize explain values)
+  # Note: EXPLAIN is excluded because DuckDB CLI emits ASCII diagrams even under -json.
+  @allowed_first_keywords ~w(select with describe desc show summarize values)
   @wrappable_first_keywords ~w(select with values)
 
   @blocked_keywords MapSet.new(~w(
@@ -45,13 +50,25 @@ defmodule OxRuntime.Egress.DuckDB do
   ))
 
   @blocked_functions MapSet.new(~w(
-    duckdb_secrets which_secret duckdb_settings current_setting getenv
-    pragma_database_list pragma_storage_info pragma_user_agent
+    edit readfile writefile lsmode getvariable getenv
+    query query_table json_execute_serialized_sql json_serialize_sql json_deserialize_sql
+    which_secret current_setting pg_settings
     sqlite_scan sqlite_attach postgres_scan postgres_attach mysql_scan
-    read_text read_blob
+    read_text read_blob sniff_csv
+  ))
+
+  @blocked_function_prefixes ~w(duckdb_ pragma_ shell_)
+
+  @file_scan_functions MapSet.new(~w(
+    read_parquet parquet_scan parquet_metadata parquet_schema parquet_file_metadata parquet_kv_metadata
+    read_csv read_csv_auto
+    read_json read_json_auto read_json_objects read_json_objects_auto
+    read_ndjson read_ndjson_auto read_ndjson_objects
+    glob iceberg_scan delta_scan
   ))
 
   @view_name_regex ~r/\A[a-zA-Z_][a-zA-Z0-9_]{0,63}\z/
+  @region_regex ~r/\A[a-z]{2}(?:-[a-z]+)+-\d+\z/
 
   @doc """
   Executes a read-only analytical SQL query against allowlisted S3 Hive-partitioned
@@ -82,7 +99,8 @@ defmodule OxRuntime.Egress.DuckDB do
          {:ok, %{sql: clean_sql, first_kw: first_kw, uses_s3?: sql_uses_s3?}} <-
            validate_sql(raw_sql, max_sql_bytes, normalized_prefixes, local_opts),
          needs_s3? <- sql_uses_s3? or Enum.any?(validated_views, & &1.is_s3?),
-         {:ok, s3_config} <- maybe_resolve_s3_config(needs_s3?, requested_region, grant) do
+         {:ok, s3_config} <-
+           maybe_resolve_s3_config(needs_s3?, requested_region, grant, normalized_prefixes) do
       exec_sql = wrap_query_if_needed(clean_sql, first_kw, max_rows)
 
       run_sandboxed_duckdb(bin, exec_sql, %{
@@ -183,7 +201,7 @@ defmodule OxRuntime.Egress.DuckDB do
 
   @doc """
   Validates SQL for read-only safety, single-statement execution, zero dot-commands,
-  and strict URI allowlist compliance.
+  no lexer-desync constructs, and strict URI allowlist compliance.
   """
   @spec validate_sql(term(), pos_integer(), [String.t()], map()) ::
           {:ok, %{sql: String.t(), first_kw: String.t(), uses_s3?: boolean()}}
@@ -196,32 +214,38 @@ defmodule OxRuntime.Egress.DuckDB do
       )
 
   def validate_sql(raw_sql, max_sql_bytes, allow_prefixes, local_opts) when is_binary(raw_sql) do
+    # Normalize CRLF -> LF, then reject any remaining bare CR (prevents -- comment lexer desync).
+    normalized_sql = String.replace(raw_sql, "\r\n", "\n")
+
     cond do
-      byte_size(raw_sql) == 0 ->
+      byte_size(normalized_sql) == 0 ->
         {:error, {:denied, "sql must be a non-empty string"}}
 
-      byte_size(raw_sql) > max_sql_bytes ->
+      byte_size(normalized_sql) > max_sql_bytes ->
         {:error, {:denied, "sql exceeds max_sql_bytes (#{max_sql_bytes})"}}
 
-      String.contains?(raw_sql, "\0") ->
+      String.contains?(normalized_sql, "\0") ->
         {:error, {:denied, "sql contains null byte"}}
 
-      has_dot_command_line?(raw_sql) ->
+      String.contains?(normalized_sql, "\r") ->
+        {:error, {:denied, "bare carriage-return characters are not permitted in SQL"}}
+
+      has_dot_command_line?(normalized_sql) ->
         {:error, {:denied, "DuckDB CLI dot-commands are forbidden"}}
 
       true ->
-        with {:ok, segments} <- scan_sql(raw_sql),
-             :ok <- check_single_statement(segments),
-             {:ok, first_kw, code_words} <- extract_and_check_keywords(segments),
+        with {:ok, segments} <- scan_sql(normalized_sql),
+             {:ok, stripped_segments} <- check_and_strip_single_statement(segments),
+             {:ok, first_kw} <- extract_and_check_keywords(stripped_segments),
              {:ok, uses_s3?} <-
-               validate_uris_in_segments(segments, code_words, allow_prefixes, local_opts) do
-          clean_sql =
-            raw_sql
-            |> String.trim()
-            |> String.trim_trailing(";")
-            |> String.trim()
+               validate_uris_in_segments(stripped_segments, allow_prefixes, local_opts) do
+          clean_sql = reconstruct_sql(stripped_segments)
 
-          {:ok, %{sql: clean_sql, first_kw: first_kw, uses_s3?: uses_s3?}}
+          if has_dot_command_line?(clean_sql) do
+            {:error, {:denied, "DuckDB CLI dot-commands are forbidden"}}
+          else
+            {:ok, %{sql: clean_sql, first_kw: first_kw, uses_s3?: uses_s3?}}
+          end
         end
     end
   end
@@ -232,7 +256,7 @@ defmodule OxRuntime.Egress.DuckDB do
 
   defp has_dot_command_line?(sql) do
     sql
-    |> String.split(["\r\n", "\n", "\r"])
+    |> String.split("\n")
     |> Enum.any?(fn line -> String.starts_with?(String.trim_leading(line), ".") end)
   end
 
@@ -242,7 +266,7 @@ defmodule OxRuntime.Egress.DuckDB do
     {:ok, Enum.reverse(flush_code(code_acc, segs))}
   end
 
-  # Line comment -- ...
+  # Line comment -- ... (ends at \n or \r)
   defp do_scan(<<"--", rest::binary>>, code_acc, segs) do
     after_comment = drop_until_newline(rest)
     do_scan(after_comment, [?\s | code_acc], segs)
@@ -256,13 +280,19 @@ defmodule OxRuntime.Egress.DuckDB do
     end
   end
 
-  # Single-quoted string literal '...'
+  # Single-quoted string literal '...' (block Postgres/DuckDB E'...' / e'...' escape strings)
   defp do_scan(<<"'", rest::binary>>, code_acc, segs) do
-    segs = flush_code(code_acc, segs)
+    code_before = code_acc |> Enum.reverse() |> IO.iodata_to_binary()
 
-    case read_single_quoted(rest, []) do
-      {:ok, str, tail} -> do_scan(tail, [], [{:string, str} | segs])
-      :error -> {:error, {:denied, "unterminated SQL string literal"}}
+    if Regex.match?(~r/(?:\A|[^a-zA-Z0-9_])[eE]\z/, code_before) do
+      {:error, {:denied, "escape string literals (E'...') are not permitted"}}
+    else
+      segs = flush_code(code_acc, segs)
+
+      case read_single_quoted(rest, []) do
+        {:ok, str, tail} -> do_scan(tail, [], [{:string, str} | segs])
+        :error -> {:error, {:denied, "unterminated SQL string literal"}}
+      end
     end
   end
 
@@ -276,9 +306,9 @@ defmodule OxRuntime.Egress.DuckDB do
     end
   end
 
-  # Dollar-quoted strings ($tag$...$tag$) are blocked to keep string scanning unambiguous.
+  # Block ALL dollar-quoted strings ($$...$$, $tag$...$tag$, including Unicode tags like $é$...$é$)
   defp do_scan(<<"$", rest::binary>>, code_acc, segs) do
-    if Regex.match?(~r/\A[a-zA-Z_0-9]*\$/, rest) do
+    if Regex.match?(~r/\A[^\s'"();,]*\$/u, rest) do
       {:error, {:denied, "dollar-quoted SQL strings are not permitted"}}
     else
       do_scan(rest, [?$ | code_acc], segs)
@@ -298,7 +328,7 @@ defmodule OxRuntime.Egress.DuckDB do
 
   defp drop_until_newline(<<>>), do: <<>>
   defp drop_until_newline(<<"\n", rest::binary>>), do: rest
-  defp drop_until_newline(<<"\r\n", rest::binary>>), do: rest
+  defp drop_until_newline(<<"\r", rest::binary>>), do: rest
   defp drop_until_newline(<<_::utf8, rest::binary>>), do: drop_until_newline(rest)
 
   defp drop_block_comment(<<>>, _depth), do: :error
@@ -329,14 +359,14 @@ defmodule OxRuntime.Egress.DuckDB do
     read_double_quoted(rest, [<<ch::utf8>> | acc])
   end
 
-  defp check_single_statement(segments) do
-    # Only a single trailing semicolon (with optional trailing whitespace) is allowed.
+  defp check_and_strip_single_statement(segments) do
+    # Only a single trailing semicolon (with optional trailing whitespace/comments) is allowed.
     trimmed_rev =
       segments
       |> Enum.reverse()
       |> drop_trailing_blank_code()
 
-    stripped =
+    stripped_rev =
       case trimmed_rev do
         [{:code, txt} | rest] ->
           trimmed = String.trim_trailing(txt)
@@ -352,7 +382,7 @@ defmodule OxRuntime.Egress.DuckDB do
       end
 
     has_semicolon? =
-      Enum.any?(stripped, fn
+      Enum.any?(stripped_rev, fn
         {:code, txt} -> String.contains?(txt, ";")
         _ -> false
       end)
@@ -360,7 +390,7 @@ defmodule OxRuntime.Egress.DuckDB do
     if has_semicolon? do
       {:error, {:denied, "multi-statement SQL (semicolons) is not permitted"}}
     else
-      :ok
+      {:ok, Enum.reverse(stripped_rev)}
     end
   end
 
@@ -369,6 +399,16 @@ defmodule OxRuntime.Egress.DuckDB do
   end
 
   defp drop_trailing_blank_code(other), do: other
+
+  defp reconstruct_sql(segments) do
+    segments
+    |> Enum.map_join("", fn
+      {:code, txt} -> txt
+      {:string, str} -> "'" <> String.replace(str, "'", "''") <> "'"
+      {:ident, ident} -> "\"" <> String.replace(ident, "\"", "\"\"") <> "\""
+    end)
+    |> String.trim()
+  end
 
   defp extract_and_check_keywords(segments) do
     words =
@@ -392,6 +432,7 @@ defmodule OxRuntime.Egress.DuckDB do
       end)
 
     first_kw = List.first(words)
+    all_symbols = words ++ ident_words
 
     cond do
       is_nil(first_kw) ->
@@ -405,97 +446,269 @@ defmodule OxRuntime.Egress.DuckDB do
       blocked = Enum.find(words, &MapSet.member?(@blocked_keywords, &1)) ->
         {:error, {:denied, "SQL keyword '#{blocked}' is forbidden in read-only duckdb.query"}}
 
-      blocked_fn = Enum.find(words ++ ident_words, &MapSet.member?(@blocked_functions, &1)) ->
+      blocked_fn = Enum.find(all_symbols, &blocked_function_name?/1) ->
         {:error, {:denied, "DuckDB function '#{blocked_fn}' is forbidden"}}
 
       true ->
-        {:ok, first_kw, MapSet.new(words)}
+        {:ok, first_kw}
     end
   end
 
-  defp validate_uris_in_segments(segments, _code_words, allow_prefixes, local_opts) do
-    strings =
-      for {:string, s} <- segments do
-        s
-      end
+  defp blocked_function_name?(name) do
+    MapSet.member?(@blocked_functions, name) or
+      Enum.any?(@blocked_function_prefixes, &String.starts_with?(name, &1))
+  end
 
-    # Locate string literals passed to file-scan functions (single or list args)
-    # or DuckDB's shorthand `FROM 'path'` / `JOIN 'path'`.
-    scan_arg_strings = extract_scan_arg_strings(segments)
+  defp validate_uris_in_segments(segments, allow_prefixes, local_opts) do
+    with :ok <- reject_unsafe_quoted_identifiers(segments),
+         {:ok, scan_arg_strings} <- extract_and_verify_scan_args(segments) do
+      strings = for {:string, s} <- segments, do: s
 
-    Enum.reduce_while(strings, {:ok, false}, fn str, {:ok, uses_s3?} ->
-      cond do
-        String.contains?(str, "://") ->
-          if allowed_s3_uri?(str, allow_prefixes) do
-            {:cont, {:ok, true}}
-          else
-            {:halt,
-             {:error, {:denied, "URI #{inspect(str)} is not in duckdb.query allow_prefixes"}}}
-          end
+      Enum.reduce_while(strings, {:ok, false}, fn str, {:ok, uses_s3?} ->
+        cond do
+          String.contains?(str, "://") ->
+            if allowed_s3_uri?(str, allow_prefixes) do
+              {:cont, {:ok, true}}
+            else
+              {:halt,
+               {:error, {:denied, "URI #{inspect(str)} is not in duckdb.query allow_prefixes"}}}
+            end
 
-        str in scan_arg_strings ->
-          if local_opts.enabled? and allowed_local_path?(str, local_opts.prefixes) do
+          str in scan_arg_strings ->
+            if local_opts.enabled? and allowed_local_path?(str, local_opts.prefixes) do
+              {:cont, {:ok, uses_s3?}}
+            else
+              {:halt,
+               {:error,
+                {:denied, "file scan path #{inspect(str)} must be an allowlisted s3:// URI"}}}
+            end
+
+          true ->
             {:cont, {:ok, uses_s3?}}
-          else
+        end
+      end)
+    end
+  end
+
+  # Prevents double-quoted DuckDB replacement scans like `SELECT * FROM "s3://other/a.parquet"`
+  # or `SELECT * FROM "/etc/hosts"`.
+  defp reject_unsafe_quoted_identifiers(segments) do
+    Enum.reduce_while(segments, :ok, fn
+      {:ident, id}, :ok ->
+        cond do
+          String.contains?(id, ["://", "..", "\\", "\0"]) or
+              String.starts_with?(id, ["/", "~"]) ->
             {:halt,
              {:error,
-              {:denied, "file scan path #{inspect(str)} must be an allowlisted s3:// URI"}}}
-          end
+              {:denied,
+               "quoted identifier #{inspect(id)} looks like a URI or filesystem path and is forbidden"}}}
 
-        true ->
-          {:cont, {:ok, uses_s3?}}
-      end
+          true ->
+            {:cont, :ok}
+        end
+
+      _other, :ok ->
+        {:cont, :ok}
     end)
   end
 
-  defp extract_scan_arg_strings(segments) do
-    # Walk segments tracking whether we are immediately after FROM/JOIN or inside
-    # the first argument (single string or [list of strings]) of a file-scan function.
-    do_extract_scan_args(segments, :idle, [])
+  # Verifies every call to a file-scan table function (unquoted or double-quoted)
+  # uses ONLY static single-quoted string literal(s) as its path argument (no concat,
+  # ||, named params, nested parens, or dynamic expressions), and collects all path
+  # strings passed to file-scan functions or FROM/JOIN shorthands (including comma-joins).
+  defp extract_and_verify_scan_args(segments) do
+    do_scan_args(segments, :idle, [])
   end
 
-  defp do_extract_scan_args([], _mode, acc), do: acc
+  defp do_scan_args([], :idle, acc), do: {:ok, acc}
+  defp do_scan_args([], :after_from, acc), do: {:ok, acc}
 
-  defp do_extract_scan_args([{:code, code_txt} | rest], :idle, acc) do
+  defp do_scan_args([], _mode, _acc) do
+    {:error, {:denied, "file-scan function must receive a static string literal path"}}
+  end
+
+  # Check quoted file-scan function name: "read_csv"(...) (even immediately after FROM/JOIN)
+  defp do_scan_args([{:ident, fn_name}, {:code, code_txt} | rest], mode, acc)
+       when mode in [:idle, :after_from, :expect_from_string] do
+    if MapSet.member?(@file_scan_functions, String.downcase(fn_name)) and
+         Regex.match?(~r/\A\s*\(/, code_txt) do
+      after_paren = Regex.replace(~r/\A\s*\(\s*/, code_txt, "")
+      consume_scan_fn_first_arg(after_paren, rest, acc)
+    else
+      if mode == :expect_from_string and not Regex.match?(@view_name_regex, fn_name) do
+        {:error,
+         {:denied,
+          "quoted identifier #{inspect(fn_name)} is not allowed in table-scan position; use an allowlisted s3:// URI"}}
+      else
+        next_mode = if mode == :expect_from_string, do: :after_from, else: mode
+        do_scan_args([{:code, code_txt} | rest], next_mode, acc)
+      end
+    end
+  end
+
+  defp do_scan_args([{:code, code_txt} | rest], mode, acc) when mode in [:idle, :after_from] do
+    # Scan for any file-scan function invocation in this code segment
+    case find_file_scan_call(code_txt) do
+      {:found, after_open_paren} ->
+        consume_scan_fn_first_arg(after_open_paren, rest, acc)
+
+      :none ->
+        next_mode = next_clause_mode(code_txt, mode)
+        do_scan_args(rest, next_mode, acc)
+    end
+  end
+
+  defp do_scan_args([{:string, str} | rest], :expect_from_string, acc) do
+    do_scan_args(rest, :after_from, [str | acc])
+  end
+
+  # In table/scan position (FROM/JOIN/DESCRIBE/SUMMARIZE/SHOW/comma-join), only safe
+  # identifier names (matching @view_name_regex) are permitted as double-quoted identifiers
+  # so quoted relative filenames like `"secret.csv"` cannot trigger replacement scans.
+  defp do_scan_args([{:ident, id} | rest], :expect_from_string, acc) do
+    if Regex.match?(@view_name_regex, id) do
+      do_scan_args(rest, :after_from, acc)
+    else
+      {:error,
+       {:denied,
+        "quoted identifier #{inspect(id)} is not allowed in table-scan position; use an allowlisted s3:// URI"}}
+    end
+  end
+
+  defp do_scan_args([other | rest], :expect_from_string, acc) do
+    do_scan_args([other | rest], :after_from, acc)
+  end
+
+  defp do_scan_args([_other | rest], mode, acc) do
+    do_scan_args(rest, mode, acc)
+  end
+
+  # Determines clause state after a `:code` segment using top-level (non-parenthesized)
+  # keywords in order so `SELECT * FROM tbl, '...'` and `SELECT * FROM'/path'` both enter
+  # `:expect_from_string` reliably, while `ORDER BY col DESC` stays `:idle`.
+  defp next_clause_mode(code_txt, current_mode) do
+    top_level = strip_balanced_parens(code_txt)
+
     cond do
-      Regex.match?(
-        ~r/(?:read_parquet|parquet_scan|parquet_metadata|parquet_schema|parquet_file_metadata|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_ndjson_auto|glob|iceberg_scan|delta_scan)\s*\(\s*\[\s*\z/i,
-        code_txt
-      ) ->
-        do_extract_scan_args(rest, :in_list, acc)
+      Regex.match?(~r/\A\s*(?:describe|desc|summarize|show)\s*\z/i, top_level) ->
+        :expect_from_string
 
-      Regex.match?(
-        ~r/(?:read_parquet|parquet_scan|parquet_metadata|parquet_schema|parquet_file_metadata|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_ndjson_auto|glob|iceberg_scan|delta_scan)\s*\(\s*\z/i,
-        code_txt
-      ) ->
-        do_extract_scan_args(rest, :next_single, acc)
-
-      Regex.match?(~r/(?:\bfrom|\bjoin)\s+\z/i, code_txt) ->
-        do_extract_scan_args(rest, :next_single, acc)
+      Regex.match?(~r/(?:\bfrom|\bjoin)\s*\z/i, top_level) ->
+        :expect_from_string
 
       true ->
-        do_extract_scan_args(rest, :idle, acc)
+        clause_mode =
+          ~r/\b(from|join|where|group|order|having|limit|union|intersect|except|select)\b/i
+          |> Regex.scan(top_level)
+          |> Enum.reduce(current_mode, fn [_, kw], _acc ->
+            if String.downcase(kw) in ~w(from join) do
+              :after_from
+            else
+              :idle
+            end
+          end)
+
+        if clause_mode == :after_from and Regex.match?(~r/,\s*\z/, top_level) do
+          :expect_from_string
+        else
+          clause_mode
+        end
     end
   end
 
-  defp do_extract_scan_args([{:string, str} | rest], :next_single, acc) do
-    do_extract_scan_args(rest, :idle, [str | acc])
+  defp strip_balanced_parens(str) do
+    do_strip_parens(str, 0, [])
   end
 
-  defp do_extract_scan_args([{:string, str} | rest], :in_list, acc) do
-    do_extract_scan_args(rest, :in_list, [str | acc])
-  end
+  defp do_strip_parens(<<>>, _depth, acc), do: IO.iodata_to_binary(Enum.reverse(acc))
 
-  defp do_extract_scan_args([{:code, code_txt} | rest], :in_list, acc) do
-    if String.contains?(code_txt, "]") do
-      do_extract_scan_args([{:code, code_txt} | rest], :idle, acc)
-    else
-      do_extract_scan_args(rest, :in_list, acc)
+  defp do_strip_parens(<<"(", rest::binary>>, depth, acc),
+    do: do_strip_parens(rest, depth + 1, [" " | acc])
+
+  defp do_strip_parens(<<")", rest::binary>>, depth, acc) when depth > 0,
+    do: do_strip_parens(rest, depth - 1, [" " | acc])
+
+  defp do_strip_parens(<<")", rest::binary>>, 0, acc), do: do_strip_parens(rest, 0, [")" | acc])
+  defp do_strip_parens(<<ch, rest::binary>>, 0, acc), do: do_strip_parens(rest, 0, [<<ch>> | acc])
+  defp do_strip_parens(<<_ch, rest::binary>>, depth, acc), do: do_strip_parens(rest, depth, acc)
+
+  defp find_file_scan_call(code_txt) do
+    case Regex.run(~r/\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/, code_txt, return: :index) do
+      [{full_start, full_len}, {name_start, name_len}] ->
+        fn_name = binary_part(code_txt, name_start, name_len) |> String.downcase()
+
+        tail =
+          binary_part(
+            code_txt,
+            full_start + full_len,
+            byte_size(code_txt) - (full_start + full_len)
+          )
+
+        if MapSet.member?(@file_scan_functions, fn_name) do
+          {:found, tail}
+        else
+          find_file_scan_call(tail)
+        end
+
+      _ ->
+        :none
     end
   end
 
-  defp do_extract_scan_args([_other | rest], _mode, acc) do
-    do_extract_scan_args(rest, :idle, acc)
+  # Immediately after `read_parquet(`: allow ONLY `'literal'` or `['lit1', 'lit2']`
+  # followed by `,` or `)` (rejecting `||`, `concat(...)`, `((...))`, `filename := ...`, etc.).
+  defp consume_scan_fn_first_arg(after_paren, rest, acc) do
+    trimmed = String.trim_leading(after_paren)
+
+    cond do
+      trimmed == "" ->
+        case rest do
+          [{:string, str}, {:code, next_code} | tail] ->
+            if Regex.match?(~r/\A\s*(?:,|\))/, next_code) do
+              do_scan_args([{:code, next_code} | tail], :after_from, [str | acc])
+            else
+              {:error,
+               {:denied, "dynamic expressions inside file-scan function arguments are forbidden"}}
+            end
+
+          _ ->
+            {:error,
+             {:denied, "file-scan function must receive a static string literal or literal list"}}
+        end
+
+      String.starts_with?(trimmed, "[") and String.trim(String.trim_leading(trimmed, "[")) == "" ->
+        consume_scan_string_list(rest, acc)
+
+      true ->
+        {:error,
+         {:denied,
+          "dynamic expressions or named path parameters inside file-scan functions are forbidden"}}
+    end
+  end
+
+  defp consume_scan_string_list([{:string, str}, {:code, code_txt} | rest], acc) do
+    trimmed = String.trim_leading(code_txt)
+
+    cond do
+      String.starts_with?(trimmed, ",") and String.trim(String.trim_leading(trimmed, ",")) == "" ->
+        consume_scan_string_list(rest, [str | acc])
+
+      String.starts_with?(trimmed, "]") ->
+        after_bracket = String.trim_leading(String.trim_leading(trimmed, "]"))
+
+        if Regex.match?(~r/\A(?:,|\))/, after_bracket) do
+          do_scan_args([{:code, after_bracket} | rest], :after_from, [str | acc])
+        else
+          {:error, {:denied, "dynamic expressions after file-scan literal list are forbidden"}}
+        end
+
+      true ->
+        {:error, {:denied, "file-scan list argument may only contain static string literals"}}
+    end
+  end
+
+  defp consume_scan_string_list(_other, _acc) do
+    {:error, {:denied, "file-scan list argument may only contain static string literals"}}
   end
 
   defp allowed_local_path?(path, prefixes) when is_binary(path) and is_list(prefixes) do
@@ -520,7 +733,7 @@ defmodule OxRuntime.Egress.DuckDB do
 
   # -- Views & S3 config --
 
-  defp validate_allow_prefixes(grant, local_opts) do
+  defp validate_allow_prefixes(grant, _local_opts) do
     prefixes =
       grant
       |> Map.get("allow_prefixes", [])
@@ -531,17 +744,10 @@ defmodule OxRuntime.Egress.DuckDB do
 
     bad = Enum.find(prefixes, fn p -> match?({:error, _}, parse_s3_uri(p)) end)
 
-    cond do
-      bad != nil ->
-        {:error, {:denied, "invalid s3 allow_prefix: #{inspect(bad)}"}}
-
-      prefixes == [] and not local_opts.enabled? and Map.get(grant, "views", %{}) == %{} ->
-        # Pure computation SQL (e.g. SELECT 1) or views-only still allowed if no S3 URI is used,
-        # while any s3:// URI will fail allowed_s3_uri?([], ...).
-        {:ok, []}
-
-      true ->
-        {:ok, prefixes}
+    if bad != nil do
+      {:error, {:denied, "invalid s3 allow_prefix: #{inspect(bad)}"}}
+    else
+      {:ok, prefixes}
     end
   end
 
@@ -591,47 +797,97 @@ defmodule OxRuntime.Egress.DuckDB do
   defp validate_views(_, _, _),
     do: {:error, {:denied, "duckdb.query views must be a JSON object"}}
 
-  defp maybe_resolve_s3_config(false, _req_region, _grant), do: {:ok, nil}
+  defp maybe_resolve_s3_config(false, nil, _grant, _prefixes), do: {:ok, nil}
+  defp maybe_resolve_s3_config(false, "", _grant, _prefixes), do: {:ok, nil}
 
-  defp maybe_resolve_s3_config(true, req_region, grant) do
+  defp maybe_resolve_s3_config(false, req_region, grant, _prefixes) do
+    case validate_region_against_grant(req_region, grant) do
+      {:ok, _region} -> {:ok, nil}
+      err -> err
+    end
+  end
+
+  defp maybe_resolve_s3_config(true, req_region, grant, allow_prefixes) do
+    with {:ok, region} <- validate_region_against_grant(req_region, grant) do
+      if allow_prefixes == [] do
+        {:error, {:denied, "duckdb.query allow_prefixes is empty"}}
+      else
+        case Credentials.fetch() do
+          {:ok, creds} ->
+            {:ok,
+             %{
+               region: region,
+               scopes: Enum.map(allow_prefixes, &normalize_s3_scope/1),
+               access_key_id: creds.access_key_id,
+               secret_access_key: creds.secret_access_key,
+               session_token: creds[:session_token],
+               endpoint: host_s3_endpoint(),
+               url_style: host_s3_url_style(),
+               use_ssl: host_s3_use_ssl()
+             }}
+
+          {:error, _reason} ->
+            {:error, "failed to obtain Pod IAM AWS credentials for DuckDB S3 query"}
+        end
+      end
+    end
+  end
+
+  defp validate_region_against_grant(req_region, grant) do
+    raw_allow_regions = Map.get(grant, "allow_regions")
+
     allow_regions =
-      grant
-      |> Map.get("allow_regions", [])
-      |> List.wrap()
-      |> Enum.filter(&is_binary/1)
-      |> Enum.map(&String.trim/1)
-      |> Enum.reject(&(&1 == ""))
+      case raw_allow_regions do
+        nil ->
+          [Credentials.default_region()]
+
+        list when is_list(list) ->
+          list
+          |> Enum.filter(&is_binary/1)
+          |> Enum.map(&String.trim/1)
+          |> Enum.reject(&(&1 == ""))
+
+        _ ->
+          []
+      end
 
     region =
       cond do
         is_binary(req_region) and String.trim(req_region) != "" -> String.trim(req_region)
-        allow_regions != [] -> hd(allow_regions)
+        allow_regions != [] and hd(allow_regions) != "*" -> hd(allow_regions)
         true -> Credentials.default_region()
       end
 
-    region_allowed? =
-      allow_regions == [] or "*" in allow_regions or region in allow_regions
+    cond do
+      not is_nil(req_region) and not is_binary(req_region) ->
+        {:error, {:denied, "region must be a string"}}
 
-    if not region_allowed? do
-      {:error, {:denied, "AWS region #{inspect(region)} not in duckdb.query allow_regions"}}
-    else
-      case Credentials.fetch() do
-        {:ok, creds} ->
-          {:ok,
-           %{
-             region: region,
-             access_key_id: creds.access_key_id,
-             secret_access_key: creds.secret_access_key,
-             session_token: creds[:session_token],
-             endpoint: host_s3_endpoint(),
-             url_style: host_s3_url_style(),
-             use_ssl: host_s3_use_ssl()
-           }}
+      not Regex.match?(@region_regex, region) ->
+        {:error, {:denied, "invalid AWS region format: #{inspect(region)}"}}
 
-        {:error, reason} ->
-          {:error,
-           "failed to obtain Pod IAM AWS credentials for DuckDB S3 query: #{inspect(reason)}"}
-      end
+      allow_regions == [] ->
+        {:error, {:denied, "duckdb.query allow_regions is empty (no regions permitted)"}}
+
+      not ("*" in allow_regions or region in allow_regions) ->
+        {:error, {:denied, "AWS region #{inspect(region)} not in duckdb.query allow_regions"}}
+
+      true ->
+        {:ok, region}
+    end
+  end
+
+  defp normalize_s3_scope(prefix) do
+    case parse_s3_uri(prefix) do
+      {:ok, {bucket, ""}} ->
+        "s3://#{bucket}/"
+
+      {:ok, {bucket, path}} ->
+        if String.ends_with?(path, "/"),
+          do: "s3://#{bucket}/#{path}",
+          else: "s3://#{bucket}/#{path}/"
+
+      _ ->
+        prefix
     end
   end
 
@@ -654,15 +910,94 @@ defmodule OxRuntime.Egress.DuckDB do
 
   defp wrap_query_if_needed(clean_sql, first_kw, max_rows) do
     if first_kw in @wrappable_first_keywords do
-      "SELECT * FROM (#{clean_sql}) AS _ox_q LIMIT #{max_rows + 1}"
+      "SELECT * FROM (\n#{clean_sql}\n) AS _ox_q LIMIT #{max_rows + 1}"
     else
       clean_sql
     end
   end
 
-  # -- Sandboxed Port Execution --
+  # -- Pod-wide DuckDB concurrency cap --
 
+  defp with_concurrency_slot(fun) do
+    counter = concurrency_counter()
+    limit = Application.get_env(:ox_runtime, :duckdb_max_concurrent, @default_max_concurrent)
+    current = :atomics.add_get(counter, 1, 1)
+
+    if current > limit do
+      :atomics.sub(counter, 1, 1)
+
+      {:error,
+       %{
+         "status" => "error",
+         "reason" => "duckdb concurrency limit reached (#{limit} active queries); retry shortly"
+       }}
+    else
+      try do
+        fun.()
+      after
+        :atomics.sub(counter, 1, 1)
+      end
+    end
+  end
+
+  defp concurrency_counter do
+    key = {__MODULE__, :concurrency_counter}
+
+    case :persistent_term.get(key, nil) do
+      nil ->
+        ref = :atomics.new(1, signed: true)
+        :persistent_term.put(key, ref)
+        ref
+
+      ref ->
+        ref
+    end
+  end
+
+  # -- Sandboxed Monitored Port Execution --
+
+  # Runs the DuckDB OS process inside a dedicated unlinked worker process that monitors
+  # the caller Task. Even if the caller is terminated with `:kill` (e.g. `/steer`, `stop`,
+  # `hibernate`), the worker receives `:DOWN`, immediately SIGKILLs the DuckDB OS PID,
+  # closes the Port, and removes `tmp_dir` (including `boot.sql` with STS credentials).
   defp run_sandboxed_duckdb(bin, exec_sql, cfg) do
+    caller = self()
+    req_ref = make_ref()
+
+    # Acquire & release the pod-wide concurrency slot inside the unlinked worker so
+    # abrupt caller `:kill`/`:shutdown` (from `/steer`, `pause`, `stop`) can NEVER leak slots.
+    worker =
+      spawn(fn ->
+        caller_mon = Process.monitor(caller)
+
+        result =
+          receive do
+            {:DOWN, ^caller_mon, :process, ^caller, _reason} ->
+              {:error, %{"status" => "cancelled", "reason" => "caller terminated"}}
+          after
+            0 ->
+              with_concurrency_slot(fn ->
+                execute_in_worker(bin, exec_sql, cfg, caller, caller_mon)
+              end)
+          end
+
+        Process.demonitor(caller_mon, [:flush])
+        send(caller, {req_ref, result})
+      end)
+
+    worker_mon = Process.monitor(worker)
+
+    receive do
+      {^req_ref, result} ->
+        Process.demonitor(worker_mon, [:flush])
+        result
+
+      {:DOWN, ^worker_mon, :process, ^worker, reason} ->
+        {:error, %{"status" => "error", "reason" => "duckdb worker crashed: #{inspect(reason)}"}}
+    end
+  end
+
+  defp execute_in_worker(bin, exec_sql, cfg, caller, caller_mon) do
     start_ms = System.monotonic_time(:millisecond)
     nonce = :crypto.strong_rand_bytes(12) |> Base.url_encode64(padding: false)
     tmp_dir = Path.join(System.tmp_dir!(), "ox_duckdb_#{nonce}")
@@ -670,13 +1005,13 @@ defmodule OxRuntime.Egress.DuckDB do
     boot_path = Path.join(tmp_dir, "boot.sql")
 
     try do
-      File.mkdir_p!(spill_dir)
+      File.mkdir_p!(tmp_dir)
       _ = File.chmod(tmp_dir, 0o700)
+      File.mkdir_p!(spill_dir)
       _ = File.chmod(spill_dir, 0o700)
 
       boot_sql = build_bootstrap_sql(spill_dir, cfg)
-      File.write!(boot_path, boot_sql)
-      _ = File.chmod(boot_path, 0o600)
+      write_private_file!(boot_path, boot_sql)
 
       args = [
         ":memory:",
@@ -709,13 +1044,29 @@ defmodule OxRuntime.Egress.DuckDB do
           _ -> nil
         end
 
-      # Buffer cap allows JSON overhead slightly above max_result_bytes
-      raw_byte_cap = cfg.max_result_bytes + 65_536
+      # Allow generous raw JSON framing headroom so wide result sets reach cap_rows_by_bytes
+      raw_byte_cap = max(cfg.max_result_bytes * 4, cfg.max_result_bytes + 262_144)
 
-      case collect_port_output(port, os_pid, [], 0, raw_byte_cap, cfg.max_timeout_ms) do
+      case collect_port_output(
+             port,
+             os_pid,
+             caller,
+             caller_mon,
+             [],
+             0,
+             raw_byte_cap,
+             cfg.max_timeout_ms
+           ) do
         {:ok, 0, raw_out} ->
           elapsed_ms = System.monotonic_time(:millisecond) - start_ms
-          parse_duckdb_json(raw_out, cfg.max_rows, cfg.max_result_bytes, elapsed_ms)
+
+          parse_duckdb_json(
+            raw_out,
+            cfg.max_rows,
+            cfg.max_result_bytes,
+            elapsed_ms,
+            cfg.s3_config
+          )
 
         {:ok, exit_code, raw_out} ->
           msg = raw_out |> sanitize_error_output(cfg.s3_config) |> String.trim()
@@ -734,10 +1085,19 @@ defmodule OxRuntime.Egress.DuckDB do
              "status" => "error",
              "reason" => "duckdb output exceeded max_result_bytes (#{cfg.max_result_bytes})"
            }}
+
+        {:error, :caller_down} ->
+          {:error, %{"status" => "cancelled", "reason" => "caller terminated"}}
       end
     after
       _ = File.rm_rf(tmp_dir)
     end
+  end
+
+  defp write_private_file!(path, content) do
+    File.write!(path, content)
+    _ = File.chmod(path, 0o600)
+    :ok
   end
 
   defp build_bootstrap_sql(spill_dir, cfg) do
@@ -765,7 +1125,7 @@ defmodule OxRuntime.Egress.DuckDB do
 
     lines =
       if cfg.s3_config != nil do
-        lines ++ ["LOAD httpfs;", build_s3_secret_sql(cfg.s3_config)]
+        lines ++ ["LOAD httpfs;" | build_s3_secret_sqls(cfg.s3_config)]
       else
         lines
       end
@@ -781,9 +1141,15 @@ defmodule OxRuntime.Egress.DuckDB do
 
     lock_lines =
       if cfg.disable_local_fs? do
-        ["SET disabled_filesystems = 'LocalFileSystem';", "SET lock_configuration = true;"]
+        [
+          "SET disabled_filesystems = 'LocalFileSystem,HTTPFileSystem,HuggingFaceFileSystem';",
+          "SET lock_configuration = true;"
+        ]
       else
-        ["SET lock_configuration = true;"]
+        [
+          "SET disabled_filesystems = 'HTTPFileSystem,HuggingFaceFileSystem';",
+          "SET lock_configuration = true;"
+        ]
       end
 
     (lines ++ view_lines ++ lock_lines ++ [".output stdout", ".mode json"])
@@ -791,51 +1157,56 @@ defmodule OxRuntime.Egress.DuckDB do
     |> Kernel.<>("\n")
   end
 
-  defp build_s3_secret_sql(s3) do
-    parts = [
-      "TYPE S3",
-      "KEY_ID '#{escape_sql_str(s3.access_key_id)}'",
-      "SECRET '#{escape_sql_str(s3.secret_access_key)}'",
-      "REGION '#{escape_sql_str(s3.region)}'"
-    ]
+  defp build_s3_secret_sqls(s3) do
+    s3.scopes
+    |> Enum.with_index()
+    |> Enum.map(fn {scope, idx} ->
+      parts = [
+        "TYPE S3",
+        "SCOPE '#{escape_sql_str(scope)}'",
+        "KEY_ID '#{escape_sql_str(s3.access_key_id)}'",
+        "SECRET '#{escape_sql_str(s3.secret_access_key)}'",
+        "REGION '#{escape_sql_str(s3.region)}'"
+      ]
 
-    parts =
-      if is_binary(s3.session_token) and s3.session_token != "" do
-        parts ++ ["SESSION_TOKEN '#{escape_sql_str(s3.session_token)}'"]
-      else
-        parts
-      end
+      parts =
+        if is_binary(s3.session_token) and s3.session_token != "" do
+          parts ++ ["SESSION_TOKEN '#{escape_sql_str(s3.session_token)}'"]
+        else
+          parts
+        end
 
-    parts =
-      if is_binary(s3.endpoint) and s3.endpoint != "" do
-        parts ++ ["ENDPOINT '#{escape_sql_str(s3.endpoint)}'"]
-      else
-        parts
-      end
+      parts =
+        if is_binary(s3.endpoint) and s3.endpoint != "" do
+          parts ++ ["ENDPOINT '#{escape_sql_str(s3.endpoint)}'"]
+        else
+          parts
+        end
 
-    parts =
-      if is_binary(s3.url_style) and s3.url_style != "" do
-        parts ++ ["URL_STYLE '#{escape_sql_str(s3.url_style)}'"]
-      else
-        parts
-      end
+      parts =
+        if is_binary(s3.url_style) and s3.url_style != "" do
+          parts ++ ["URL_STYLE '#{escape_sql_str(s3.url_style)}'"]
+        else
+          parts
+        end
 
-    parts =
-      if s3.use_ssl == false do
-        parts ++ ["USE_SSL false"]
-      else
-        parts
-      end
+      parts =
+        if s3.use_ssl == false do
+          parts ++ ["USE_SSL false"]
+        else
+          parts
+        end
 
-    "CREATE TEMPORARY SECRET _ox_s3 (#{Enum.join(parts, ", ")});"
+      "CREATE TEMPORARY SECRET _ox_s3_#{idx} (#{Enum.join(parts, ", ")});"
+    end)
   end
 
-  defp collect_port_output(port, os_pid, chunks, total_bytes, cap, timeout_ms) do
+  defp collect_port_output(port, os_pid, caller, caller_mon, chunks, total_bytes, cap, timeout_ms) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
-    do_collect(port, os_pid, chunks, total_bytes, cap, deadline)
+    do_collect(port, os_pid, caller, caller_mon, chunks, total_bytes, cap, deadline)
   end
 
-  defp do_collect(port, os_pid, chunks, total_bytes, cap, deadline) do
+  defp do_collect(port, os_pid, caller, caller_mon, chunks, total_bytes, cap, deadline) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
     if remaining <= 0 do
@@ -843,6 +1214,10 @@ defmodule OxRuntime.Egress.DuckDB do
       {:error, :timeout}
     else
       receive do
+        {:DOWN, ^caller_mon, :process, ^caller, _reason} ->
+          kill_port_process(port, os_pid)
+          {:error, :caller_down}
+
         {^port, {:data, chunk}} ->
           next_total = total_bytes + byte_size(chunk)
 
@@ -850,7 +1225,16 @@ defmodule OxRuntime.Egress.DuckDB do
             kill_port_process(port, os_pid)
             {:error, :output_too_large}
           else
-            do_collect(port, os_pid, [chunk | chunks], next_total, cap, deadline)
+            do_collect(
+              port,
+              os_pid,
+              caller,
+              caller_mon,
+              [chunk | chunks],
+              next_total,
+              cap,
+              deadline
+            )
           end
 
         {^port, {:exit_status, code}} ->
@@ -864,12 +1248,22 @@ defmodule OxRuntime.Egress.DuckDB do
   end
 
   defp kill_port_process(port, os_pid) do
-    if Port.info(port) != nil do
-      Port.close(port)
+    # SIGKILL BEFORE Port.close to prevent PID reuse windows.
+    if is_integer(os_pid) and os_pid > 0 do
+      pid_str = Integer.to_string(os_pid)
+
+      case System.find_executable("kill") do
+        bin when is_binary(bin) ->
+          _ = System.cmd(bin, ["-9", pid_str], stderr_to_stdout: true)
+
+        nil ->
+          _ =
+            System.cmd("/bin/sh", ["-c", "kill -9 \"$1\"", "--", pid_str], stderr_to_stdout: true)
+      end
     end
 
-    if is_integer(os_pid) and os_pid > 0 do
-      _ = System.cmd("kill", ["-9", Integer.to_string(os_pid)], stderr_to_stdout: true)
+    if Port.info(port) != nil do
+      Port.close(port)
     end
 
     :ok
@@ -877,43 +1271,50 @@ defmodule OxRuntime.Egress.DuckDB do
     _, _ -> :ok
   end
 
-  defp parse_duckdb_json(raw_out, max_rows, max_result_bytes, elapsed_ms) do
+  defp parse_duckdb_json(raw_out, max_rows, max_result_bytes, elapsed_ms, s3_config) do
     trimmed = String.trim(raw_out)
 
-    cond do
-      trimmed == "" ->
-        {:ok,
-         %{
-           "status" => "ok",
-           "rows" => [],
-           "row_count" => 0,
-           "truncated" => false,
-           "duration_ms" => elapsed_ms
-         }}
+    if trimmed == "" do
+      {:ok,
+       %{
+         "status" => "ok",
+         "rows" => [],
+         "row_count" => 0,
+         "truncated" => false,
+         "duration_ms" => elapsed_ms
+       }}
+    else
+      case Jason.decode(trimmed) do
+        {:ok, rows} when is_list(rows) ->
+          truncated_rows? = length(rows) > max_rows
+          capped_rows = Enum.take(rows, max_rows)
+          {final_rows, truncated_bytes?} = cap_rows_by_bytes(capped_rows, max_result_bytes)
 
-      true ->
-        case Jason.decode(trimmed) do
-          {:ok, rows} when is_list(rows) ->
-            truncated_rows? = length(rows) > max_rows
-            capped_rows = Enum.take(rows, max_rows)
-            {final_rows, truncated_bytes?} = cap_rows_by_bytes(capped_rows, max_result_bytes)
+          {:ok,
+           %{
+             "status" => "ok",
+             "rows" => final_rows,
+             "row_count" => length(final_rows),
+             "truncated" => truncated_rows? or truncated_bytes?,
+             "duration_ms" => elapsed_ms
+           }}
 
-            {:ok,
-             %{
-               "status" => "ok",
-               "rows" => final_rows,
-               "row_count" => length(final_rows),
-               "truncated" => truncated_rows? or truncated_bytes?,
-               "duration_ms" => elapsed_ms
-             }}
+        {:ok, _non_list} ->
+          {:error,
+           %{
+             "status" => "error",
+             "reason" => "unexpected non-list JSON output from duckdb"
+           }}
 
-          {:error, _reason} ->
-            {:error,
-             %{
-               "status" => "error",
-               "reason" => "failed to parse duckdb JSON output: #{String.slice(trimmed, 0, 500)}"
-             }}
-        end
+        {:error, _reason} ->
+          safe_preview = sanitize_error_output(trimmed, s3_config) |> String.slice(0, 500)
+
+          {:error,
+           %{
+             "status" => "error",
+             "reason" => "failed to parse duckdb JSON output: #{safe_preview}"
+           }}
+      end
     end
   end
 

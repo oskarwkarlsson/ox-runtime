@@ -123,6 +123,9 @@ defmodule OxRuntime.Store do
   def upsert_agent(agent, server \\ __MODULE__),
     do: GenServer.call(server, {:upsert_agent, agent})
 
+  def insert_agent(agent, opts \\ [], server \\ __MODULE__),
+    do: GenServer.call(server, {:insert_agent, agent, opts})
+
   @impl OxRuntime.StoreBehaviour
   def get_agent(agent_id, server \\ __MODULE__),
     do: GenServer.call(server, {:get_agent, agent_id})
@@ -141,6 +144,20 @@ defmodule OxRuntime.Store do
   @impl OxRuntime.StoreBehaviour
   def update_agent_artifact(agent_id, sha256, version, updated_at_ms, server \\ __MODULE__) do
     GenServer.call(server, {:update_agent_artifact, agent_id, sha256, version, updated_at_ms})
+  end
+
+  def update_agent_artifact_and_spec(
+        agent_id,
+        sha256,
+        version,
+        spec,
+        updated_at_ms,
+        server \\ __MODULE__
+      ) do
+    GenServer.call(
+      server,
+      {:update_agent_artifact_and_spec, agent_id, sha256, version, spec, updated_at_ms}
+    )
   end
 
   @impl OxRuntime.StoreBehaviour
@@ -186,6 +203,10 @@ defmodule OxRuntime.Store do
   @impl OxRuntime.StoreBehaviour
   def delete_timer(agent_id, timer_id, server \\ __MODULE__) do
     GenServer.call(server, {:delete_timer, agent_id, timer_id})
+  end
+
+  def delete_timers_for_agent(agent_id, server \\ __MODULE__) do
+    GenServer.call(server, {:delete_timers_for_agent, agent_id})
   end
 
   @impl OxRuntime.StoreBehaviour
@@ -244,6 +265,10 @@ defmodule OxRuntime.Store do
   @impl OxRuntime.StoreBehaviour
   def delete_approval(agent_id, effect_id, server \\ __MODULE__) do
     GenServer.call(server, {:delete_approval, agent_id, effect_id})
+  end
+
+  def delete_approvals_for_agent(agent_id, server \\ __MODULE__) do
+    GenServer.call(server, {:delete_approvals_for_agent, agent_id})
   end
 
   @impl OxRuntime.StoreBehaviour
@@ -308,6 +333,46 @@ defmodule OxRuntime.Store do
     {:reply, res, state}
   end
 
+  def handle_call({:insert_agent, a, opts}, _from, %{conn: conn} = state) do
+    now = System.system_time(:millisecond)
+    name = Map.get(a, :name)
+    unique_name? = Keyword.get(opts, :unique_name, false)
+
+    cond do
+      query_all(conn, "SELECT 1 FROM agents WHERE agent_id = ?1 LIMIT 1", [a.agent_id]) != [] ->
+        {:reply, {:error, :agent_already_exists}, state}
+
+      unique_name? and is_binary(name) and name != "" and
+          query_all(
+            conn,
+            "SELECT 1 FROM agents WHERE LOWER(name) = LOWER(?1) AND status != 'terminated' LIMIT 1",
+            [name]
+          ) != [] ->
+        {:reply, {:error, :name_already_in_use}, state}
+
+      true ->
+        sql = """
+        INSERT INTO agents (agent_id, name, spec_json, status, artifact_sha256, artifact_version, last_seq, created_at_ms, updated_at_ms)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        """
+
+        res =
+          exec_params(conn, sql, [
+            a.agent_id,
+            name,
+            Jason.encode!(a.spec),
+            to_string(a.status),
+            a.artifact_sha256,
+            a.artifact_version,
+            Map.get(a, :last_seq, 0),
+            Map.get(a, :created_at_ms, now),
+            Map.get(a, :updated_at_ms, now)
+          ])
+
+        {:reply, res, state}
+    end
+  end
+
   def handle_call({:get_agent, agent_id}, _from, %{conn: conn} = state) do
     sql = """
     SELECT agent_id, name, spec_json, status, artifact_sha256, artifact_version, last_seq, created_at_ms, updated_at_ms
@@ -324,11 +389,12 @@ defmodule OxRuntime.Store do
   end
 
   def handle_call({:get_agent_by_name, name}, _from, %{conn: conn} = state) do
+    # Prefer the earliest-created active agent so later spawns can never hijack an active name.
     sql = """
     SELECT agent_id, name, spec_json, status, artifact_sha256, artifact_version, last_seq, created_at_ms, updated_at_ms
     FROM agents
     WHERE LOWER(name) = LOWER(?1)
-    ORDER BY CASE WHEN status != 'terminated' THEN 0 ELSE 1 END ASC, created_at_ms DESC
+    ORDER BY CASE WHEN status != 'terminated' THEN 0 ELSE 1 END ASC, created_at_ms ASC
     LIMIT 1
     """
 
@@ -376,6 +442,21 @@ defmodule OxRuntime.Store do
         conn,
         "UPDATE agents SET artifact_sha256 = ?1, artifact_version = ?2, updated_at_ms = ?3 WHERE agent_id = ?4",
         [sha256, version, updated_at_ms, agent_id]
+      )
+
+    {:reply, res, state}
+  end
+
+  def handle_call(
+        {:update_agent_artifact_and_spec, agent_id, sha256, version, spec, updated_at_ms},
+        _from,
+        %{conn: conn} = state
+      ) do
+    res =
+      exec_params(
+        conn,
+        "UPDATE agents SET artifact_sha256 = ?1, artifact_version = ?2, spec_json = ?3, updated_at_ms = ?4 WHERE agent_id = ?5",
+        [sha256, version, Jason.encode!(spec), updated_at_ms, agent_id]
       )
 
     {:reply, res, state}
@@ -582,6 +663,11 @@ defmodule OxRuntime.Store do
     {:reply, res, state}
   end
 
+  def handle_call({:delete_timers_for_agent, agent_id}, _from, %{conn: conn} = state) do
+    res = exec_params(conn, "DELETE FROM timers WHERE agent_id = ?1", [agent_id])
+    {:reply, res, state}
+  end
+
   def handle_call(:list_pending_timers, _from, %{conn: conn} = state) do
     sql = """
     SELECT timer_id, agent_id, fire_at_ms, payload_json
@@ -675,41 +761,60 @@ defmodule OxRuntime.Store do
     tags_text = Enum.join(norm_tags, " ")
     now = System.system_time(:millisecond)
 
-    over_cap? =
-      if is_integer(max_entries) and max_entries > 0 do
-        exists? =
-          query_all(conn, "SELECT 1 FROM memories WHERE namespace = ?1 AND key = ?2 LIMIT 1", [
-            namespace,
-            key
-          ]) != []
+    effective_max =
+      case max_entries do
+        nil -> 500
+        n when is_integer(n) and n > 0 -> n
+        _ -> 0
+      end
 
-        if exists? do
-          false
-        else
-          case query_all(conn, "SELECT COUNT(*) FROM memories WHERE namespace = ?1", [namespace]) do
-            [[count]] when is_integer(count) -> count >= max_entries
-            _ -> false
+    cap_check =
+      cond do
+        effective_max <= 0 ->
+          {:error, :max_entries_exceeded}
+
+        true ->
+          case query_all_checked(
+                 conn,
+                 "SELECT 1 FROM memories WHERE namespace = ?1 AND key = ?2 LIMIT 1",
+                 [namespace, key]
+               ) do
+            {:ok, [_ | _]} ->
+              :ok
+
+            {:ok, []} ->
+              case query_all_checked(
+                     conn,
+                     "SELECT COUNT(*) FROM memories WHERE namespace = ?1",
+                     [namespace]
+                   ) do
+                {:ok, [[count]]} when is_integer(count) and count < effective_max -> :ok
+                {:ok, [[_]]} -> {:error, :max_entries_exceeded}
+                _ -> {:error, :store_query_failed}
+              end
+
+            {:error, reason} ->
+              {:error, reason}
           end
-        end
-      else
-        false
       end
 
     res =
-      if over_cap? do
-        {:error, :max_entries_exceeded}
-      else
-        sql = """
-        INSERT INTO memories (namespace, key, content, tags_json, tags_text, updated_at_ms)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-        ON CONFLICT(namespace, key) DO UPDATE SET
-          content = excluded.content,
-          tags_json = excluded.tags_json,
-          tags_text = excluded.tags_text,
-          updated_at_ms = excluded.updated_at_ms
-        """
+      case cap_check do
+        :ok ->
+          sql = """
+          INSERT INTO memories (namespace, key, content, tags_json, tags_text, updated_at_ms)
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+          ON CONFLICT(namespace, key) DO UPDATE SET
+            content = excluded.content,
+            tags_json = excluded.tags_json,
+            tags_text = excluded.tags_text,
+            updated_at_ms = excluded.updated_at_ms
+          """
 
-        exec_params(conn, sql, [namespace, key, content, tags_json, tags_text, now])
+          exec_params(conn, sql, [namespace, key, content, tags_json, tags_text, now])
+
+        {:error, reason} ->
+          {:error, reason}
       end
 
     {:reply, res, state}
@@ -760,7 +865,12 @@ defmodule OxRuntime.Store do
 
   def handle_call({:search_events, agent_id, query, opts}, _from, %{conn: conn} = state) do
     limit = clamp_limit(Keyword.get(opts, :limit, 20), 20, 50)
-    since_seq = max(Keyword.get(opts, :since_seq, 0) || 0, 0)
+
+    since_seq =
+      case Keyword.get(opts, :since_seq, 0) do
+        n when is_integer(n) and n > 0 -> n
+        _ -> 0
+      end
 
     kinds =
       opts
@@ -772,6 +882,7 @@ defmodule OxRuntime.Store do
     tokens =
       if is_binary(query) do
         query
+        |> String.slice(0, 256)
         |> String.trim()
         |> String.split(~r/\s+/, trim: true)
         |> Enum.take(6)
@@ -849,25 +960,32 @@ defmodule OxRuntime.Store do
 
   def handle_call({:put_approval, agent_id, effect}, _from, %{conn: conn} = state) do
     now = System.system_time(:millisecond)
+    effect_id = Map.fetch!(effect, "effect_id")
 
-    sql = """
-    INSERT INTO pending_approvals (agent_id, effect_id, kind, input_json, created_at_ms)
-    VALUES (?1, ?2, ?3, ?4, ?5)
-    ON CONFLICT(agent_id, effect_id) DO UPDATE SET
-      kind = excluded.kind,
-      input_json = excluded.input_json
-    """
+    # Reject duplicate effect_id to prevent approval payload swapping (TOCTOU).
+    if query_all(
+         conn,
+         "SELECT 1 FROM pending_approvals WHERE agent_id = ?1 AND effect_id = ?2 LIMIT 1",
+         [agent_id, effect_id]
+       ) != [] do
+      {:reply, {:error, :approval_already_exists}, state}
+    else
+      sql = """
+      INSERT INTO pending_approvals (agent_id, effect_id, kind, input_json, created_at_ms)
+      VALUES (?1, ?2, ?3, ?4, ?5)
+      """
 
-    res =
-      exec_params(conn, sql, [
-        agent_id,
-        Map.fetch!(effect, "effect_id"),
-        Map.get(effect, "kind", ""),
-        Jason.encode!(Map.get(effect, "input", %{})),
-        now
-      ])
+      res =
+        exec_params(conn, sql, [
+          agent_id,
+          effect_id,
+          Map.get(effect, "kind", ""),
+          Jason.encode!(Map.get(effect, "input", %{})),
+          now
+        ])
 
-    {:reply, res, state}
+      {:reply, res, state}
+    end
   end
 
   def handle_call({:delete_approval, agent_id, effect_id}, _from, %{conn: conn} = state) do
@@ -878,6 +996,11 @@ defmodule OxRuntime.Store do
         [agent_id, effect_id]
       )
 
+    {:reply, res, state}
+  end
+
+  def handle_call({:delete_approvals_for_agent, agent_id}, _from, %{conn: conn} = state) do
+    res = exec_params(conn, "DELETE FROM pending_approvals WHERE agent_id = ?1", [agent_id])
     {:reply, res, state}
   end
 
@@ -935,32 +1058,40 @@ defmodule OxRuntime.Store do
   end
 
   defp query_all(conn, sql, params) do
+    case query_all_checked(conn, sql, params) do
+      {:ok, rows} -> rows
+      {:error, _} -> []
+    end
+  end
+
+  defp query_all_checked(conn, sql, params) do
     if valid_sql_params?(params) do
       case Sqlite3.prepare(conn, sql) do
         {:ok, stmt} ->
           try do
             case Sqlite3.bind(stmt, params) do
               :ok -> collect_rows(conn, stmt, [])
-              _ -> []
+              err -> {:error, err}
             end
           rescue
-            _ -> []
+            e -> {:error, e}
           after
             _ = Sqlite3.release(conn, stmt)
           end
 
-        _ ->
-          []
+        err ->
+          err
       end
     else
-      []
+      {:error, :invalid_sql_params}
     end
   end
 
   defp collect_rows(conn, stmt, acc) do
     case Sqlite3.step(conn, stmt) do
       {:row, row} -> collect_rows(conn, stmt, [row | acc])
-      :done -> Enum.reverse(acc)
+      :done -> {:ok, Enum.reverse(acc)}
+      {:error, reason} -> {:error, reason}
     end
   end
 

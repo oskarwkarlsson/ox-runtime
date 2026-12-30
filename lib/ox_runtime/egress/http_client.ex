@@ -134,6 +134,7 @@ defmodule OxRuntime.Egress.HttpClient do
       a == 172 and b >= 16 and b <= 31 -> true
       a == 192 and b == 168 -> true
       a == 192 and b == 0 and c == 2 -> true
+      a == 198 and b in 18..19 -> true
       a >= 224 -> true
       a == 255 and b == 255 and c == 255 and d == 255 -> true
       true -> false
@@ -147,9 +148,30 @@ defmodule OxRuntime.Egress.HttpClient do
     blocked_ip?({bsr(hi, 8), band(hi, 0xFF), bsr(lo, 8), band(lo, 0xFF)})
   end
 
-  # fc00::/7 unique local and fe80::/10 link-local and ff00::/8 multicast
+  # IPv4-compatible ::a.b.c.d and IPv4-translated ::ffff:0:a.b.c.d
+  def blocked_ip?({0, 0, 0, 0, 0, 0, hi, lo}) do
+    blocked_ip?({bsr(hi, 8), band(hi, 0xFF), bsr(lo, 8), band(lo, 0xFF)})
+  end
+
+  def blocked_ip?({0, 0, 0, 0, 0xFFFF, 0, hi, lo}) do
+    blocked_ip?({bsr(hi, 8), band(hi, 0xFF), bsr(lo, 8), band(lo, 0xFF)})
+  end
+
+  # NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+  def blocked_ip?({0x0064, 0xFF9B, 0, 0, 0, 0, hi, lo}) do
+    blocked_ip?({bsr(hi, 8), band(hi, 0xFF), bsr(lo, 8), band(lo, 0xFF)})
+  end
+
+  def blocked_ip?({0x0064, 0xFF9B, 0x0001, _, _, _, _, _}), do: true
+  # 6to4 2002::/16 (embeds IPv4 in w1, w2)
+  def blocked_ip?({0x2002, hi, lo, _, _, _, _, _}) do
+    blocked_ip?({bsr(hi, 8), band(hi, 0xFF), bsr(lo, 8), band(lo, 0xFF)})
+  end
+
+  # fc00::/7 unique local, fe80::/10 link-local, fec0::/10 site-local, ff00::/8 multicast
   def blocked_ip?({w0, _, _, _, _, _, _, _}) when band(w0, 0xFE00) == 0xFC00, do: true
   def blocked_ip?({w0, _, _, _, _, _, _, _}) when band(w0, 0xFFC0) == 0xFE80, do: true
+  def blocked_ip?({w0, _, _, _, _, _, _, _}) when band(w0, 0xFFC0) == 0xFEC0, do: true
   def blocked_ip?({w0, _, _, _, _, _, _, _}) when band(w0, 0xFF00) == 0xFF00, do: true
   def blocked_ip?(_), do: false
 
@@ -243,6 +265,9 @@ defmodule OxRuntime.Egress.HttpClient do
         else
           {:error, "path #{path} not in allow_path_prefixes"}
         end
+
+      _ ->
+        {:error, "invalid allow_path_prefixes in grant"}
     end
   end
 

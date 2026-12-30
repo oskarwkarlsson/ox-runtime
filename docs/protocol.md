@@ -39,12 +39,12 @@ All frames include `"v": 0` for protocol versioning.
 Standard `kind` values:
 
 - `chat.message` — human or agent conversational turn.
-- `purpose.update` — update an agent's durable `system_prompt` in checkpointed state (emits `app.purpose_updated`).
+- `purpose.update` — update an agent's durable `system_prompt` in checkpointed state (owner/`operator:*` only; emits `app.purpose_updated`).
 - `actor.message` — structured payload between agents.
-- `timer.fired` — delivered by `OxRuntime.TimerWheel`.
-- `effect.result` — completion or failure of an effect requested by a prior step.
-- `approval.decision` — operator decision (`allow_once`, `allow_session`, `deny`) for a gated effect.
-- `control.pause` / `control.resume` / `control.cancel` / `control.stop` / `control.upgrade` — lifecycle control messages.
+- `timer.fired` — runtime-reserved wakeup delivered by `OxRuntime.TimerWheel`.
+- `effect.result` — runtime-reserved completion or failure of an effect requested by a prior step.
+
+> Note: Approvals and lifecycle transitions use dedicated top-level control frames (`approval.decision`, `agent.pause`, `agent.resume`, `agent.hibernate`, `agent.stop`, `agent.upgrade`) or their REST equivalents (`/v0/agents/:id_or_name/...`), not inbound `message` envelopes.
 
 ### 3.2 Queue vs. Interrupt / Steer Semantics
 
@@ -53,11 +53,11 @@ The `delivery` field makes mid-turn UX explicit:
 | Value | Behavior when agent is busy (`active` / `waiting_effect`) |
 | --- | --- |
 | `"queue"` *(default)* | Appended to the actor mailbox; processed after the current step/effect settles. |
-| `"interrupt"` | Immediately cancels in-flight cancellable effects (e.g., an active LLM stream) and delivers this message as the next step with `interrupted_effects: [...]`. |
+| `"interrupt"` | Immediately cancels in-flight cancellable effects (e.g., an active LLM stream) and delivers this message as the next step. |
 
 ### 3.3 Event Envelope (Outbound Stream from an Actor)
 
-Subscribers attach with `{ "type": "subscribe", "agent_id": "agt_01J...", "since_seq": 42, "include_deltas": true }`.
+Subscribers attach with `{ "type": "subscribe", "agent_id": "agt_01J...", "since_seq": 42 }` (replay is capped at 5,000 persisted events per subscribe; use `agent.events` pagination for deeper history).
 
 ```json
 {
@@ -70,7 +70,7 @@ Subscribers attach with `{ "type": "subscribe", "agent_id": "agt_01J...", "since
   "payload": {
     "from": "agt_01J...",
     "to": "operator:local",
-    "text": "I ran through the benchmark report—here are the two regressions..."
+    "body": { "text": "I ran through the benchmark report—here are the two regressions..." }
   },
   "ts_ms": 1798365602150
 }
@@ -128,7 +128,7 @@ Initial v0 effect kinds:
 - `kv.get` / `kv.put` / `kv.delete` / `kv.list` — scoped, size-capped persistence outside `state_bytes`.
 - `memory.put` / `memory.search` / `memory.list` / `memory.delete` — scoped SQLite FTS5 BM25 long-term memory notes with tags.
 - `history.search` — read-only search over the calling agent's own durable `events` log (host strictly binds `agent_id`).
-- `duckdb.query` — hardened read-only DuckDB analytical SQL over allowlisted Hive-partitioned S3 Parquet prefixes and views (isolated OS worker, `LocalFileSystem` disabled, Pod IAM STS temporary secret, locked config).
+- `duckdb.query` — hardened read-only DuckDB analytical SQL over allowlisted Hive-partitioned S3 Parquet prefixes and views (isolated OS worker, `LocalFileSystem`/`HTTPFileSystem`/`HuggingFaceFileSystem` disabled, prefix-scoped Pod IAM STS temporary secrets, blocked CLI shell/dynamic-SQL functions, locked config).
 - `s3.list` / `s3.head` / `s3.get` / `s3.put` — ergonomic prefix-scoped S3 object browsing, metadata, bounded UTF-8 reads, and opt-in approval-gated writes using Pod IAM SigV4.
 - `code.eval` / `wasm.compile` — zero-host-subprocess WASM code execution (`eval_js.wasm` + `ftlc.wasm`) and C23/C++23 `ox-step-v0` compilation.
 - `emit_event` — emit a structured `app.*` application event onto the agent's stream.
@@ -156,11 +156,14 @@ Closing the terminal detaches the subscriber—**the agent keeps living, process
 
 ## 5. Control API Requests
 
-In addition to messaging/subscribing, transport clients can issue lightweight RPC requests:
+In addition to messaging/subscribing, transport clients can issue lightweight RPC requests (operator principals `operator:*` are required on mutating/control endpoints over the remote HTTP/WS gateway):
 
-- `agent.create` — create a named agent from a built-in preset (`architect`, `analyst`, `chat`, `researcher`, `aws-operator`) and prompt without manually uploading `.wasm`.
-- `agent.spawn` — register a low-level manifest spec, instantiate artifact, emit `lifecycle.started`.
-- `agent.get` / `agent.list` — inspect lifecycle state, current artifact version, usage, and pending approvals.
-- `agent.upgrade` — trigger `migrate()` to a new artifact SHA-256.
-- `artifact.put` — upload/register a content-addressed `.wasm` artifact.
+- `agent.create` — create a named agent from a built-in preset (`architect`, `analyst`, `data-analyst`, `chat`, `researcher`, `aws-operator`) and prompt without manually uploading `.wasm` (`operator:*` only on remote gateway; owner bound to authenticated principal).
+- `agent.spawn` — register a low-level manifest spec, instantiate artifact, emit `lifecycle.started` (`operator:*` only).
+- `agent.get` / `agent.list` / `agent.status` / `agent.events` — inspect lifecycle state, current artifact version, persisted events, usage, and pending approvals (read-only; does not wake hibernated agents).
+- `agent.pause` / `agent.resume` / `agent.hibernate` / `agent.stop` — lifecycle transitions (`operator:*` only).
+- `agent.upgrade` — trigger `migrate()` to a new artifact SHA-256 (`operator:*` only).
+- `approval.decision` — resolve a pending approval (`allow_once`, `allow_session`, `deny`; `operator:*` only).
+- `artifact.put` — upload/register a content-addressed `.wasm` artifact (`operator:*` only; validated for WASM magic header).
+- `subscribe` / `unsubscribe` / `subscribe_address` — stream agent events or operator-addressed messages (remote WebSocket keeps connections alive with periodic RFC 6455 pings).
 - `ping` — health check.

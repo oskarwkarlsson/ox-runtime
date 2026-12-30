@@ -194,6 +194,7 @@ defmodule OxRuntime.ActorSpawnAndWasmCompileTest do
 
     parent = self()
     cpp_src = @cpp_child_agent_src
+    worker_name = "spawned-cpp-worker-#{System.unique_integer([:positive])}"
 
     port =
       start_mock_http_server(fn raw ->
@@ -215,7 +216,7 @@ defmodule OxRuntime.ActorSpawnAndWasmCompileTest do
 
             args =
               Jason.encode!(%{
-                "name" => "spawned-cpp-worker",
+                "name" => worker_name,
                 "artifact_sha256" => sha,
                 "capabilities" => %{"actor.send" => %{"allow" => ["operator:*"]}},
                 "limits" => %{"max_memory_bytes" => 33_554_432, "max_fuel_per_step" => 20_000_000}
@@ -313,6 +314,9 @@ defmodule OxRuntime.ActorSpawnAndWasmCompileTest do
 
     {:ok, parent_status} = OxRuntime.agent_status(parent_id)
     assert parent_status.spawned_children == 1
+
+    :ok = OxRuntime.stop_agent(child_id)
+    :ok = OxRuntime.stop_agent(parent_id)
   end
 
   test "actor.spawn enforces max_depth, max_children (across hibernation), allow_artifacts, and limit attenuation" do

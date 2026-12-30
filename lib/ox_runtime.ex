@@ -4,22 +4,22 @@ defmodule OxRuntime do
   long-lived, sandboxed, machine-agnostic LLM agents.
   """
 
-  alias OxRuntime.{AgentServer, ArtifactCache, EventBus, ID, Presets, Store}
+  alias OxRuntime.{AgentServer, ArtifactCache, EventBus, ID, Presets, Store, TimerWheel}
 
   @spec put_artifact(binary()) :: {:ok, String.t()} | {:error, term()}
   def put_artifact(wasm_bytes) when is_binary(wasm_bytes) do
     ArtifactCache.put(wasm_bytes)
   end
 
-  @spec spawn_agent(map(), map()) :: {:ok, String.t()} | {:error, term()}
-  def spawn_agent(spec, init_config \\ %{}) when is_map(spec) do
+  @spec spawn_agent(map(), map(), keyword()) :: {:ok, String.t()} | {:error, term()}
+  def spawn_agent(spec, init_config \\ %{}, opts \\ []) when is_map(spec) do
     with {:ok, spec} <- OxRuntime.Policy.clamp_spec(spec) do
       agent_id = Map.get(spec, "agent_id") || ID.generate("agt")
       spec = Map.put(spec, "agent_id", agent_id)
 
       child_spec = %{
         id: agent_id,
-        start: {AgentServer, :start_link, [{agent_id, {:spawn, spec, init_config}}]},
+        start: {AgentServer, :start_link, [{agent_id, {:spawn, spec, init_config, opts}}]},
         restart: :temporary
       }
 
@@ -101,6 +101,8 @@ defmodule OxRuntime do
         case Store.get_agent(agent_id) do
           {:ok, _agent} ->
             now = System.system_time(:millisecond)
+            _ = TimerWheel.cancel_all(agent_id)
+            _ = Store.delete_approvals_for_agent(agent_id)
             :ok = Store.update_agent_status(agent_id, "terminated", now)
             {:ok, event} = Store.append_event(agent_id, "lifecycle.terminated", %{})
             EventBus.publish(agent_id, event)
@@ -156,7 +158,7 @@ defmodule OxRuntime do
   def create_agent(params) when is_map(params) do
     with {:ok, {spec, init_config}} <- Presets.build(params),
          :ok <- ensure_name_available(spec["name"]),
-         {:ok, agent_id} <- spawn_agent(spec, init_config) do
+         {:ok, agent_id} <- spawn_agent(spec, init_config, unique_name: true) do
       {:ok, %{agent_id: agent_id, name: spec["name"], spec: spec}}
     end
   end
@@ -168,6 +170,74 @@ defmodule OxRuntime do
 
       _ ->
         :ok
+    end
+  end
+
+  @doc """
+  Read-only status lookup that does NOT wake hibernated agents and works for
+  terminated agents. Shared across REST, WebSocket, and UDS status endpoints.
+  """
+  @spec read_agent_status(String.t()) :: {:ok, map()} | {:error, :not_found}
+  def read_agent_status(id_or_name) when is_binary(id_or_name) do
+    case resolve_agent(id_or_name) do
+      {:error, :not_found} ->
+        {:error, :not_found}
+
+      {:ok, agent} ->
+        agent_id = agent.agent_id
+
+        case fetch_live_status(agent_id) do
+          {:ok, status} ->
+            {:ok, Map.put(status, :name, agent.name)}
+
+          :not_running ->
+            cp_state =
+              case Store.get_checkpoint(agent_id) do
+                {:ok, cp} ->
+                  case Jason.decode(cp.state_json) do
+                    {:ok, decoded} -> decoded
+                    _ -> nil
+                  end
+
+                _ ->
+                  nil
+              end
+
+            approvals = agent_id |> Store.list_approvals() |> Enum.map(& &1["effect_id"])
+            metrics = Store.agent_metrics(agent_id)
+
+            {:ok,
+             %{
+               agent_id: agent.agent_id,
+               name: agent.name,
+               status: agent.status,
+               artifact_sha256: agent.artifact_sha256,
+               artifact_version: agent.artifact_version,
+               seq: agent.last_seq,
+               state: cp_state,
+               pending_approvals: approvals,
+               in_flight_effects: [],
+               queued_messages: 0,
+               spent_usd: metrics.spent_usd,
+               spawned_children: metrics.spawned_children,
+               parent_agent_id: Map.get(agent.spec, "parent_agent_id"),
+               spawn_depth: Map.get(agent.spec, "spawn_depth", 0)
+             }}
+        end
+    end
+  end
+
+  defp fetch_live_status(agent_id) do
+    case Registry.lookup(OxRuntime.Registry, agent_id) do
+      [{_pid, _}] ->
+        try do
+          {:ok, AgentServer.status(agent_id)}
+        catch
+          :exit, _ -> :not_running
+        end
+
+      [] ->
+        :not_running
     end
   end
 

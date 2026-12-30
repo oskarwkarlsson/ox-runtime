@@ -267,15 +267,15 @@ defmodule OxRuntime.DuckdbAndMemoryTest do
              "Expected query to be denied: #{sql}"
     end
 
-    # Layer 2 engine lockdown: even a function-constructed local path (concat('/', 'etc/', 'hosts'))
-    # that bypasses literal URI inspection is blocked by DuckDB's `disabled_filesystems = 'LocalFileSystem'`!
-    assert {:error, %{"status" => "error", "reason" => reason}} =
+    # Layer 1 SQL validator now immediately denies dynamic expressions inside file-scan calls
+    # (in addition to Layer 2 disabling LocalFileSystem/HTTPFileSystem/HuggingFaceFileSystem).
+    assert {:error, %{"status" => "denied", "reason" => reason}} =
              DuckDB.execute(
                %{"sql" => "SELECT * FROM read_csv(concat('/', 'etc/', 'hosts'))"},
                grant
              )
 
-    assert String.contains?(reason, "LocalFileSystem")
+    assert String.contains?(reason, "dynamic")
 
     # Innocent WHERE clause with '/' string does NOT trigger false positive
     assert {:ok, %{"status" => "ok", "rows" => [%{"endpoint" => "/api/v1/checkout"}]}} =
@@ -315,7 +315,7 @@ defmodule OxRuntime.DuckdbAndMemoryTest do
     refute Map.has_key?(dq, "s3_endpoint")
     assert dq["read_only"] == true
     assert dq["max_rows"] == 5_000
-    assert dq["max_memory_mb"] == 2_048
+    assert dq["max_memory_mb"] == 1_024
     assert dq["max_threads"] == 4
     assert dq["max_timeout_ms"] == 120_000
 
@@ -465,6 +465,116 @@ defmodule OxRuntime.DuckdbAndMemoryTest do
                },
                Map.put(grant, "max_timeout_ms", 150)
              )
+  end
+
+  test "DuckDB blocks CLI shell RCE functions, lexer desyncs, dynamic/quoted scans, empty regions, and cleans up on caller kill" do
+    Application.put_env(:ox_runtime, :duckdb_allow_local_paths, false)
+
+    grant = %{
+      "allow_prefixes" => ["s3://analytics-lake/warehouse/"],
+      "allow_regions" => ["eu-north-1"],
+      "read_only" => true
+    }
+
+    # CLI shell RCE & dynamic SQL functions + lexer desyncs + quoted/dynamic scan calls
+    rce_and_bypass_queries = [
+      "SELECT edit('/etc/hosts')",
+      "SELECT readfile('/etc/hosts')",
+      "SELECT writefile('/tmp/ox_pwn', 'owned')",
+      "SELECT lsmode()",
+      "SELECT getvariable('x')",
+      "SELECT * FROM query('SELECT * FROM duckdb_secrets()')",
+      "SELECT * FROM query_table('duckdb_secrets')",
+      "SELECT * FROM json_execute_serialized_sql('{}')",
+      "EXPLAIN SELECT 1",
+      "SELECT E'\\''; SELECT 2",
+      "SELECT 1 -- comment\r.shell id",
+      "SELECT $é$hello$é$",
+      ~s[SELECT * FROM "read_csv"('/etc/hosts')],
+      "SELECT * FROM read_parquet(concat('s3:/', '/other-bucket/a.parquet'))",
+      "SELECT * FROM read_parquet(filename := 's3://other-bucket/a.parquet')",
+      "SELECT * FROM read_parquet('hf://datasets/org/repo/data.parquet')",
+      "SELECT * FROM read_csv('http://169.254.169.254/latest/meta-data/')",
+      ~s[SELECT * FROM "s3://other-bucket/secret.parquet"],
+      ~s[SELECT * FROM "s3://analytics-lake/warehouse/../secret/a.parquet"],
+      ~s[SELECT * FROM "/etc/hosts"],
+      ~s[SELECT * FROM "secret.csv"],
+      "SELECT * FROM pg_settings",
+      "SELECT * FROM'/etc/hosts'",
+      "SELECT * FROM events, '/etc/hosts'",
+      "SELECT * FROM (SELECT 1) t, '/etc/hosts'",
+      "/* comment */.show"
+    ]
+
+    for sql <- rce_and_bypass_queries do
+      assert {:error, %{"status" => "denied"}} = DuckDB.execute(%{"sql" => sql}, grant),
+             "Expected DuckDB escape vector to be denied: #{sql}"
+    end
+
+    # Empty allow_regions fails closed on S3 queries; malformed region with SQL injection is denied
+    assert {:error, %{"status" => "denied"}} =
+             DuckDB.execute(
+               %{
+                 "sql" => "SELECT * FROM read_parquet('s3://analytics-lake/warehouse/a.parquet')"
+               },
+               Map.put(grant, "allow_regions", [])
+             )
+
+    assert {:error, %{"status" => "denied"}} =
+             DuckDB.execute(
+               %{"sql" => "SELECT 1", "region" => "eu-north-1'; COPY (SELECT 1) TO '/tmp/x'; --"},
+               grant
+             )
+
+    # Caller kill cleanup & concurrency-slot recovery:
+    # Kill 5 consecutive callers (> default concurrency cap of 4) and verify temp dirs are
+    # removed AND the 6th query still acquires a slot and succeeds cleanly!
+    for _ <- 1..5 do
+      before_dirs =
+        Path.wildcard(Path.join(System.tmp_dir!(), "ox_duckdb_*")) |> MapSet.new()
+
+      caller =
+        spawn(fn ->
+          DuckDB.execute(
+            %{
+              "sql" =>
+                "SELECT COUNT(*) FROM generate_series(1, 100000) a(x), generate_series(1, 100000) b(y)"
+            },
+            Map.put(grant, "max_timeout_ms", 15_000)
+          )
+        end)
+
+      created_dir =
+        Enum.reduce_while(1..40, nil, fn _, _ ->
+          now = Path.wildcard(Path.join(System.tmp_dir!(), "ox_duckdb_*")) |> MapSet.new()
+          diff = MapSet.difference(now, before_dirs) |> MapSet.to_list()
+
+          if diff != [] do
+            {:halt, hd(diff)}
+          else
+            Process.sleep(20)
+            {:cont, nil}
+          end
+        end)
+
+      assert is_binary(created_dir)
+      Process.exit(caller, :kill)
+
+      cleaned? =
+        Enum.reduce_while(1..40, false, fn _, _ ->
+          if File.exists?(created_dir) do
+            Process.sleep(40)
+            {:cont, false}
+          else
+            {:halt, true}
+          end
+        end)
+
+      assert cleaned?, "Expected DuckDB temp dir #{created_dir} to be deleted after caller kill"
+    end
+
+    assert {:ok, %{"status" => "ok", "rows" => [%{"answer" => 42}]}} =
+             DuckDB.execute(%{"sql" => "SELECT 42 AS answer"}, grant)
   end
 
   # -- 3. SQLite FTS5 Memory, KV List, Self-Only History & Automatic Compaction --

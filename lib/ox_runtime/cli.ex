@@ -32,7 +32,7 @@ defmodule OxRuntime.CLI do
 
   @spec main([String.t()]) :: :ok | {:error, term()}
   def main(argv) when is_list(argv) do
-    {opts, args, _invalid} =
+    {opts, args, invalid} =
       OptionParser.parse(argv,
         strict: [
           socket: :string,
@@ -49,23 +49,90 @@ defmodule OxRuntime.CLI do
           model: :string,
           provider: :string,
           greeting: :string,
-          allow_hosts: :string,
-          allow_services: :string,
-          allow_s3_prefixes: :string,
-          allow_s3_write_prefixes: :string,
-          allow_regions: :string,
+          allow_hosts: :keep,
+          allow_services: :keep,
+          allow_s3_prefixes: :keep,
+          allow_s3_write_prefixes: :keep,
+          allow_regions: :keep,
           no_approval: :boolean,
           no_chat: :boolean
         ]
       )
 
-    api_url = opts[:url] || System.get_env("OX_RUNTIME_API_URL")
-
-    if is_binary(api_url) and String.trim(api_url) != "" do
-      token = opts[:token] || System.get_env("OX_RUNTIME_API_TOKEN") || ""
-      run_http(String.trim_trailing(String.trim(api_url), "/"), token, args, opts)
+    if invalid != [] do
+      IO.puts(:stderr, "Invalid options: #{inspect(invalid)}")
+      {:error, {:invalid_options, invalid}}
     else
-      run_uds(args, opts)
+      explicit_url = non_empty_string(opts[:url])
+      explicit_socket = non_empty_string(opts[:socket])
+      env_url = non_empty_string(System.get_env("OX_RUNTIME_API_URL"))
+
+      cond do
+        explicit_url && explicit_socket ->
+          IO.puts(:stderr, "Cannot specify both --url and --socket")
+          {:error, :conflicting_transport_options}
+
+        explicit_url ->
+          token = (opts[:token] || System.get_env("OX_RUNTIME_API_TOKEN") || "") |> String.trim()
+          run_http(explicit_url, token, args, opts)
+
+        explicit_socket ->
+          run_uds(args, opts)
+
+        env_url ->
+          token = (opts[:token] || System.get_env("OX_RUNTIME_API_TOKEN") || "") |> String.trim()
+          run_http(env_url, token, args, opts)
+
+        true ->
+          run_uds(args, opts)
+      end
+    end
+  end
+
+  defp non_empty_string(val) when is_binary(val) do
+    trimmed = String.trim(val)
+    if trimmed == "", do: nil, else: trimmed
+  end
+
+  defp non_empty_string(_), do: nil
+
+  @doc false
+  def normalize_http_base_url(url) when is_binary(url) do
+    trimmed =
+      url
+      |> String.trim()
+      |> String.trim_trailing("/")
+      |> strip_ws_suffix()
+
+    case URI.parse(trimmed) do
+      %URI{scheme: s, host: h} when is_binary(h) and h != "" ->
+        case String.downcase(s || "") do
+          "http" -> {:ok, trimmed}
+          "https" -> {:ok, trimmed}
+          "ws" -> {:ok, "http" <> String.slice(trimmed, 2..-1//1)}
+          "wss" -> {:ok, "https" <> String.slice(trimmed, 3..-1//1)}
+          other -> {:error, {:unsupported_scheme, other}}
+        end
+
+      _ ->
+        {:error, :invalid_url}
+    end
+  end
+
+  defp strip_ws_suffix(url) do
+    if String.ends_with?(url, "/v0/ws") do
+      String.replace_suffix(url, "/v0/ws", "")
+    else
+      url
+    end
+  end
+
+  defp encode_segment(val) when is_binary(val), do: URI.encode(val, &URI.char_unreserved?/1)
+
+  defp safe_since(opts) do
+    case Keyword.get(opts, :since, 0) do
+      n when is_integer(n) and n >= 0 -> n
+      _ -> 0
     end
   end
 
@@ -146,7 +213,7 @@ defmodule OxRuntime.CLI do
         end)
 
       ["events", agent_id] ->
-        since_seq = Keyword.get(opts, :since, 0)
+        since_seq = safe_since(opts)
 
         with_socket(socket_path, fn sock ->
           case Client.request(sock, %{
@@ -230,7 +297,8 @@ defmodule OxRuntime.CLI do
           spec =
             case opts[:sha256] do
               sha when is_binary(sha) and sha != "" ->
-                put_in(spec, [Access.key("artifact", %{}), "sha256"], sha)
+                artifact = if is_map(spec["artifact"]), do: spec["artifact"], else: %{}
+                Map.put(spec, "artifact", Map.put(artifact, "sha256", sha))
 
               _ ->
                 spec
@@ -369,17 +437,31 @@ defmodule OxRuntime.CLI do
 
   # -- Remote HTTP/HTTPS + WebSocket gateway mode --
 
-  defp run_http(base_url, token, args, opts) do
+  defp run_http(raw_url, token, args, opts) do
     {:ok, _} = Application.ensure_all_started(:inets)
     {:ok, _} = Application.ensure_all_started(:ssl)
 
     case args do
       ["new"] ->
-        TerminalChat.wizard(Keyword.merge(opts, url: base_url, token: token))
+        TerminalChat.wizard(Keyword.merge(opts, url: raw_url, token: token))
 
       ["chat", target] ->
-        TerminalChat.attach(target, Keyword.merge(opts, url: base_url, token: token))
+        TerminalChat.attach(target, Keyword.merge(opts, url: raw_url, token: token))
 
+      _ ->
+        case normalize_http_base_url(raw_url) do
+          {:ok, base_url} ->
+            run_http_rest(base_url, token, args, opts)
+
+          {:error, reason} ->
+            IO.puts(:stderr, "Invalid gateway URL #{inspect(raw_url)}: #{inspect(reason)}")
+            {:error, reason}
+        end
+    end
+  end
+
+  defp run_http_rest(base_url, token, args, opts) do
+    case args do
       ["list"] ->
         case http_json(:get, "#{base_url}/v0/agents", token, nil) do
           {:ok, %{"ok" => true, "agents" => agents}} ->
@@ -427,7 +509,7 @@ defmodule OxRuntime.CLI do
         end
 
       ["status", agent_id] ->
-        case http_json(:get, "#{base_url}/v0/agents/#{URI.encode(agent_id)}", token, nil) do
+        case http_json(:get, "#{base_url}/v0/agents/#{encode_segment(agent_id)}", token, nil) do
           {:ok, %{"ok" => true} = reply} ->
             IO.puts(Jason.encode!(Map.delete(reply, "ok"), pretty: true))
             :ok
@@ -437,8 +519,8 @@ defmodule OxRuntime.CLI do
         end
 
       ["events", agent_id] ->
-        since_seq = Keyword.get(opts, :since, 0)
-        url = "#{base_url}/v0/agents/#{URI.encode(agent_id)}/events?since_seq=#{since_seq}"
+        since_seq = safe_since(opts)
+        url = "#{base_url}/v0/agents/#{encode_segment(agent_id)}/events?since_seq=#{since_seq}"
 
         case http_json(:get, url, token, nil) do
           {:ok, %{"ok" => true, "events" => events}} ->
@@ -454,7 +536,7 @@ defmodule OxRuntime.CLI do
 
       ["send", agent_id | text_parts] when text_parts != [] ->
         text = Enum.join(text_parts, " ")
-        url = "#{base_url}/v0/agents/#{URI.encode(agent_id)}/messages"
+        url = "#{base_url}/v0/agents/#{encode_segment(agent_id)}/messages"
 
         case http_json(:post, url, token, %{"text" => text, "delivery" => "queue"}) do
           {:ok, %{"ok" => true}} ->
@@ -472,7 +554,7 @@ defmodule OxRuntime.CLI do
         http_approval(base_url, token, agent_id, effect_id, "deny")
 
       ["stop", agent_id] ->
-        url = "#{base_url}/v0/agents/#{URI.encode(agent_id)}/stop"
+        url = "#{base_url}/v0/agents/#{encode_segment(agent_id)}/stop"
 
         case http_json(:post, url, token, %{}) do
           {:ok, %{"ok" => true}} ->
@@ -501,7 +583,8 @@ defmodule OxRuntime.CLI do
           spec =
             case opts[:sha256] do
               sha when is_binary(sha) and sha != "" ->
-                put_in(spec, [Access.key("artifact", %{}), "sha256"], sha)
+                artifact = if is_map(spec["artifact"]), do: spec["artifact"], else: %{}
+                Map.put(spec, "artifact", Map.put(artifact, "sha256", sha))
 
               _ ->
                 spec
@@ -525,7 +608,7 @@ defmodule OxRuntime.CLI do
 
   defp http_approval(base_url, token, agent_id, effect_id, decision) do
     url =
-      "#{base_url}/v0/agents/#{URI.encode(agent_id)}/approvals/#{URI.encode(effect_id)}"
+      "#{base_url}/v0/agents/#{encode_segment(agent_id)}/approvals/#{encode_segment(effect_id)}"
 
     case http_json(:post, url, token, %{"decision" => decision}) do
       {:ok, %{"ok" => true}} ->

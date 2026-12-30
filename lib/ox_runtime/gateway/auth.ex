@@ -68,6 +68,15 @@ defmodule OxRuntime.Gateway.Auth do
   end
 
   @doc """
+  Returns true when the authenticated principal holds an `operator:*` role.
+  """
+  @spec operator?(term()) :: boolean()
+  def operator?(principal) when is_binary(principal),
+    do: String.starts_with?(principal, "operator:")
+
+  def operator?(_), do: false
+
+  @doc """
   Returns the map of active `%{token => principal}` pairs from Application env
   and host environment variables.
   """
@@ -82,14 +91,25 @@ defmodule OxRuntime.Gateway.Auth do
     single_token =
       Application.get_env(:ox_runtime, :api_token) || System.get_env("OX_RUNTIME_API_TOKEN")
 
-    single_principal =
+    raw_principal =
       Application.get_env(:ox_runtime, :api_principal) ||
-        System.get_env("OX_RUNTIME_API_PRINCIPAL") ||
-        "operator:api"
+        System.get_env("OX_RUNTIME_API_PRINCIPAL")
+
+    single_principal =
+      case raw_principal do
+        p when is_binary(p) ->
+          case String.trim(p) do
+            "" -> "operator:api"
+            trimmed -> trimmed
+          end
+
+        _ ->
+          "operator:api"
+      end
 
     base =
       if is_binary(single_token) and String.trim(single_token) != "" do
-        %{String.trim(single_token) => to_string(single_principal)}
+        %{String.trim(single_token) => single_principal}
       else
         %{}
       end
@@ -153,7 +173,7 @@ defmodule OxRuntime.Gateway.Auth do
     bearer_token =
       Enum.find_value(protocols, fn proto ->
         if String.starts_with?(proto, "bearer.") do
-          token = String.trim_leading(proto, "bearer.")
+          token = String.replace_prefix(proto, "bearer.", "")
           if token != "", do: token, else: nil
         else
           nil

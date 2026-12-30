@@ -215,7 +215,7 @@ fn tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "duckdb_query",
-                "description": "Run a read-only analytical SQL query in a sandboxed DuckDB engine against allowlisted Hive-partitioned S3 Parquet views or prefixes. Supports SELECT, WITH, JOIN, DESCRIBE, SUMMARIZE, SHOW, and EXPLAIN.",
+                "description": "Run a read-only analytical SQL query in a sandboxed DuckDB engine against allowlisted Hive-partitioned S3 Parquet views or prefixes. Supports SELECT, WITH, JOIN, DESCRIBE, SUMMARIZE, and SHOW.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -489,8 +489,7 @@ fn build_llm_effect(state: &State, suffix: &str) -> Value {
     let mut llm_input = json!({
         "model": state.model,
         "messages": llm_messages,
-        "stream": true,
-        "max_tokens": 1024
+        "stream": true
     });
 
     if let Some(ref prov) = state.provider {
@@ -594,6 +593,23 @@ pub extern "C" fn ox_init(ptr: i32, len: i32) -> i64 {
 }
 
 const MAX_MEMORY_SUMMARY_CHARS: usize = 3500;
+const MAX_HISTORY_BYTES: usize = 512 * 1024;
+const MAX_TOOL_RESULT_CHARS: usize = 65_536;
+
+fn close_orphaned_pending_tools(state: &mut State) {
+    if state.pending_tools.is_empty() {
+        return;
+    }
+    let pending: Vec<String> = state.pending_tools.values().cloned().collect();
+    state.pending_tools.clear();
+    for tc_id in pending {
+        state.messages.push(json!({
+            "role": "tool",
+            "tool_call_id": tc_id,
+            "content": "{\"status\":\"cancelled\",\"reason\":\"interrupted_by_new_message\"}"
+        }));
+    }
+}
 
 fn append_memory_digest(summary: &mut String, dropped: &[Value]) {
     for msg in dropped {
@@ -643,6 +659,25 @@ fn trim_history(messages: &mut Vec<Value>, memory_summary: &mut String) {
         let dropped: Vec<Value> = messages.drain(0..drop_count).collect();
         append_memory_digest(memory_summary, &dropped);
     }
+
+    // Also enforce an approximate serialized byte budget so large tool responses can never
+    // permanently wedge the agent against max_state_bytes.
+    let mut est_bytes: usize = messages
+        .iter()
+        .map(|m| serde_json::to_string(m).map(|s| s.len()).unwrap_or(0))
+        .sum();
+    let mut dropped_for_size = Vec::new();
+    while est_bytes > MAX_HISTORY_BYTES && messages.len() > 2 {
+        let removed = messages.remove(0);
+        est_bytes = est_bytes.saturating_sub(
+            serde_json::to_string(&removed).map(|s| s.len()).unwrap_or(0),
+        );
+        dropped_for_size.push(removed);
+    }
+    if !dropped_for_size.is_empty() {
+        append_memory_digest(memory_summary, &dropped_for_size);
+    }
+
     // Never leave orphaned `role: "tool"` messages at the start of the window
     // (OpenAI / LiteLLM / Anthropic reject tool results without a preceding assistant tool_calls).
     while messages
@@ -667,9 +702,20 @@ fn translate_tool_call(
         .to_string();
     let func = tc.get("function").unwrap_or(&Value::Null);
     let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    if !state.enable_tools {
+        return Err(format!("tools are disabled for this agent (requested {name})"));
+    }
+    if let Some(ref allowed) = state.enabled_tools {
+        if !allowed.iter().any(|a| a == name) {
+            return Err(format!("tool {name} is not enabled for this agent"));
+        }
+    }
     let raw_args = func.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
     let args: Value = serde_json::from_str(raw_args)
         .map_err(|e| format!("invalid JSON arguments for tool {name}: {e}"))?;
+    if !args.is_object() {
+        return Err(format!("tool {name} arguments must be a JSON object"));
+    }
 
     let eff_id = format!("eff_tc_{}_{}_{}", state.turn, state.tool_round, idx);
 
@@ -977,6 +1023,11 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
 
     match event.kind.as_str() {
         "purpose.update" => {
+            let authorized = event.from == state.owner || event.from.starts_with("operator:");
+            if !authorized {
+                return err_json("purpose.update requires operator or owner principal");
+            }
+
             let next_prompt = event
                 .body
                 .get("system_prompt")
@@ -991,6 +1042,7 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
 
             state.turn += 1;
             state.system_prompt = next_prompt.to_string();
+            let char_count = state.system_prompt.chars().count();
             ok_json(json!({
                 "state": state,
                 "effects": [
@@ -1008,7 +1060,7 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                         "input": {
                             "to": reply_to,
                             "kind": "chat.message",
-                            "body": { "text": format!("Updated durable purpose/system prompt ({} chars).", state.system_prompt.len()) }
+                            "body": { "text": format!("Updated durable purpose/system prompt ({} chars).", char_count) }
                         }
                     }
                 ]
@@ -1024,19 +1076,21 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                 .body
                 .get("payload")
                 .and_then(|p| p.get("prompt").or_else(|| p.get("text")))
+                .or_else(|| event.body.get("prompt"))
+                .or_else(|| event.body.get("text"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| {
                     event
                         .body
                         .get("payload")
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "Scheduled wakeup.".to_string())
+                        .unwrap_or(&event.body)
+                        .to_string()
                 });
 
             state.turn += 1;
             state.tool_round = 0;
-            state.pending_tools.clear();
+            close_orphaned_pending_tools(&mut state);
             state.pending_reply_to = Some(state.owner.clone());
 
             state.messages.push(json!({
@@ -1061,101 +1115,106 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
 
             state.turn += 1;
             state.tool_round = 0;
-            state.pending_tools.clear();
+            close_orphaned_pending_tools(&mut state);
             state.pending_reply_to = Some(reply_to);
 
-            if let Some(url) = text.strip_prefix("fetch ") {
-                return ok_json(json!({
-                    "state": state,
-                    "effects": [{
-                        "effect_id": format!("eff_http_{}", state.turn),
-                        "kind": "http.request",
-                        "input": { "method": "GET", "url": url.trim() }
-                    }]
-                }));
-            }
+            let operator_chat = event.kind == "chat.message"
+                && (event.from == state.owner || event.from.starts_with("operator:"));
 
-            if let Some(rest) = text.strip_prefix("aws ") {
-                let mut parts = rest.splitn(2, ' ');
-                let service = parts.next().unwrap_or("s3").trim();
-                let path = parts.next().unwrap_or("/").trim();
-                return ok_json(json!({
-                    "state": state,
-                    "effects": [{
-                        "effect_id": format!("eff_aws_{}", state.turn),
-                        "kind": "aws.request",
-                        "input": { "service": service, "method": "GET", "path": path }
-                    }]
-                }));
-            }
+            if operator_chat {
+                if let Some(url) = text.strip_prefix("fetch ") {
+                    return ok_json(json!({
+                        "state": state,
+                        "effects": [{
+                            "effect_id": format!("eff_http_{}", state.turn),
+                            "kind": "http.request",
+                            "input": { "method": "GET", "url": url.trim() }
+                        }]
+                    }));
+                }
 
-            if let Some(code) = text.strip_prefix("evalcpp ") {
-                return ok_json(json!({
-                    "state": state,
-                    "effects": [{
-                        "effect_id": format!("eff_eval_{}", state.turn),
-                        "kind": "code.eval",
-                        "input": { "runtime": "cpp", "code": code }
-                    }]
-                }));
-            }
+                if let Some(rest) = text.strip_prefix("aws ") {
+                    let mut parts = rest.splitn(2, ' ');
+                    let service = parts.next().unwrap_or("s3").trim();
+                    let path = parts.next().unwrap_or("/").trim();
+                    return ok_json(json!({
+                        "state": state,
+                        "effects": [{
+                            "effect_id": format!("eff_aws_{}", state.turn),
+                            "kind": "aws.request",
+                            "input": { "service": service, "method": "GET", "path": path }
+                        }]
+                    }));
+                }
 
-            if let Some(code) = text.strip_prefix("eval ") {
-                return ok_json(json!({
-                    "state": state,
-                    "effects": [{
-                        "effect_id": format!("eff_eval_{}", state.turn),
-                        "kind": "code.eval",
-                        "input": { "runtime": "js", "code": code }
-                    }]
-                }));
-            }
+                if let Some(code) = text.strip_prefix("evalcpp ") {
+                    return ok_json(json!({
+                        "state": state,
+                        "effects": [{
+                            "effect_id": format!("eff_eval_{}", state.turn),
+                            "kind": "code.eval",
+                            "input": { "runtime": "cpp", "code": code }
+                        }]
+                    }));
+                }
 
-            if let Some(rest) = text.strip_prefix("kvput ") {
-                let mut parts = rest.splitn(2, ' ');
-                let key = parts.next().unwrap_or("").trim();
-                let val = parts.next().unwrap_or("").trim();
-                return ok_json(json!({
-                    "state": state,
-                    "effects": [{
-                        "effect_id": format!("eff_kvput_{}", state.turn),
-                        "kind": "kv.put",
-                        "input": { "key": key, "value": val }
-                    }]
-                }));
-            }
+                if let Some(code) = text.strip_prefix("eval ") {
+                    return ok_json(json!({
+                        "state": state,
+                        "effects": [{
+                            "effect_id": format!("eff_eval_{}", state.turn),
+                            "kind": "code.eval",
+                            "input": { "runtime": "js", "code": code }
+                        }]
+                    }));
+                }
 
-            if let Some(key) = text.strip_prefix("kvget ") {
-                return ok_json(json!({
-                    "state": state,
-                    "effects": [{
-                        "effect_id": format!("eff_kvget_{}", state.turn),
-                        "kind": "kv.get",
-                        "input": { "key": key.trim() }
-                    }]
-                }));
-            }
+                if let Some(rest) = text.strip_prefix("kvput ") {
+                    let mut parts = rest.splitn(2, ' ');
+                    let key = parts.next().unwrap_or("").trim();
+                    let val = parts.next().unwrap_or("").trim();
+                    return ok_json(json!({
+                        "state": state,
+                        "effects": [{
+                            "effect_id": format!("eff_kvput_{}", state.turn),
+                            "kind": "kv.put",
+                            "input": { "key": key, "value": val }
+                        }]
+                    }));
+                }
 
-            if let Some(sql) = text.strip_prefix("sql ") {
-                return ok_json(json!({
-                    "state": state,
-                    "effects": [{
-                        "effect_id": format!("eff_sql_{}", state.turn),
-                        "kind": "duckdb.query",
-                        "input": { "sql": sql.trim() }
-                    }]
-                }));
-            }
+                if let Some(key) = text.strip_prefix("kvget ") {
+                    return ok_json(json!({
+                        "state": state,
+                        "effects": [{
+                            "effect_id": format!("eff_kvget_{}", state.turn),
+                            "kind": "kv.get",
+                            "input": { "key": key.trim() }
+                        }]
+                    }));
+                }
 
-            if text == "badkv" {
-                return ok_json(json!({
-                    "state": state,
-                    "effects": [{
-                        "effect_id": format!("eff_badkv_{}", state.turn),
-                        "kind": "kv.put",
-                        "input": {}
-                    }]
-                }));
+                if let Some(sql) = text.strip_prefix("sql ") {
+                    return ok_json(json!({
+                        "state": state,
+                        "effects": [{
+                            "effect_id": format!("eff_sql_{}", state.turn),
+                            "kind": "duckdb.query",
+                            "input": { "sql": sql.trim() }
+                        }]
+                    }));
+                }
+
+                if text == "badkv" {
+                    return ok_json(json!({
+                        "state": state,
+                        "effects": [{
+                            "effect_id": format!("eff_badkv_{}", state.turn),
+                            "kind": "kv.put",
+                            "input": {}
+                        }]
+                    }));
+                }
             }
 
             state.messages.push(json!({
@@ -1186,7 +1245,19 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
 
             // If this effect was part of an active LLM tool-calling round, feed it back to the LLM.
             if let Some(tool_call_id) = state.pending_tools.remove(&effect_id) {
-                let tool_payload = serde_json::to_string(&event.body).unwrap_or_else(|_| "{}".to_string());
+                let raw_payload =
+                    serde_json::to_string(&event.body).unwrap_or_else(|_| "{}".to_string());
+                let tool_payload = if raw_payload.chars().count() > MAX_TOOL_RESULT_CHARS {
+                    let preview: String = raw_payload.chars().take(MAX_TOOL_RESULT_CHARS).collect();
+                    json!({
+                        "status": status,
+                        "truncated": true,
+                        "preview": preview
+                    })
+                    .to_string()
+                } else {
+                    raw_payload
+                };
                 state.messages.push(json!({
                     "role": "tool",
                     "tool_call_id": tool_call_id,

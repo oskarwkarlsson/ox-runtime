@@ -48,6 +48,16 @@ defmodule OxRuntime.TerminalChat do
           IO.puts(:stderr, "Failed to create agent: #{err}")
           {:error, err}
 
+        {:ok, %{"type" => "error", "error" => err}} ->
+          close(conn)
+          IO.puts(:stderr, "Failed to create agent: #{err}")
+          {:error, err}
+
+        {:ok, other} ->
+          close(conn)
+          IO.puts(:stderr, "Failed to create agent: unexpected response #{inspect(other)}")
+          {:error, {:unexpected_response, other}}
+
         {:error, reason} ->
           close(conn)
           IO.puts(:stderr, "Failed to create agent: #{inspect(reason)}")
@@ -86,27 +96,53 @@ defmodule OxRuntime.TerminalChat do
   """
   @spec connect(keyword()) :: {:ok, {:ws, WsClient.t()} | {:uds, port()}} | {:error, term()}
   def connect(opts \\ []) do
-    api_url = opts[:url] || System.get_env("OX_RUNTIME_API_URL")
+    explicit_url = non_empty_string(opts[:url])
+    explicit_socket = non_empty_string(opts[:socket])
+    env_url = non_empty_string(System.get_env("OX_RUNTIME_API_URL"))
 
-    if is_binary(api_url) and String.trim(api_url) != "" do
-      token = opts[:token] || System.get_env("OX_RUNTIME_API_TOKEN") || ""
+    cond do
+      explicit_url && explicit_socket ->
+        {:error, :conflicting_transport_options}
 
-      case WsClient.connect(String.trim(api_url), token) do
-        {:ok, client} -> {:ok, {:ws, client}}
-        {:error, reason} -> {:error, reason}
-      end
-    else
-      socket_path =
-        opts[:socket] ||
-          System.get_env("OX_RUNTIME_SOCKET_PATH") ||
-          default_socket_path()
+      explicit_url ->
+        connect_ws(explicit_url, opts)
 
-      case Client.connect(socket_path) do
-        {:ok, sock} -> {:ok, {:uds, sock}}
-        {:error, reason} -> {:error, reason}
-      end
+      explicit_socket ->
+        connect_uds(explicit_socket)
+
+      env_url ->
+        connect_ws(env_url, opts)
+
+      true ->
+        socket_path =
+          non_empty_string(System.get_env("OX_RUNTIME_SOCKET_PATH")) || default_socket_path()
+
+        connect_uds(socket_path)
     end
   end
+
+  defp connect_ws(api_url, opts) do
+    token = (opts[:token] || System.get_env("OX_RUNTIME_API_TOKEN") || "") |> String.trim()
+
+    case WsClient.connect(api_url, token) do
+      {:ok, client} -> {:ok, {:ws, client}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp connect_uds(socket_path) do
+    case Client.connect(socket_path) do
+      {:ok, sock} -> {:ok, {:uds, sock}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp non_empty_string(val) when is_binary(val) do
+    trimmed = String.trim(val)
+    if trimmed == "", do: nil, else: trimmed
+  end
+
+  defp non_empty_string(_), do: nil
 
   # -- Wizard payload builder --
 
@@ -138,11 +174,14 @@ defmodule OxRuntime.TerminalChat do
           |> maybe_put_nonempty("model", opts[:model])
           |> maybe_put_nonempty("provider", opts[:provider])
           |> maybe_put_nonempty("greeting", opts[:greeting])
-          |> maybe_put_csv("allow_hosts", opts[:allow_hosts])
-          |> maybe_put_csv("allow_services", opts[:allow_services])
-          |> maybe_put_csv("allow_s3_prefixes", opts[:allow_s3_prefixes])
-          |> maybe_put_csv("allow_s3_write_prefixes", opts[:allow_s3_write_prefixes])
-          |> maybe_put_csv("allow_regions", opts[:allow_regions])
+          |> maybe_put_list("allow_hosts", get_csv_opt(opts, :allow_hosts))
+          |> maybe_put_list("allow_services", get_csv_opt(opts, :allow_services))
+          |> maybe_put_list("allow_s3_prefixes", get_csv_opt(opts, :allow_s3_prefixes))
+          |> maybe_put_list(
+            "allow_s3_write_prefixes",
+            get_csv_opt(opts, :allow_s3_write_prefixes)
+          )
+          |> maybe_put_list("allow_regions", get_csv_opt(opts, :allow_regions))
           |> maybe_put_no_approval(opts[:no_approval])
 
         {:ok, payload}
@@ -152,27 +191,34 @@ defmodule OxRuntime.TerminalChat do
   defp build_interactive_payload(opts) do
     IO.puts("\n=== Create a new ox-runtime agent ===")
 
+    opt_hosts = get_csv_opt(opts, :allow_hosts)
+    opt_services = get_csv_opt(opts, :allow_services)
+    opt_s3_prefixes = get_csv_opt(opts, :allow_s3_prefixes)
+    opt_s3_write_prefixes = get_csv_opt(opts, :allow_s3_write_prefixes)
+    opt_regions = get_csv_opt(opts, :allow_regions)
+
     with {:ok, name} <- prompt_valid_name(opts[:name] || "architect"),
          {:ok, preset} <- prompt_preset(opts[:preset]),
-         {:ok, hosts} <- prompt_optional_hosts(preset, opts[:allow_hosts]),
+         {:ok, hosts} <- prompt_optional_hosts(preset, opt_hosts),
          {:ok, services, aws_regions} <-
-           prompt_optional_aws(preset, opts[:allow_services], opts[:allow_regions]),
+           prompt_optional_aws(preset, opt_services, opt_regions),
          {:ok, s3_prefixes, s3_write_prefixes, s3_regions} <-
            prompt_optional_s3_prefixes(
              preset,
-             opts[:allow_s3_prefixes],
-             opts[:allow_s3_write_prefixes],
-             opts[:allow_regions]
+             opt_s3_prefixes,
+             opt_s3_write_prefixes,
+             opt_regions
            ),
          {:ok, prompt} <- prompt_purpose(preset, opts[:prompt]),
          {:ok, model} <- prompt_model(opts[:model]) do
-      regions = Enum.uniq(aws_regions ++ s3_regions)
+      regions = Enum.uniq(opt_regions ++ aws_regions ++ s3_regions)
 
       payload =
         %{"name" => name, "preset" => preset}
         |> maybe_put_nonempty("prompt", prompt)
         |> maybe_put_nonempty("model", model)
         |> maybe_put_nonempty("provider", opts[:provider])
+        |> maybe_put_nonempty("greeting", opts[:greeting])
         |> maybe_put_list("allow_hosts", hosts)
         |> maybe_put_list("allow_services", services)
         |> maybe_put_list("allow_s3_prefixes", s3_prefixes)
@@ -237,9 +283,8 @@ defmodule OxRuntime.TerminalChat do
     end
   end
 
-  defp prompt_optional_hosts(preset, opt_val) when is_binary(opt_val) and opt_val != "" do
-    _ = preset
-    {:ok, parse_csv(opt_val)}
+  defp prompt_optional_hosts(_preset, opt_val) when is_list(opt_val) and opt_val != [] do
+    {:ok, opt_val}
   end
 
   defp prompt_optional_hosts(preset, _) when preset in ["researcher", "architect"] do
@@ -258,10 +303,8 @@ defmodule OxRuntime.TerminalChat do
 
   defp prompt_optional_hosts(_, _), do: {:ok, []}
 
-  defp prompt_optional_aws(preset, svc_opt, reg_opt)
-       when is_binary(svc_opt) and svc_opt != "" do
-    _ = preset
-    {:ok, parse_csv(svc_opt), parse_csv(reg_opt || "")}
+  defp prompt_optional_aws(_preset, svc_opt, reg_opt) when is_list(svc_opt) and svc_opt != [] do
+    {:ok, svc_opt, reg_opt}
   end
 
   defp prompt_optional_aws(preset, _, reg_opt) when preset in ["aws-operator", "architect"] do
@@ -277,13 +320,13 @@ defmodule OxRuntime.TerminalChat do
         {:error, :cancelled}
 
       "" ->
-        {:ok, [], []}
+        {:ok, [], reg_opt}
 
       raw_svcs ->
         svcs = parse_csv(raw_svcs)
 
-        if is_binary(reg_opt) and reg_opt != "" do
-          {:ok, svcs, parse_csv(reg_opt)}
+        if reg_opt != [] do
+          {:ok, svcs, reg_opt}
         else
           case ask_line("Allow AWS regions (comma-separated, Enter for default): ") do
             :eof -> {:error, :cancelled}
@@ -295,10 +338,9 @@ defmodule OxRuntime.TerminalChat do
 
   defp prompt_optional_aws(_, _, _), do: {:ok, [], []}
 
-  defp prompt_optional_s3_prefixes(preset, s3_opt, write_opt, reg_opt)
-       when is_binary(s3_opt) and s3_opt != "" do
-    _ = preset
-    {:ok, parse_csv(s3_opt), parse_csv(write_opt || ""), parse_csv(reg_opt || "")}
+  defp prompt_optional_s3_prefixes(_preset, s3_opt, write_opt, reg_opt)
+       when is_list(s3_opt) and s3_opt != [] do
+    {:ok, s3_opt, write_opt, reg_opt}
   end
 
   defp prompt_optional_s3_prefixes(preset, _, write_opt, reg_opt)
@@ -315,29 +357,31 @@ defmodule OxRuntime.TerminalChat do
         {:error, :cancelled}
 
       "" ->
-        {:ok, [], parse_csv(write_opt || ""), []}
+        {:ok, [], write_opt, reg_opt}
 
       raw_prefixes ->
         prefixes = parse_csv(raw_prefixes)
 
-        write_prefixes =
-          if is_binary(write_opt) and write_opt != "" do
-            parse_csv(write_opt)
+        write_res =
+          if write_opt != [] do
+            {:ok, write_opt}
           else
             case ask_line(
                    "Allow S3 write prefixes for s3_put (comma-separated, Enter for read-only): "
                  ) do
-              :eof -> []
-              raw_w -> parse_csv(raw_w)
+              :eof -> {:error, :cancelled}
+              raw_w -> {:ok, parse_csv(raw_w)}
             end
           end
 
-        if is_binary(reg_opt) and reg_opt != "" do
-          {:ok, prefixes, write_prefixes, parse_csv(reg_opt)}
-        else
-          case ask_line("Allow AWS regions for S3 (comma-separated, Enter for default): ") do
-            :eof -> {:error, :cancelled}
-            raw_regs -> {:ok, prefixes, write_prefixes, parse_csv(raw_regs)}
+        with {:ok, write_prefixes} <- write_res do
+          if reg_opt != [] do
+            {:ok, prefixes, write_prefixes, reg_opt}
+          else
+            case ask_line("Allow AWS regions for S3 (comma-separated, Enter for default): ") do
+              :eof -> {:error, :cancelled}
+              raw_regs -> {:ok, prefixes, write_prefixes, parse_csv(raw_regs)}
+            end
           end
         end
     end
@@ -403,7 +447,7 @@ defmodule OxRuntime.TerminalChat do
             %{
               agent_id: agent_id,
               name: agent_name,
-              last_approval_id: nil,
+              pending_approvals: [],
               waiters: %{}
             }
           end)
@@ -417,7 +461,7 @@ defmodule OxRuntime.TerminalChat do
         try do
           render_loop(conn, session, reader_pid, %{streamed: false})
         after
-          if Process.alive?(reader_pid), do: Process.exit(reader_pid, :normal)
+          stop_reader(reader_pid)
           if Process.alive?(session), do: Agent.stop(session, :normal, 200)
           close(conn)
         end
@@ -429,11 +473,32 @@ defmodule OxRuntime.TerminalChat do
         IO.puts(:stderr, "Failed to subscribe to #{target}: #{err}")
         {:error, err}
 
+      {:ok, %{"type" => "error", "error" => err}} ->
+        close(conn)
+        IO.puts(:stderr, "Failed to subscribe to #{target}: #{err}")
+        {:error, err}
+
+      {:ok, other} ->
+        close(conn)
+
+        IO.puts(
+          :stderr,
+          "Failed to subscribe to #{target}: unexpected response #{inspect(other)}"
+        )
+
+        {:error, {:unexpected_response, other}}
+
       {:error, reason} ->
         close(conn)
         IO.puts(:stderr, "Failed to subscribe to #{target}: #{inspect(reason)}")
         {:error, reason}
     end
+  end
+
+  defp stop_reader(pid) when is_pid(pid) do
+    Process.unlink(pid)
+    if Process.alive?(pid), do: Process.exit(pid, :kill)
+    :ok
   end
 
   defp render_loop(conn, session, reader_pid, ui) do
@@ -443,17 +508,22 @@ defmodule OxRuntime.TerminalChat do
         render_loop(conn, session, reader_pid, next_ui)
 
       {:ok, %{"type" => "reply"} = reply} ->
-        if reply["ok"] == true and Map.has_key?(reply, "replayed") and
-             is_binary(reply["agent_id"]) do
-          Agent.update(session, fn st ->
-            %{
-              st
-              | agent_id: reply["agent_id"],
-                name: reply["name"] || reply["agent_id"],
-                last_approval_id: nil
-            }
-          end)
-        end
+        next_ui =
+          if reply["ok"] == true and Map.has_key?(reply, "replayed") and
+               is_binary(reply["agent_id"]) do
+            Agent.update(session, fn st ->
+              %{
+                st
+                | agent_id: reply["agent_id"],
+                  name: reply["name"] || reply["agent_id"],
+                  pending_approvals: []
+              }
+            end)
+
+            %{ui | streamed: false}
+          else
+            ui
+          end
 
         case pop_waiter(session, reply["req_id"]) do
           pid when is_pid(pid) ->
@@ -463,7 +533,7 @@ defmodule OxRuntime.TerminalChat do
             render_unawaited_reply(reply)
         end
 
-        render_loop(conn, session, reader_pid, ui)
+        render_loop(conn, session, reader_pid, next_ui)
 
       {:ok, %{"type" => "error", "error" => err} = frame} ->
         detail = frame["detail"]
@@ -474,11 +544,11 @@ defmodule OxRuntime.TerminalChat do
         render_loop(conn, session, reader_pid, ui)
 
       {:error, :closed} ->
-        Process.exit(reader_pid, :normal)
+        stop_reader(reader_pid)
         IO.puts("\nDisconnected.")
 
       {:error, reason} ->
-        Process.exit(reader_pid, :normal)
+        stop_reader(reader_pid)
         IO.puts("\nDisconnected (#{inspect(reason)}).")
     end
   end
@@ -493,7 +563,8 @@ defmodule OxRuntime.TerminalChat do
 
   defp render_unawaited_reply(_), do: :ok
 
-  defp render_event(%{"kind" => "stream.delta", "payload" => %{"delta" => delta}}, _session, ui) do
+  defp render_event(%{"kind" => "stream.delta", "payload" => %{"delta" => delta}}, _session, ui)
+       when is_binary(delta) do
     IO.write(delta)
     %{ui | streamed: true}
   end
@@ -507,27 +578,50 @@ defmodule OxRuntime.TerminalChat do
          %{"kind" => "approval.requested", "seq" => seq, "payload" => p},
          session,
          ui
-       ) do
+       )
+       when is_map(p) do
     eff_id = p["effect_id"]
     kind = p["kind"]
-    input = p["input"] || %{}
+    input = if is_map(p["input"]), do: p["input"], else: %{}
 
-    Agent.update(session, fn st -> %{st | last_approval_id: eff_id} end)
+    if is_binary(eff_id) and eff_id != "" do
+      Agent.update(session, fn st ->
+        pending =
+          if eff_id in st.pending_approvals do
+            st.pending_approvals
+          else
+            st.pending_approvals ++ [eff_id]
+          end
+
+        %{st | pending_approvals: pending}
+      end)
+    end
 
     summary =
       case kind do
         "actor.spawn" ->
           child_name = input["name"] || "(unnamed)"
+          caps = if is_map(input["capabilities"]), do: input["capabilities"], else: %{}
+          cap_keys = caps |> Map.keys() |> Enum.sort() |> Enum.join(", ")
 
-          cap_keys =
-            input |> Map.get("capabilities", %{}) |> Map.keys() |> Enum.sort() |> Enum.join(", ")
+          prompt =
+            case input["init"] do
+              %{"system_prompt" => sp} when is_binary(sp) -> sp
+              _ -> ""
+            end
 
-          prompt = get_in(input, ["init", "system_prompt"]) || ""
           "spawn child=#{child_name} caps=[#{cap_keys}] prompt=#{inspect(truncate(prompt, 90))}"
 
         "s3.put" ->
           uri = input["uri"] || "(unknown)"
-          bytes = if is_binary(input["body"]), do: byte_size(input["body"]), else: 0
+
+          bytes =
+            cond do
+              is_binary(input["body"]) -> byte_size(input["body"])
+              not is_nil(input["body"]) -> byte_size(Jason.encode!(input["body"]))
+              true -> 0
+            end
+
           "upload #{bytes} bytes to #{uri}"
 
         _ ->
@@ -540,25 +634,33 @@ defmodule OxRuntime.TerminalChat do
     ui
   end
 
-  defp render_event(%{"kind" => "actor.spawned", "payload" => p}, _session, ui) do
+  defp render_event(%{"kind" => "actor.spawned", "payload" => p}, _session, ui) when is_map(p) do
     name = p["name"] || p["child_agent_id"]
     child_id = p["child_agent_id"]
     IO.puts("\n[spawned] #{name} (#{child_id}) — type /switch #{name} to chat")
     ui
   end
 
-  defp render_event(%{"kind" => "app.purpose_updated", "payload" => p}, _session, ui) do
+  defp render_event(%{"kind" => "app.purpose_updated", "payload" => p}, _session, ui)
+       when is_map(p) do
     prompt = p["system_prompt"] || ""
     IO.puts("\n[purpose updated] #{truncate(prompt, 140)}")
     ui
   end
 
-  defp render_event(%{"kind" => "chat.message", "seq" => _seq, "payload" => payload}, session, ui) do
+  defp render_event(%{"kind" => "chat.message", "payload" => payload}, session, ui)
+       when is_map(payload) do
     if ui.streamed do
       %{ui | streamed: false}
     else
       name = Agent.get(session, & &1.name)
-      text = get_in(payload, ["body", "text"]) || payload["text"] || Jason.encode!(payload)
+
+      text =
+        case payload["body"] do
+          %{"text" => t} when is_binary(t) -> t
+          _ -> if is_binary(payload["text"]), do: payload["text"], else: Jason.encode!(payload)
+        end
+
       IO.puts("\n[#{name}] #{text}")
       ui
     end
@@ -569,7 +671,7 @@ defmodule OxRuntime.TerminalChat do
     ui
   end
 
-  defp render_event(%{"kind" => "effect.started", "payload" => p}, _session, ui) do
+  defp render_event(%{"kind" => "effect.started", "payload" => p}, _session, ui) when is_map(p) do
     kind = p["kind"]
 
     detail =
@@ -585,7 +687,8 @@ defmodule OxRuntime.TerminalChat do
     ui
   end
 
-  defp render_event(%{"kind" => "effect.completed", "payload" => p}, _session, ui) do
+  defp render_event(%{"kind" => "effect.completed", "payload" => p}, _session, ui)
+       when is_map(p) do
     kind = p["kind"]
     status = p["status"] || "ok"
 
@@ -651,7 +754,8 @@ defmodule OxRuntime.TerminalChat do
     end
   end
 
-  defp render_event(%{"kind" => "capability.denied", "payload" => p}, _session, ui) do
+  defp render_event(%{"kind" => "capability.denied", "payload" => p}, _session, ui)
+       when is_map(p) do
     IO.puts("\n[denied] #{p["kind"]}: #{p["reason"]}")
     ui
   end
@@ -671,13 +775,25 @@ defmodule OxRuntime.TerminalChat do
   defp render_event(%{"kind" => "message.received"}, _session, ui), do: %{ui | streamed: false}
   defp render_event(%{"kind" => "usage.recorded"}, _session, ui), do: ui
 
-  defp render_event(%{"kind" => "approval.resolved", "payload" => p}, _session, ui) do
+  defp render_event(%{"kind" => "approval.resolved", "payload" => p}, session, ui)
+       when is_map(p) do
+    if is_binary(p["effect_id"]) do
+      Agent.update(session, fn st ->
+        %{st | pending_approvals: List.delete(st.pending_approvals, p["effect_id"])}
+      end)
+    end
+
     IO.puts("\n[approval] #{p["effect_id"]} -> #{p["decision"]}")
     ui
   end
 
   defp render_event(%{"kind" => kind, "seq" => seq, "payload" => payload}, _session, ui) do
     IO.puts("\n[##{seq} #{kind}] #{Jason.encode!(payload)}")
+    ui
+  end
+
+  defp render_event(ev, _session, ui) do
+    IO.puts("\n[event] #{Jason.encode!(ev)}")
     ui
   end
 
@@ -708,13 +824,13 @@ defmodule OxRuntime.TerminalChat do
             handle_list_agents(conn, session, agent_id)
             input_loop(conn, session, from_addr)
 
-          String.starts_with?(trimmed, "/switch ") ->
-            target = trimmed |> String.trim_leading("/switch ") |> String.trim()
+          trimmed == "/switch" or String.starts_with?(trimmed, "/switch ") ->
+            target = trimmed |> String.replace_prefix("/switch", "") |> String.trim()
             handle_switch(conn, session, agent_id, target)
             input_loop(conn, session, from_addr)
 
-          String.starts_with?(trimmed, "/prompt ") ->
-            text = trimmed |> String.trim_leading("/prompt ") |> String.trim()
+          trimmed == "/prompt" or String.starts_with?(trimmed, "/prompt ") ->
+            text = trimmed |> String.replace_prefix("/prompt", "") |> String.trim()
             handle_prompt_update(conn, session, agent_id, from_addr, text)
             input_loop(conn, session, from_addr)
 
@@ -723,23 +839,40 @@ defmodule OxRuntime.TerminalChat do
             input_loop(conn, session, from_addr)
 
           trimmed in ["/pause", "/resume", "/hibernate", "/stop"] ->
-            type = "agent." <> String.trim_leading(trimmed, "/")
-            _ = sync_request(conn, session, %{"type" => type, "agent_id" => agent_id})
+            type = "agent." <> String.replace_prefix(trimmed, "/", "")
+
+            case sync_request(conn, session, %{"type" => type, "agent_id" => agent_id}) do
+              {:ok, %{"ok" => true, "status" => status}} -> IO.puts("[status] #{status}")
+              {:ok, %{"ok" => true}} -> :ok
+              {:ok, %{"error" => err}} -> IO.puts("[error] #{err}")
+              {:error, reason} -> IO.puts("[error] #{inspect(reason)}")
+            end
+
             input_loop(conn, session, from_addr)
 
           trimmed == "/approve" or String.starts_with?(trimmed, "/approve ") ->
-            eff_id = extract_effect_id(trimmed, "/approve", session)
-            handle_approval(conn, session, agent_id, eff_id, "allow_once", from_addr)
+            eff_res = extract_effect_id(trimmed, "/approve", session)
+            handle_approval(conn, session, agent_id, eff_res, "allow_once", from_addr)
             input_loop(conn, session, from_addr)
 
           trimmed == "/deny" or String.starts_with?(trimmed, "/deny ") ->
-            eff_id = extract_effect_id(trimmed, "/deny", session)
-            handle_approval(conn, session, agent_id, eff_id, "deny", from_addr)
+            eff_res = extract_effect_id(trimmed, "/deny", session)
+            handle_approval(conn, session, agent_id, eff_res, "deny", from_addr)
             input_loop(conn, session, from_addr)
 
-          String.starts_with?(trimmed, "/steer ") ->
-            text = trimmed |> String.trim_leading("/steer ") |> String.trim()
-            send_chat_frame(conn, agent_id, from_addr, text, "interrupt")
+          trimmed == "/steer" or String.starts_with?(trimmed, "/steer ") ->
+            text = trimmed |> String.replace_prefix("/steer", "") |> String.trim()
+
+            if text == "" do
+              IO.puts("Usage: /steer <text>")
+            else
+              send_chat_frame(conn, agent_id, from_addr, text, "interrupt")
+            end
+
+            input_loop(conn, session, from_addr)
+
+          String.starts_with?(trimmed, "/") ->
+            IO.puts("Unknown command #{trimmed}. Type /help for available commands.")
             input_loop(conn, session, from_addr)
 
           trimmed == "" ->
@@ -776,8 +909,7 @@ defmodule OxRuntime.TerminalChat do
     if target == "" do
       IO.puts("Usage: /switch <agent-name-or-id>")
     else
-      _ = sync_request(conn, session, %{"type" => "unsubscribe", "agent_id" => current_id})
-
+      # Subscribe to target first so a lookup/transport failure never drops the active subscription.
       case sync_request(conn, session, %{
              "type" => "subscribe",
              "agent_id" => target,
@@ -787,15 +919,13 @@ defmodule OxRuntime.TerminalChat do
           new_id = sub["agent_id"] || target
           new_name = sub["name"] || new_id
 
-          Agent.update(session, fn st ->
-            %{st | agent_id: new_id, name: new_name, last_approval_id: nil}
-          end)
+          if new_id != current_id do
+            _ = sync_request(conn, session, %{"type" => "unsubscribe", "agent_id" => current_id})
+          end
 
           IO.puts("Switched to #{new_name} (#{new_id}) [replayed #{sub["replayed"] || 0}].")
 
         {:ok, %{"error" => err}} ->
-          # Re-subscribe previous agent on failure
-          _ = sync_request(conn, session, %{"type" => "subscribe", "agent_id" => current_id})
           IO.puts("[error] could not switch to #{target}: #{err}")
 
         {:error, reason} ->
@@ -861,11 +991,16 @@ defmodule OxRuntime.TerminalChat do
     end
   end
 
-  defp handle_approval(_conn, _session, _agent_id, nil, _decision, _from_addr) do
+  defp handle_approval(_conn, _session, _agent_id, :none, _decision, _from_addr) do
     IO.puts("No pending approval remembered. Specify an effect ID: /approve <effect_id>")
   end
 
-  defp handle_approval(conn, session, agent_id, eff_id, decision, from_addr) do
+  defp handle_approval(_conn, _session, _agent_id, {:ambiguous, ids}, decision, _from_addr) do
+    cmd = if decision == "deny", do: "/deny", else: "/approve"
+    IO.puts("Multiple pending approvals (#{Enum.join(ids, ", ")}). Specify: #{cmd} <effect_id>")
+  end
+
+  defp handle_approval(conn, session, agent_id, {:ok, eff_id}, decision, from_addr) do
     case sync_request(conn, session, %{
            "type" => "approval.decision",
            "agent_id" => agent_id,
@@ -875,7 +1010,7 @@ defmodule OxRuntime.TerminalChat do
          }) do
       {:ok, %{"ok" => true}} ->
         Agent.update(session, fn st ->
-          if st.last_approval_id == eff_id, do: %{st | last_approval_id: nil}, else: st
+          %{st | pending_approvals: List.delete(st.pending_approvals, eff_id)}
         end)
 
         :ok
@@ -889,27 +1024,33 @@ defmodule OxRuntime.TerminalChat do
   end
 
   defp extract_effect_id(trimmed, prefix, session) do
-    rest = trimmed |> String.trim_leading(prefix) |> String.trim()
+    rest = trimmed |> String.replace_prefix(prefix, "") |> String.trim()
 
     if rest != "" do
-      rest
+      {:ok, rest}
     else
-      Agent.get(session, & &1.last_approval_id)
+      case Agent.get(session, & &1.pending_approvals) do
+        [] -> :none
+        [only] -> {:ok, only}
+        many -> {:ambiguous, many}
+      end
     end
   end
 
   defp send_chat_frame(conn, agent_id, from_addr, text, delivery) do
-    _ =
-      send_frame(conn, %{
-        "type" => "message",
-        "id" => ID.generate("msg"),
-        "from" => from_addr,
-        "to" => agent_id,
-        "kind" => "chat.message",
-        "delivery" => delivery,
-        "body" => %{"text" => text},
-        "ts_ms" => System.system_time(:millisecond)
-      })
+    case send_frame(conn, %{
+           "type" => "message",
+           "id" => ID.generate("msg"),
+           "from" => from_addr,
+           "to" => agent_id,
+           "kind" => "chat.message",
+           "delivery" => delivery,
+           "body" => %{"text" => text},
+           "ts_ms" => System.system_time(:millisecond)
+         }) do
+      :ok -> :ok
+      {:error, reason} -> IO.puts("[error] failed to send message: #{inspect(reason)}")
+    end
   end
 
   defp sync_request(conn, session, frame, timeout \\ 5_000) do
@@ -984,7 +1125,18 @@ defmodule OxRuntime.TerminalChat do
 
   # -- Helpers --
 
+  defp get_csv_opt(opts, key) when is_list(opts) do
+    opts
+    |> Keyword.get_values(key)
+    |> Enum.flat_map(&parse_csv/1)
+    |> Enum.uniq()
+  end
+
   defp parse_csv(nil), do: []
+
+  defp parse_csv(list) when is_list(list) do
+    list |> Enum.flat_map(&parse_csv/1) |> Enum.uniq()
+  end
 
   defp parse_csv(str) when is_binary(str) do
     str
@@ -1002,8 +1154,6 @@ defmodule OxRuntime.TerminalChat do
 
   defp maybe_put_list(map, _key, []), do: map
   defp maybe_put_list(map, key, list) when is_list(list), do: Map.put(map, key, list)
-
-  defp maybe_put_csv(map, key, raw), do: maybe_put_list(map, key, parse_csv(raw))
 
   defp maybe_put_no_approval(map, true), do: Map.put(map, "require_approval", false)
   defp maybe_put_no_approval(map, _), do: map

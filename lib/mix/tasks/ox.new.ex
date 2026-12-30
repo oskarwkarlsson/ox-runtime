@@ -47,7 +47,7 @@ defmodule Mix.Tasks.Ox.New do
 
   @impl true
   def run(args) do
-    {opts, _positional, _invalid} =
+    {opts, _positional, invalid} =
       OptionParser.parse(args,
         strict: [
           socket: :string,
@@ -60,15 +60,19 @@ defmodule Mix.Tasks.Ox.New do
           model: :string,
           provider: :string,
           greeting: :string,
-          allow_hosts: :string,
-          allow_services: :string,
-          allow_s3_prefixes: :string,
-          allow_s3_write_prefixes: :string,
-          allow_regions: :string,
+          allow_hosts: :keep,
+          allow_services: :keep,
+          allow_s3_prefixes: :keep,
+          allow_s3_write_prefixes: :keep,
+          allow_regions: :keep,
           no_approval: :boolean,
           no_chat: :boolean
         ]
       )
+
+    if invalid != [] do
+      Mix.raise("ox.new invalid options: #{inspect(invalid)}")
+    end
 
     case TerminalChat.wizard(opts) do
       :ok -> :ok

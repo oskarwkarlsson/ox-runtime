@@ -46,6 +46,8 @@ spec:
             # RELEASE_DISTRIBUTION=sname and mount/inject RELEASE_COOKIE from a Secret.
             - name: RELEASE_DISTRIBUTION
               value: none
+            - name: ERL_CRASH_DUMP
+              value: /dev/null
             - name: OX_RUNTIME_DATA_DIR
               value: /data
             - name: OX_RUNTIME_HEALTH_PORT
@@ -133,4 +135,4 @@ spec:
             claimName: ox-runtime-data
         - name: tmp
           emptyDir:
-            sizeLimit: 256Mi
+            sizeLimit: 1Gi

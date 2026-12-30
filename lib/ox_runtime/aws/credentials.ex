@@ -82,14 +82,14 @@ defmodule OxRuntime.Aws.Credentials do
       env_creds = from_env() ->
         {:ok, env_creds, :never}
 
-      uri = System.get_env("AWS_CONTAINER_CREDENTIALS_FULL_URI") ->
+      uri = non_empty_env("AWS_CONTAINER_CREDENTIALS_FULL_URI") ->
         from_container_uri(uri)
 
-      rel = System.get_env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") ->
+      rel = non_empty_env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") ->
         from_container_uri("http://169.254.170.2" <> rel)
 
-      token_file = System.get_env("AWS_WEB_IDENTITY_TOKEN_FILE") ->
-        role_arn = System.get_env("AWS_ROLE_ARN")
+      token_file = non_empty_env("AWS_WEB_IDENTITY_TOKEN_FILE") ->
+        role_arn = non_empty_env("AWS_ROLE_ARN")
         from_web_identity(token_file, role_arn)
 
       true ->
@@ -97,15 +97,28 @@ defmodule OxRuntime.Aws.Credentials do
     end
   end
 
-  defp from_env do
-    ak = System.get_env("AWS_ACCESS_KEY_ID")
-    sk = System.get_env("AWS_SECRET_ACCESS_KEY")
+  defp non_empty_env(var) do
+    case System.get_env(var) do
+      val when is_binary(val) ->
+        case String.trim(val) do
+          "" -> nil
+          trimmed -> trimmed
+        end
 
-    if is_binary(ak) and ak != "" and is_binary(sk) and sk != "" do
+      _ ->
+        nil
+    end
+  end
+
+  defp from_env do
+    ak = non_empty_env("AWS_ACCESS_KEY_ID")
+    sk = non_empty_env("AWS_SECRET_ACCESS_KEY")
+
+    if is_binary(ak) and is_binary(sk) do
       %{
         access_key_id: ak,
         secret_access_key: sk,
-        session_token: System.get_env("AWS_SESSION_TOKEN")
+        session_token: non_empty_env("AWS_SESSION_TOKEN")
       }
     else
       nil

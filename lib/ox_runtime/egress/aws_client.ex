@@ -16,6 +16,8 @@ defmodule OxRuntime.Egress.AwsClient do
   @default_max_bytes 1_048_576
   @default_timeout_ms 10_000
   @blocked_guest_headers ~w(connection content-length transfer-encoding proxy-authorization)
+  @region_regex ~r/\A[a-z]{2}(?:-[a-z]+)+-\d+\z/
+  @host_regex ~r/\A[a-zA-Z0-9.-]+\z/
 
   @spec execute(map(), map()) :: {:ok, map()} | {:error, map()}
   def execute(input, grant) when is_map(input) and is_map(grant) do
@@ -27,7 +29,8 @@ defmodule OxRuntime.Egress.AwsClient do
     headers = Map.get(input, "headers", %{})
     body = normalize_body(Map.get(input, "body"))
     host_override = Map.get(input, "host")
-    max_bytes = Map.get(grant, "max_response_bytes", @default_max_bytes)
+    max_bytes = positive_int(Map.get(grant, "max_response_bytes"), @default_max_bytes)
+    timeout_ms = positive_int(Map.get(grant, "max_timeout_ms"), @default_timeout_ms)
 
     sanitized_headers = sanitize_guest_headers(headers)
 
@@ -39,7 +42,7 @@ defmodule OxRuntime.Egress.AwsClient do
          :ok <- check_target(sanitized_headers, grant),
          :ok <- check_action(query, body, sanitized_headers, grant),
          {:ok, uri, req_opts} <- build_uri(service, region, host_override, path, query, grant),
-         {:ok, creds} <- Credentials.fetch() do
+         {:ok, creds} <- fetch_creds() do
       signed_headers = SigV4.sign(method, uri, sanitized_headers, body, service, region, creds)
       header_map = Map.new(signed_headers)
 
@@ -48,7 +51,7 @@ defmodule OxRuntime.Egress.AwsClient do
         uri,
         header_map,
         body,
-        @default_timeout_ms,
+        timeout_ms,
         max_bytes,
         req_opts
       )
@@ -60,6 +63,16 @@ defmodule OxRuntime.Egress.AwsClient do
         {:error, %{"status" => "error", "reason" => inspect(reason)}}
     end
   end
+
+  defp fetch_creds do
+    case Credentials.fetch() do
+      {:ok, creds} -> {:ok, creds}
+      {:error, _reason} -> {:error, :pod_iam_credentials_unavailable}
+    end
+  end
+
+  defp positive_int(n, _default) when is_integer(n) and n > 0, do: n
+  defp positive_int(_, default), do: default
 
   defp check_service("", _grant), do: {:error, "missing aws service"}
 
@@ -74,12 +87,22 @@ defmodule OxRuntime.Egress.AwsClient do
   end
 
   defp check_region(region, grant) do
-    allowed = Map.get(grant, "allow_regions") || [Credentials.default_region()]
+    allowed =
+      case Map.fetch(grant, "allow_regions") do
+        {:ok, list} when is_list(list) -> list
+        :error -> [Credentials.default_region()]
+        _ -> []
+      end
 
-    if is_list(allowed) and region in allowed do
-      :ok
-    else
-      {:error, "aws region #{region} not allowed"}
+    cond do
+      not (is_binary(region) and Regex.match?(@region_regex, region)) ->
+        {:error, "invalid aws region #{inspect(region)}"}
+
+      region in allowed ->
+        :ok
+
+      true ->
+        {:error, "aws region #{region} not allowed"}
     end
   end
 
@@ -104,6 +127,9 @@ defmodule OxRuntime.Egress.AwsClient do
         else
           {:error, "aws path #{path} not in allow_path_prefixes"}
         end
+
+      _ ->
+        {:error, "invalid allow_path_prefixes in grant"}
     end
   end
 
@@ -127,6 +153,9 @@ defmodule OxRuntime.Egress.AwsClient do
               {:error, "aws target #{target} not in allow_targets"}
             end
         end
+
+      _ ->
+        {:error, "invalid allow_targets in grant"}
     end
   end
 
@@ -151,23 +180,16 @@ defmodule OxRuntime.Egress.AwsClient do
 
             {:error, "aws action #{disallowed} not in allow_actions"}
         end
+
+      _ ->
+        {:error, "invalid allow_actions in grant"}
     end
   end
 
-  defp extract_actions(query, body, headers) do
+  defp extract_actions(query, body, _headers) do
     query_actions = decode_action_params(query)
-
-    content_type = headers |> find_header("content-type") |> to_string() |> String.downcase()
-
-    body_actions =
-      if body != "" and
-           (content_type == "" or
-              String.contains?(content_type, "application/x-www-form-urlencoded")) do
-        decode_action_params(body)
-      else
-        []
-      end
-
+    # Inspect body for Action= regardless of Content-Type to prevent content-type smuggling
+    body_actions = if is_binary(body) and body != "", do: decode_action_params(body), else: []
     query_actions ++ body_actions
   end
 
@@ -218,22 +240,27 @@ defmodule OxRuntime.Egress.AwsClient do
         host = host_override || default_host
         allowed_hosts = Map.get(grant, "allow_hosts") || [default_host]
 
-        if HttpClient.host_allowed?(host, allowed_hosts) do
-          uri = %URI{
-            scheme: "https",
-            host: host,
-            port: 443,
-            path: if(path == "", do: "/", else: path),
-            query: if(query == "", do: nil, else: query)
-          }
+        cond do
+          not (is_binary(host) and Regex.match?(@host_regex, host)) ->
+            {:error, "invalid aws host #{inspect(host)}"}
 
-          case HttpClient.resolve_and_check_ssrf(host) do
-            {:ok, ip} -> {:ok, uri, [connect_ip: ip, sni_host: host]}
-            :ok -> {:ok, uri, []}
-            {:error, reason} -> {:error, reason}
-          end
-        else
-          {:error, "aws host #{host} not allowed"}
+          HttpClient.host_allowed?(host, allowed_hosts) ->
+            uri = %URI{
+              scheme: "https",
+              host: host,
+              port: 443,
+              path: if(path == "", do: "/", else: path),
+              query: if(query == "", do: nil, else: query)
+            }
+
+            case HttpClient.resolve_and_check_ssrf(host) do
+              {:ok, ip} -> {:ok, uri, [connect_ip: ip, sni_host: host]}
+              :ok -> {:ok, uri, []}
+              {:error, reason} -> {:error, reason}
+            end
+
+          true ->
+            {:error, "aws host #{host} not allowed"}
         end
     end
   end
@@ -241,7 +268,7 @@ defmodule OxRuntime.Egress.AwsClient do
   defp encode_query(nil), do: ""
   defp encode_query(""), do: ""
   defp encode_query(q) when is_binary(q), do: q
-  defp encode_query(q) when is_map(q), do: URI.encode_query(q)
+  defp encode_query(q) when is_map(q), do: URI.encode_query(q, :rfc3986)
 
   defp normalize_body(nil), do: ""
   defp normalize_body(b) when is_binary(b), do: b

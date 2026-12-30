@@ -86,7 +86,7 @@ RUN mix compile && mix release
 FROM debian:bookworm-20250317-slim AS runtime
 
 RUN apt-get update -y && \
-    apt-get install -y --no-install-recommends libstdc++6 openssl libncurses6 ca-certificates && \
+    apt-get install -y --no-install-recommends libstdc++6 openssl libncurses6 ca-certificates procps && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --gid 1000 ox && \
     useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin ox && \
@@ -97,6 +97,7 @@ ENV LANG=C.UTF-8 \
     HOME=/tmp \
     RELEASE_TMP=/tmp \
     RELEASE_DISTRIBUTION=none \
+    ERL_CRASH_DUMP=/dev/null \
     OX_RUNTIME_DATA_DIR=/data \
     OX_RUNTIME_HEALTH_PORT=8080 \
     OX_RUNTIME_API_PORT=4000 \
@@ -104,12 +105,12 @@ ENV LANG=C.UTF-8 \
     OX_RUNTIME_DUCKDB_EXTENSION_DIR=/app/priv/duckdb_extensions
 
 WORKDIR /app
-COPY --from=builder --chown=1000:1000 /app/_build/prod/rel/ox_runtime ./
-COPY --from=wasm-builder --chown=1000:1000 /src/guests/eval_js/target/wasm32-unknown-unknown/release/eval_js.wasm /app/priv/evaluators/eval_js.wasm
-COPY --from=wasm-builder --chown=1000:1000 /src/guests/chat_agent/target/wasm32-unknown-unknown/release/chat_agent.wasm /app/priv/guests/chat_agent.wasm
-COPY --from=ftlc-builder --chown=1000:1000 /src/ftlc/build/wasm32-wasi/ftlc.wasm /app/priv/evaluators/ftlc.wasm
-COPY --from=duckdb-builder --chown=1000:1000 /usr/local/bin/duckdb /usr/local/bin/duckdb
-COPY --from=duckdb-builder --chown=1000:1000 /opt/duckdb_extensions /app/priv/duckdb_extensions
+COPY --from=builder --chown=0:0 /app/_build/prod/rel/ox_runtime ./
+COPY --from=wasm-builder --chown=0:0 /src/guests/eval_js/target/wasm32-unknown-unknown/release/eval_js.wasm /app/priv/evaluators/eval_js.wasm
+COPY --from=wasm-builder --chown=0:0 /src/guests/chat_agent/target/wasm32-unknown-unknown/release/chat_agent.wasm /app/priv/guests/chat_agent.wasm
+COPY --from=ftlc-builder --chown=0:0 /src/ftlc/build/wasm32-wasi/ftlc.wasm /app/priv/evaluators/ftlc.wasm
+COPY --from=duckdb-builder --chown=0:0 /usr/local/bin/duckdb /usr/local/bin/duckdb
+COPY --from=duckdb-builder --chown=0:0 /opt/duckdb_extensions /app/priv/duckdb_extensions
 
 USER 1000:1000
 VOLUME ["/data"]

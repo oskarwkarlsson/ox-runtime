@@ -24,8 +24,15 @@ spec:
     #     - protocol: TCP
     #       port: 4000
   egress:
-    # DNS
-    - ports:
+    # Cluster DNS only (CoreDNS in kube-system; avoids unrestricted UDP/TCP 53 exfiltration)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
         - protocol: UDP
           port: 53
         - protocol: TCP
@@ -36,25 +43,32 @@ spec:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
+              - 0.0.0.0/8
               - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
               - 172.16.0.0/12
               - 192.168.0.0/16
-              - 169.254.0.0/16
+              - 224.0.0.0/4
       ports:
         - protocol: TCP
           port: 443
     # Uncomment if your cluster runs an in-cluster LiteLLM proxy Service on port 4000:
     # - to:
-    #     - podSelector:
+    #     - namespaceSelector:
+    #         matchLabels:
+    #           kubernetes.io/metadata.name: default
+    #       podSelector:
     #         matchLabels:
     #           app: litellm
     #   ports:
     #     - protocol: TCP
     #       port: 4000
     #
-    # Allow EKS Pod Identity / IMDS ONLY at the host/pod level (never reachable from WASM,
-    # which has no socket/WASI imports and is blocked by CapabilityProxy SSRF filtering).
-    # Uncomment if your cluster uses EKS Pod Identity (169.254.170.23):
+    # Allow EKS Pod Identity ONLY at the host/pod level (never reachable from WASM,
+    # HttpClient SSRF filter, or DuckDB which disables LocalFileSystem + HTTPFileSystem).
+    # Uncomment if your cluster uses EKS Pod Identity (169.254.170.23, or fd00:ec2::23 on IPv6):
     # - to:
     #     - ipBlock:
     #         cidr: 169.254.170.23/32

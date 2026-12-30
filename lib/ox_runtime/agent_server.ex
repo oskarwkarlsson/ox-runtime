@@ -15,7 +15,7 @@ defmodule OxRuntime.AgentServer do
 
   use GenServer
 
-  alias OxRuntime.{ArtifactCache, CapabilityProxy, EventBus, LlmProvider, Store}
+  alias OxRuntime.{ArtifactCache, CapabilityProxy, EventBus, LlmProvider, Store, TimerWheel}
   alias OxRuntime.Egress.{AwsClient, CodeEvaluator, DuckDB, FtlcCompiler, HttpClient, S3Client}
   alias OxRuntime.Wasm.Runner
 
@@ -34,6 +34,7 @@ defmodule OxRuntime.AgentServer do
     :seq,
     :runner,
     :idle_timer_ref,
+    turn_gen: 0,
     spent_usd: 0.0,
     spawned_children: 0,
     pending_approvals: %{},
@@ -99,52 +100,74 @@ defmodule OxRuntime.AgentServer do
 
   @impl true
   def init({agent_id, {:spawn, spec, init_config}}) do
+    init({agent_id, {:spawn, spec, init_config, []}})
+  end
+
+  def init({agent_id, {:spawn, spec, init_config, opts}}) do
     sha256 = get_in(spec, ["artifact", "sha256"])
     version = get_in(spec, ["artifact", "version"]) || "0.1.0"
     limits = Map.get(spec, "limits", %{})
 
     with {:ok, %{bytes: bytes}} <- ArtifactCache.get_bytes(sha256),
-         {:ok, runner} <- Runner.start(bytes, sha256, limits),
-         {:ok, %{state: init_state, effects: effects, fuel_used: fuel_used}} <-
-           Runner.init_guest(runner, init_config) do
-      now = System.system_time(:millisecond)
-      state_json = Jason.encode!(init_state)
+         {:ok, runner} <- Runner.start(bytes, sha256, limits) do
+      case Runner.init_guest(runner, init_config) do
+        {:ok, %{state: init_state, effects: effects, fuel_used: fuel_used}} ->
+          state_json = Jason.encode!(init_state)
 
-      :ok =
-        Store.upsert_agent(%{
-          agent_id: agent_id,
-          name: Map.get(spec, "name"),
-          spec: spec,
-          status: "idle",
-          artifact_sha256: sha256,
-          artifact_version: version,
-          last_seq: 0,
-          created_at_ms: now,
-          updated_at_ms: now
-        })
+          if byte_size(state_json) > max_state_bytes(spec) do
+            Runner.stop(runner)
+            {:stop, :state_too_large}
+          else
+            now = System.system_time(:millisecond)
 
-      {:ok, start_event} =
-        emit_event(agent_id, "lifecycle.started", %{
-          "artifact_sha256" => sha256,
-          "artifact_version" => version,
-          "fuel_used" => fuel_used
-        })
+            case Store.insert_agent(
+                   %{
+                     agent_id: agent_id,
+                     name: Map.get(spec, "name"),
+                     spec: spec,
+                     status: "idle",
+                     artifact_sha256: sha256,
+                     artifact_version: version,
+                     last_seq: 0,
+                     created_at_ms: now,
+                     updated_at_ms: now
+                   },
+                   opts
+                 ) do
+              :ok ->
+                {:ok, start_event} =
+                  emit_event(agent_id, "lifecycle.started", %{
+                    "artifact_sha256" => sha256,
+                    "artifact_version" => version,
+                    "fuel_used" => fuel_used
+                  })
 
-      :ok = Store.put_checkpoint(agent_id, start_event["seq"], version, state_json)
+                :ok = Store.put_checkpoint(agent_id, start_event["seq"], version, state_json)
 
-      state = %__MODULE__{
-        agent_id: agent_id,
-        spec: spec,
-        status: "idle",
-        artifact_sha256: sha256,
-        artifact_version: version,
-        state_json: state_json,
-        seq: start_event["seq"],
-        runner: runner
-      }
+                state = %__MODULE__{
+                  agent_id: agent_id,
+                  spec: spec,
+                  status: "idle",
+                  artifact_sha256: sha256,
+                  artifact_version: version,
+                  state_json: state_json,
+                  seq: start_event["seq"],
+                  runner: runner
+                }
 
-      state = dispatch_effects(state, effects)
-      {:ok, reset_idle_timer(state)}
+                state = dispatch_effects(state, effects)
+                {:ok, reset_idle_timer(state)}
+
+              {:error, reason} ->
+                Runner.stop(runner)
+                {:stop, reason}
+            end
+          end
+
+        {:error, reason} ->
+          Runner.stop(runner)
+          {:stop, reason}
+      end
     else
       {:error, reason} -> {:stop, reason}
     end
@@ -158,7 +181,8 @@ defmodule OxRuntime.AgentServer do
          {:ok, runner} <-
            Runner.start(bytes, agent.artifact_sha256, Map.get(agent.spec, "limits", %{})) do
       now = System.system_time(:millisecond)
-      :ok = Store.update_agent_status(agent_id, "idle", now)
+      restored_status = if agent.status == "paused", do: "paused", else: "idle"
+      :ok = Store.update_agent_status(agent_id, restored_status, now)
 
       pending_approvals =
         agent_id
@@ -178,7 +202,7 @@ defmodule OxRuntime.AgentServer do
       state = %__MODULE__{
         agent_id: agent_id,
         spec: agent.spec,
-        status: "idle",
+        status: restored_status,
         artifact_sha256: agent.artifact_sha256,
         artifact_version: agent.artifact_version,
         state_json: cp.state_json,
@@ -228,10 +252,11 @@ defmodule OxRuntime.AgentServer do
   end
 
   def handle_call(:pause, _from, state) do
+    state = cancel_in_flight(state, "agent_paused")
     now = System.system_time(:millisecond)
     :ok = Store.update_agent_status(state.agent_id, "paused", now)
     {_ev, state} = emit_and_track(state, "lifecycle.paused", %{})
-    {:reply, :ok, cancel_idle_timer(%{state | status: "paused"})}
+    {:reply, :ok, cancel_idle_timer(%{state | status: "paused", turn_gen: state.turn_gen + 1})}
   end
 
   def handle_call(:resume, _from, state) do
@@ -245,11 +270,12 @@ defmodule OxRuntime.AgentServer do
 
   def handle_call(:hibernate, _from, state) do
     now = System.system_time(:millisecond)
+    persisted_status = if state.status == "paused", do: "paused", else: "hibernated"
 
     :ok =
       Store.put_checkpoint(state.agent_id, state.seq, state.artifact_version, state.state_json)
 
-    :ok = Store.update_agent_status(state.agent_id, "hibernated", now)
+    :ok = Store.update_agent_status(state.agent_id, persisted_status, now)
     {_ev, state} = emit_and_track(state, "lifecycle.hibernated", %{"checkpoint_seq" => state.seq})
     Registry.unregister(OxRuntime.Registry, state.agent_id)
     {:stop, :normal, :ok, cancel_idle_timer(state)}
@@ -258,11 +284,12 @@ defmodule OxRuntime.AgentServer do
   def handle_call(:drain, _from, state) do
     state = cancel_in_flight(state, "runtime_drain")
     now = System.system_time(:millisecond)
+    persisted_status = if state.status == "paused", do: "paused", else: "hibernated"
 
     :ok =
       Store.put_checkpoint(state.agent_id, state.seq, state.artifact_version, state.state_json)
 
-    :ok = Store.update_agent_status(state.agent_id, "hibernated", now)
+    :ok = Store.update_agent_status(state.agent_id, persisted_status, now)
 
     {_ev, state} =
       emit_and_track(state, "lifecycle.hibernated", %{
@@ -276,6 +303,8 @@ defmodule OxRuntime.AgentServer do
 
   def handle_call(:stop, _from, state) do
     state = cancel_in_flight(state, "agent_stopped")
+    _ = TimerWheel.cancel_all(state.agent_id)
+    _ = Store.delete_approvals_for_agent(state.agent_id)
     now = System.system_time(:millisecond)
     :ok = Store.update_agent_status(state.agent_id, "terminated", now)
     {_ev, state} = emit_and_track(state, "lifecycle.terminated", %{})
@@ -287,40 +316,74 @@ defmodule OxRuntime.AgentServer do
     limits = Map.get(state.spec, "limits", %{})
 
     with {:ok, %{bytes: bytes}} <- ArtifactCache.get_bytes(new_sha256),
-         {:ok, new_runner} <- Runner.start(bytes, new_sha256, limits),
-         {:ok, %{state: migrated_state, fuel_used: fuel_used}} <-
-           Runner.migrate(new_runner, state.artifact_version, state.state_json) do
-      new_state_json = Jason.encode!(migrated_state)
-      now = System.system_time(:millisecond)
+         {:ok, new_runner} <- Runner.start(bytes, new_sha256, limits) do
+      case Runner.migrate(new_runner, state.artifact_version, state.state_json) do
+        {:ok, %{state: migrated_state, fuel_used: fuel_used}} ->
+          new_state_json = Jason.encode!(migrated_state)
 
-      new_spec =
-        state.spec
-        |> put_in(["artifact", "sha256"], new_sha256)
-        |> put_in(["artifact", "version"], new_version)
+          if byte_size(new_state_json) > max_state_bytes(state.spec) do
+            Runner.stop(new_runner)
 
-      {ev, state} =
-        emit_and_track(state, "lifecycle.upgraded", %{
-          "from_version" => state.artifact_version,
-          "to_version" => new_version,
-          "from_sha256" => state.artifact_sha256,
-          "to_sha256" => new_sha256,
-          "fuel_used" => fuel_used
-        })
+            {_ev, state} =
+              emit_and_track(state, "lifecycle.upgrade_failed", %{
+                "target_version" => new_version,
+                "reason" => "state_too_large"
+              })
 
-      :ok = Store.put_checkpoint(state.agent_id, ev["seq"], new_version, new_state_json)
-      :ok = Store.update_agent_artifact(state.agent_id, new_sha256, new_version, now)
-      if state.runner != nil, do: Runner.stop(state.runner)
+            {:reply, {:error, :state_too_large}, state}
+          else
+            now = System.system_time(:millisecond)
 
-      next_state = %{
-        state
-        | spec: new_spec,
-          artifact_sha256: new_sha256,
-          artifact_version: new_version,
-          state_json: new_state_json,
-          runner: new_runner
-      }
+            new_spec =
+              state.spec
+              |> put_in(["artifact", "sha256"], new_sha256)
+              |> put_in(["artifact", "version"], new_version)
 
-      {:reply, :ok, reset_idle_timer(next_state)}
+            {ev, state} =
+              emit_and_track(state, "lifecycle.upgraded", %{
+                "from_version" => state.artifact_version,
+                "to_version" => new_version,
+                "from_sha256" => state.artifact_sha256,
+                "to_sha256" => new_sha256,
+                "fuel_used" => fuel_used
+              })
+
+            :ok = Store.put_checkpoint(state.agent_id, ev["seq"], new_version, new_state_json)
+
+            :ok =
+              Store.update_agent_artifact_and_spec(
+                state.agent_id,
+                new_sha256,
+                new_version,
+                new_spec,
+                now
+              )
+
+            if state.runner != nil, do: Runner.stop(state.runner)
+
+            next_state = %{
+              state
+              | spec: new_spec,
+                artifact_sha256: new_sha256,
+                artifact_version: new_version,
+                state_json: new_state_json,
+                runner: new_runner
+            }
+
+            {:reply, :ok, reset_idle_timer(next_state)}
+          end
+
+        {:error, reason} ->
+          Runner.stop(new_runner)
+
+          {_ev, state} =
+            emit_and_track(state, "lifecycle.upgrade_failed", %{
+              "target_version" => new_version,
+              "reason" => inspect(reason)
+            })
+
+          {:reply, {:error, reason}, state}
+      end
     else
       {:error, reason} ->
         {_ev, state} =
@@ -331,6 +394,14 @@ defmodule OxRuntime.AgentServer do
 
         {:reply, {:error, reason}, state}
     end
+  end
+
+  def handle_call(
+        {:resolve_approval, _effect_id, _decision, _from},
+        _from_caller,
+        %__MODULE__{status: "paused"} = state
+      ) do
+    {:reply, {:error, :agent_paused}, state}
   end
 
   def handle_call({:resolve_approval, effect_id, decision, from}, _from, state) do
@@ -373,9 +444,16 @@ defmodule OxRuntime.AgentServer do
             state
           end
 
+        state = %{state | turn_gen: state.turn_gen + 1}
+
         case run_step(state, message) do
-          {:ok, next_state} -> {:reply, :ok, reset_idle_timer(next_state)}
-          {:error, reason, next_state} -> {:reply, {:error, reason}, reset_idle_timer(next_state)}
+          {:ok, next_state} ->
+            next_state = maybe_drain_pending_messages(next_state)
+            {:reply, :ok, reset_idle_timer(next_state)}
+
+          {:error, reason, next_state} ->
+            next_state = maybe_drain_pending_messages(next_state)
+            {:reply, {:error, reason}, reset_idle_timer(next_state)}
         end
 
       map_size(state.in_flight_tasks) > 0 ->
@@ -567,7 +645,12 @@ defmodule OxRuntime.AgentServer do
 
               {result_body, state}
 
-            {:error, err} ->
+            {:error, raw_err} ->
+              err =
+                if is_map(raw_err),
+                  do: raw_err,
+                  else: %{"status" => "error", "reason" => inspect(raw_err)}
+
               event_kind =
                 if err["status"] == "denied", do: "capability.denied", else: "effect.completed"
 
@@ -682,17 +765,25 @@ defmodule OxRuntime.AgentServer do
     end
   end
 
-  def handle_info({:immediate_effect_result, effect_id, _kind, result_body}, state) do
-    effect_msg = effect_result_message(state.agent_id, effect_id, result_body)
+  def handle_info({:immediate_effect_result, gen, effect_id, _kind, result_body}, state) do
+    if gen != state.turn_gen or state.status == "paused" do
+      {:noreply, state}
+    else
+      effect_msg = effect_result_message(state.agent_id, effect_id, result_body)
 
-    state =
-      case run_step(state, effect_msg) do
-        {:ok, next_state} -> next_state
-        {:error, _reason, next_state} -> next_state
-      end
+      state =
+        case run_step(state, effect_msg) do
+          {:ok, next_state} -> next_state
+          {:error, _reason, next_state} -> next_state
+        end
 
-    state = maybe_drain_pending_messages(state)
-    {:noreply, reset_idle_timer(state)}
+      state = maybe_drain_pending_messages(state)
+      {:noreply, reset_idle_timer(state)}
+    end
+  end
+
+  def handle_info({:immediate_effect_result, effect_id, kind, result_body}, state) do
+    handle_info({:immediate_effect_result, state.turn_gen, effect_id, kind, result_body}, state)
   end
 
   def handle_info({:DOWN, _ref, :process, _pid, :normal}, state) do
@@ -1006,6 +1097,53 @@ defmodule OxRuntime.AgentServer do
   end
 
   defp dispatch_effects(state, effects) do
+    # Validate and deduplicate effect_ids across the batch, active in_flight_tasks, and
+    # pending_approvals to prevent non-binary ID crashes, max_in_flight_effects bypasses,
+    # and approval payload swapping (TOCTOU).
+    active_ids =
+      MapSet.new(Map.keys(state.in_flight_tasks) ++ Map.keys(state.pending_approvals))
+
+    {valid_effects, rejected_effects, _seen} =
+      Enum.reduce(effects, {[], [], active_ids}, fn eff, {ok_acc, rej_acc, seen} ->
+        cond do
+          not is_map(eff) ->
+            {ok_acc, [{%{"effect_id" => "", "kind" => ""}, "invalid effect entry"} | rej_acc],
+             seen}
+
+          true ->
+            case normalize_effect_id(Map.get(eff, "effect_id")) do
+              {:error, reason} ->
+                {ok_acc, [{eff, reason} | rej_acc], seen}
+
+              {:ok, eid} ->
+                if MapSet.member?(seen, eid) do
+                  {ok_acc, [{eff, "duplicate effect_id #{inspect(eid)} rejected"} | rej_acc],
+                   seen}
+                else
+                  norm_eff = Map.put(eff, "effect_id", eid)
+                  {[norm_eff | ok_acc], rej_acc, MapSet.put(seen, eid)}
+                end
+            end
+        end
+      end)
+
+    state =
+      Enum.reduce(Enum.reverse(rejected_effects), state, fn {eff, reason}, acc ->
+        raw_eid = Map.get(eff, "effect_id")
+        eid = if is_binary(raw_eid), do: raw_eid, else: inspect(raw_eid)
+        raw_kind = Map.get(eff, "kind")
+        kind = if is_binary(raw_kind), do: raw_kind, else: ""
+
+        {_ev, acc} =
+          emit_and_track(acc, "capability.denied", %{
+            "effect_id" => eid,
+            "kind" => kind,
+            "reason" => reason
+          })
+
+        acc
+      end)
+
     meta = %{
       agent_id: state.agent_id,
       spec: state.spec,
@@ -1016,7 +1154,7 @@ defmodule OxRuntime.AgentServer do
     Process.put(seq_key, state.seq)
 
     deferred =
-      CapabilityProxy.execute_effects(meta, effects, fn kind, payload ->
+      CapabilityProxy.execute_effects(meta, Enum.reverse(valid_effects), fn kind, payload ->
         {:ok, ev} = emit_event(state.agent_id, kind, payload)
         Process.put(seq_key, ev["seq"])
         ev
@@ -1026,11 +1164,26 @@ defmodule OxRuntime.AgentServer do
 
     Enum.reduce(deferred, state, fn
       {:approval_required, eff}, acc ->
-        :ok = Store.put_approval(acc.agent_id, eff)
-        %{acc | pending_approvals: Map.put(acc.pending_approvals, eff["effect_id"], eff)}
+        case Store.put_approval(acc.agent_id, eff) do
+          :ok ->
+            %{acc | pending_approvals: Map.put(acc.pending_approvals, eff["effect_id"], eff)}
+
+          {:error, :approval_already_exists} ->
+            acc
+
+          {:error, reason} ->
+            {_ev, acc} =
+              emit_and_track(acc, "capability.denied", %{
+                "effect_id" => eff["effect_id"],
+                "kind" => eff["kind"],
+                "reason" => "failed to persist approval: #{inspect(reason)}"
+              })
+
+            acc
+        end
 
       {:immediate_result, effect_id, kind, result_body}, acc ->
-        send(self(), {:immediate_effect_result, effect_id, kind, result_body})
+        send(self(), {:immediate_effect_result, acc.turn_gen, effect_id, kind, result_body})
         acc
 
       {:llm_invoke, eff}, acc ->
@@ -1089,7 +1242,7 @@ defmodule OxRuntime.AgentServer do
 
       send(
         self(),
-        {:immediate_effect_result, effect_id, kind,
+        {:immediate_effect_result, state.turn_gen, effect_id, kind,
          %{
            "effect_id" => effect_id,
            "kind" => kind,
@@ -1103,6 +1256,16 @@ defmodule OxRuntime.AgentServer do
       start_fn.(state)
     end
   end
+
+  defp normalize_effect_id(nil), do: {:ok, OxRuntime.ID.generate("eff")}
+
+  defp normalize_effect_id(eid)
+       when is_binary(eid) and byte_size(eid) > 0 and byte_size(eid) <= 128 do
+    {:ok, eid}
+  end
+
+  defp normalize_effect_id(_bad),
+    do: {:error, "invalid effect_id (must be a non-empty string <= 128 bytes)"}
 
   defp start_actor_spawn_task(state, effect, extra_fields \\ %{}) do
     effect_id = effect["effect_id"]
@@ -1125,7 +1288,7 @@ defmodule OxRuntime.AgentServer do
 
         send(
           self(),
-          {:immediate_effect_result, effect_id, "actor.spawn",
+          {:immediate_effect_result, state.turn_gen, effect_id, "actor.spawn",
            Map.merge(extra_fields, %{
              "effect_id" => effect_id,
              "kind" => "actor.spawn",
@@ -1150,7 +1313,7 @@ defmodule OxRuntime.AgentServer do
         {:ok, pid} =
           Task.Supervisor.start_child(OxRuntime.TaskSupervisor, fn ->
             result =
-              case OxRuntime.spawn_agent(child_spec, child_init) do
+              case OxRuntime.spawn_agent(child_spec, child_init, unique_name: true) do
                 {:ok, child_id} ->
                   {:ok,
                    %{
@@ -1227,7 +1390,7 @@ defmodule OxRuntime.AgentServer do
 
         send(
           self(),
-          {:immediate_effect_result, effect_id, "llm.invoke",
+          {:immediate_effect_result, state.turn_gen, effect_id, "llm.invoke",
            Map.merge(extra_fields, %{
              "effect_id" => effect_id,
              "kind" => "llm.invoke",
@@ -1399,6 +1562,10 @@ defmodule OxRuntime.AgentServer do
   defp cancel_idle_timer(%__MODULE__{idle_timer_ref: ref} = state) do
     Process.cancel_timer(ref)
     %{state | idle_timer_ref: nil}
+  end
+
+  defp reset_idle_timer(%__MODULE__{status: "paused"} = state) do
+    cancel_idle_timer(state)
   end
 
   defp reset_idle_timer(%__MODULE__{} = state) do

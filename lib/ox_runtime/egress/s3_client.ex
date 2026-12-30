@@ -5,10 +5,13 @@ defmodule OxRuntime.Egress.S3Client do
 
   Supports:
   - `s3.list` — `ListObjectsV2` parsed into clean JSON (`prefixes`, `objects`,
-    pagination token) for browsing folders and Hive partitions (`year=.../month=...`).
+    pagination token) for browsing folders and Hive partitions (`year=.../month=...`),
+    post-filtered against `allow_prefixes` so prefixes without trailing slashes
+    never leak sibling keys.
   - `s3.head` — `HeadObject` returning size, content type, ETag, and last-modified.
-  - `s3.get`  — bounded `GetObject` for UTF-8 text/JSON/YAML/CSV files (rejecting
-    binary blobs like `.parquet` with a hint to use `duckdb_query`).
+  - `s3.get`  — bounded `GetObject` for UTF-8 text/JSON/YAML/CSV files (tolerating
+    partial UTF-8 boundaries on range reads and rejecting binary/compressed blobs
+    like `.parquet` with a hint to use `duckdb_query`).
   - `s3.put`  — opt-in, approval-gateable `PutObject` strictly scoped to
     `allow_write_prefixes` (read-only by default when `allow_write_prefixes` is empty).
 
@@ -27,140 +30,101 @@ defmodule OxRuntime.Egress.S3Client do
   @default_max_put_bytes 1_048_576
   @default_timeout_ms 15_000
   @list_xml_max_bytes 4 * 1024 * 1024
+  @region_regex ~r/\A[a-z]{2}(?:-[a-z]+)+-\d+\z/
 
   @spec execute(String.t(), map(), map()) :: {:ok, map()} | {:error, map()}
   def execute("s3.list", input, grant) when is_map(input) and is_map(grant) do
     with {:ok, {bucket, prefix}} <- resolve_s3_target(input, :prefix),
          full_uri <- format_s3_uri(bucket, prefix),
-         :ok <- check_read_prefix(full_uri, grant),
+         {:ok, allow_prefixes} <- check_read_prefix(full_uri, grant),
          {:ok, region} <- resolve_region(input, grant),
-         {:ok, creds} <- fetch_creds() do
-      max_keys =
-        clamp_pos_int(
-          Map.get(input, "max_keys"),
-          clamp_pos_int(Map.get(grant, "max_keys"), @default_max_keys)
-        )
-
-      grant_max_keys = clamp_pos_int(Map.get(grant, "max_keys"), @default_max_keys)
-      effective_max_keys = min(max_keys, grant_max_keys)
-
-      delimiter =
-        case Map.fetch(input, "delimiter") do
-          {:ok, nil} -> nil
-          {:ok, ""} -> nil
-          {:ok, d} when is_binary(d) -> d
-          _ -> "/"
-        end
-
-      query_params =
-        [{"list-type", "2"}, {"max-keys", Integer.to_string(effective_max_keys)}]
-        |> maybe_append_param("prefix", if(prefix != "", do: prefix, else: nil))
-        |> maybe_append_param("delimiter", delimiter)
-        |> maybe_append_param(
-          "continuation-token",
-          non_empty_string(Map.get(input, "continuation_token"))
-        )
-
-      query = URI.encode_query(query_params)
-      timeout_ms = resolve_timeout(grant)
-
-      with {:ok, uri, req_opts} <- build_s3_uri(bucket, "", query, region),
-           {:ok, resp} <-
-             signed_request(
-               "GET",
-               uri,
-               [],
-               "",
-               region,
-               creds,
-               timeout_ms,
-               @list_xml_max_bytes,
-               req_opts
-             ) do
-        handle_list_response(resp, bucket, prefix, delimiter)
-      end
+         {:ok, creds} <- fetch_creds(),
+         {:ok, uri, req_opts} <-
+           build_list_uri(bucket, prefix, input, grant, region),
+         {:ok, resp} <-
+           signed_request(
+             "GET",
+             uri,
+             [],
+             "",
+             region,
+             creds,
+             resolve_timeout(grant),
+             @list_xml_max_bytes,
+             req_opts
+           ) do
+      delimiter = resolve_delimiter(input)
+      handle_list_response(resp, bucket, prefix, delimiter, allow_prefixes)
     else
-      {:error, {:denied, reason}} ->
-        {:error, %{"status" => "denied", "reason" => reason}}
-
-      {:error, reason} when is_binary(reason) ->
-        {:error, %{"status" => "error", "reason" => reason}}
+      err -> normalize_error(err)
     end
   end
 
   def execute("s3.head", input, grant) when is_map(input) and is_map(grant) do
     with {:ok, {bucket, key}} <- resolve_s3_target(input, :object),
          full_uri <- format_s3_uri(bucket, key),
-         :ok <- check_read_prefix(full_uri, grant),
+         {:ok, _prefixes} <- check_read_prefix(full_uri, grant),
          {:ok, region} <- resolve_region(input, grant),
-         {:ok, creds} <- fetch_creds() do
-      timeout_ms = resolve_timeout(grant)
-
-      with {:ok, uri, req_opts} <- build_s3_uri(bucket, key, nil, region),
-           {:ok, resp} <-
-             signed_request("HEAD", uri, [], "", region, creds, timeout_ms, 65_536, req_opts) do
-        handle_head_response(resp, bucket, key, full_uri)
-      end
+         {:ok, creds} <- fetch_creds(),
+         {:ok, uri, req_opts} <- build_s3_uri(bucket, key, nil, region),
+         {:ok, resp} <-
+           signed_request(
+             "HEAD",
+             uri,
+             [],
+             "",
+             region,
+             creds,
+             resolve_timeout(grant),
+             65_536,
+             req_opts
+           ) do
+      handle_head_response(resp, bucket, key, full_uri)
     else
-      {:error, {:denied, reason}} ->
-        {:error, %{"status" => "denied", "reason" => reason}}
-
-      {:error, reason} when is_binary(reason) ->
-        {:error, %{"status" => "error", "reason" => reason}}
+      err -> normalize_error(err)
     end
   end
 
   def execute("s3.get", input, grant) when is_map(input) and is_map(grant) do
+    grant_max = clamp_pos_int(Map.get(grant, "max_get_bytes"), @default_max_get_bytes)
+    req_max = clamp_pos_int(Map.get(input, "max_bytes"), grant_max)
+    max_bytes = min(req_max, grant_max)
+
     with {:ok, {bucket, key}} <- resolve_s3_target(input, :object),
          full_uri <- format_s3_uri(bucket, key),
-         :ok <- check_read_prefix(full_uri, grant),
+         {:ok, _prefixes} <- check_read_prefix(full_uri, grant),
          {:ok, region} <- resolve_region(input, grant),
-         {:ok, creds} <- fetch_creds() do
-      grant_max = clamp_pos_int(Map.get(grant, "max_get_bytes"), @default_max_get_bytes)
-      req_max = clamp_pos_int(Map.get(input, "max_bytes"), grant_max)
-      max_bytes = min(req_max, grant_max)
-      timeout_ms = resolve_timeout(grant)
-
-      with {:ok, extra_headers} <- build_range_headers(input, max_bytes),
-           {:ok, uri, req_opts} <- build_s3_uri(bucket, key, nil, region),
-           {:ok, resp} <-
-             signed_request(
-               "GET",
-               uri,
-               extra_headers,
-               "",
-               region,
-               creds,
-               timeout_ms,
-               max_bytes,
-               req_opts
-             ) do
-        handle_get_response(resp, bucket, key, full_uri)
-      else
-        {:error, %{"status" => "denied", "reason" => reason}} ->
-          if String.contains?(reason, "max_response_bytes") do
-            {:error,
-             %{
-               "status" => "denied",
-               "reason" =>
-                 "object exceeds max_get_bytes (#{max_bytes}); use s3_head to inspect size, pass offset+length for a partial read, or use duckdb_query for Parquet/large datasets"
-             }}
-          else
-            {:error, %{"status" => "denied", "reason" => reason}}
-          end
-
-        {:error, {:denied, reason}} ->
-          {:error, %{"status" => "denied", "reason" => reason}}
-
-        {:error, %{} = err} ->
-          {:error, err}
-      end
+         {:ok, creds} <- fetch_creds(),
+         {:ok, extra_headers} <- build_range_headers(input, max_bytes),
+         {:ok, uri, req_opts} <- build_s3_uri(bucket, key, nil, region),
+         {:ok, resp} <-
+           signed_request(
+             "GET",
+             uri,
+             extra_headers,
+             "",
+             region,
+             creds,
+             resolve_timeout(grant),
+             max_bytes,
+             req_opts
+           ) do
+      handle_get_response(resp, bucket, key, full_uri)
     else
-      {:error, {:denied, reason}} ->
-        {:error, %{"status" => "denied", "reason" => reason}}
+      {:error, %{"reason" => reason} = err} when is_binary(reason) ->
+        if String.contains?(reason, "max_response_bytes") do
+          {:error,
+           %{
+             "status" => "denied",
+             "reason" =>
+               "object exceeds max_get_bytes (#{max_bytes}); use s3_head to inspect size, pass offset+length for a partial read, or use duckdb_query for Parquet/large datasets"
+           }}
+        else
+          {:error, err}
+        end
 
-      {:error, reason} when is_binary(reason) ->
-        {:error, %{"status" => "error", "reason" => reason}}
+      err ->
+        normalize_error(err)
     end
   end
 
@@ -171,36 +135,69 @@ defmodule OxRuntime.Egress.S3Client do
          {:ok, body, default_ct} <- normalize_put_body(Map.get(input, "body")),
          :ok <- check_put_size(body, grant),
          {:ok, region} <- resolve_region(input, grant),
-         {:ok, creds} <- fetch_creds() do
-      content_type = non_empty_string(Map.get(input, "content_type")) || default_ct
-      timeout_ms = resolve_timeout(grant)
-
-      with {:ok, uri, req_opts} <- build_s3_uri(bucket, key, nil, region),
-           {:ok, resp} <-
-             signed_request(
-               "PUT",
-               uri,
-               [{"content-type", content_type}],
-               body,
-               region,
-               creds,
-               timeout_ms,
-               65_536,
-               req_opts
-             ) do
-        handle_put_response(resp, bucket, key, full_uri, byte_size(body), content_type)
-      end
+         {:ok, creds} <- fetch_creds(),
+         content_type <- non_empty_string(Map.get(input, "content_type")) || default_ct,
+         {:ok, uri, req_opts} <- build_s3_uri(bucket, key, nil, region),
+         {:ok, resp} <-
+           signed_request(
+             "PUT",
+             uri,
+             [{"content-type", content_type}],
+             body,
+             region,
+             creds,
+             resolve_timeout(grant),
+             65_536,
+             req_opts
+           ) do
+      handle_put_response(resp, bucket, key, full_uri, byte_size(body), content_type)
     else
-      {:error, {:denied, reason}} ->
-        {:error, %{"status" => "denied", "reason" => reason}}
-
-      {:error, reason} when is_binary(reason) ->
-        {:error, %{"status" => "error", "reason" => reason}}
+      err -> normalize_error(err)
     end
   end
 
   def execute(op, _input, _grant) do
     {:error, %{"status" => "denied", "reason" => "unsupported s3 operation: #{inspect(op)}"}}
+  end
+
+  defp normalize_error({:error, %{"status" => _} = err}), do: {:error, err}
+
+  defp normalize_error({:error, {:denied, reason}}),
+    do: {:error, %{"status" => "denied", "reason" => reason}}
+
+  defp normalize_error({:error, reason}) when is_binary(reason),
+    do: {:error, %{"status" => "error", "reason" => reason}}
+
+  defp normalize_error({:error, reason}),
+    do: {:error, %{"status" => "error", "reason" => inspect(reason)}}
+
+  defp build_list_uri(bucket, prefix, input, grant, region) do
+    grant_max_keys = clamp_pos_int(Map.get(grant, "max_keys"), @default_max_keys)
+    req_max_keys = clamp_pos_int(Map.get(input, "max_keys"), grant_max_keys)
+    effective_max_keys = min(req_max_keys, grant_max_keys)
+    delimiter = resolve_delimiter(input)
+
+    query_params =
+      [{"list-type", "2"}, {"max-keys", Integer.to_string(effective_max_keys)}]
+      |> maybe_append_param("prefix", if(prefix != "", do: prefix, else: nil))
+      |> maybe_append_param("delimiter", delimiter)
+      |> maybe_append_param(
+        "continuation-token",
+        non_empty_string(Map.get(input, "continuation_token"))
+      )
+
+    # AWS SigV4 requires RFC 3986 encoding (%20, not +) for query parameters.
+    query = URI.encode_query(query_params, :rfc3986)
+    build_s3_uri(bucket, "", query, region)
+  end
+
+  defp resolve_delimiter(input) do
+    case Map.fetch(input, "delimiter") do
+      {:ok, nil} -> nil
+      {:ok, ""} -> nil
+      {:ok, d} when is_binary(d) -> d
+      _ -> "/"
+    end
   end
 
   # -- Target & allowlist validation --
@@ -231,7 +228,10 @@ defmodule OxRuntime.Egress.S3Client do
       end
 
     case parsed do
-      {:ok, {bucket, key}} ->
+      {:ok, {bucket, raw_key}} ->
+        # Normalize leading slashes consistently before allowlist & object-key checks
+        key = String.trim_leading(raw_key, "/")
+
         if mode == :object and String.trim(key) == "" do
           {:error, {:denied, "s3 object operation requires a non-empty object key"}}
         else
@@ -248,7 +248,7 @@ defmodule OxRuntime.Egress.S3Client do
     prefixes = normalize_prefixes(Map.get(grant, "allow_prefixes", []))
 
     if DuckDB.allowed_s3_uri?(full_uri, prefixes) do
-      :ok
+      {:ok, prefixes}
     else
       {:error, {:denied, "S3 URI #{full_uri} is not in s3 allow_prefixes"}}
     end
@@ -269,30 +269,49 @@ defmodule OxRuntime.Egress.S3Client do
   end
 
   defp resolve_region(input, grant) do
+    raw_allow = Map.get(grant, "allow_regions")
+
     allow_regions =
-      grant
-      |> Map.get("allow_regions", [])
-      |> List.wrap()
-      |> Enum.filter(&is_binary/1)
-      |> Enum.map(&String.trim/1)
-      |> Enum.reject(&(&1 == ""))
+      case raw_allow do
+        nil ->
+          [Credentials.default_region()]
+
+        list when is_list(list) ->
+          list
+          |> Enum.filter(&is_binary/1)
+          |> Enum.map(&String.trim/1)
+          |> Enum.reject(&(&1 == ""))
+
+        _ ->
+          []
+      end
 
     region =
       non_empty_string(Map.get(input, "region")) ||
-        List.first(allow_regions) ||
-        Credentials.default_region()
+        if(allow_regions != [] and hd(allow_regions) != "*",
+          do: hd(allow_regions),
+          else: Credentials.default_region()
+        )
 
-    if allow_regions == [] or "*" in allow_regions or region in allow_regions do
-      {:ok, region}
-    else
-      {:error, {:denied, "AWS region #{inspect(region)} not in s3 allow_regions"}}
+    cond do
+      not Regex.match?(@region_regex, region) ->
+        {:error, {:denied, "invalid AWS region format: #{inspect(region)}"}}
+
+      allow_regions == [] ->
+        {:error, {:denied, "s3 allow_regions is empty (no regions permitted)"}}
+
+      "*" in allow_regions or region in allow_regions ->
+        {:ok, region}
+
+      true ->
+        {:error, {:denied, "AWS region #{inspect(region)} not in s3 allow_regions"}}
     end
   end
 
   defp fetch_creds do
     case Credentials.fetch() do
       {:ok, creds} -> {:ok, creds}
-      {:error, reason} -> {:error, "failed to obtain Pod IAM credentials: #{inspect(reason)}"}
+      {:error, _reason} -> {:error, "failed to obtain Pod IAM credentials"}
     end
   end
 
@@ -387,25 +406,49 @@ defmodule OxRuntime.Egress.S3Client do
 
   # -- Response handlers --
 
-  defp handle_list_response(%{"http_status" => status, "body" => body}, bucket, prefix, delimiter)
+  defp handle_list_response(
+         %{"http_status" => status, "body" => body},
+         bucket,
+         prefix,
+         delimiter,
+         allow_prefixes
+       )
        when status in 200..299 do
-    parsed = parse_list_v2_xml(body, bucket)
+    case parse_list_v2_xml(body, bucket) do
+      {:ok, parsed} ->
+        # Post-filter against allow_prefixes so a prefix lacking a trailing '/'
+        # (e.g. s3://bucket/warehouse) can never leak sibling keys (warehouse-secrets/).
+        safe_prefixes =
+          Enum.filter(parsed.prefixes, &DuckDB.allowed_s3_uri?(&1, allow_prefixes))
 
-    {:ok,
-     %{
-       "status" => "ok",
-       "bucket" => bucket,
-       "prefix" => prefix,
-       "delimiter" => delimiter,
-       "prefixes" => parsed.prefixes,
-       "objects" => parsed.objects,
-       "key_count" => length(parsed.objects) + length(parsed.prefixes),
-       "is_truncated" => parsed.is_truncated,
-       "next_continuation_token" => parsed.next_continuation_token
-     }}
+        safe_objects =
+          Enum.filter(parsed.objects, &DuckDB.allowed_s3_uri?(&1["uri"], allow_prefixes))
+
+        {:ok,
+         %{
+           "status" => "ok",
+           "bucket" => bucket,
+           "prefix" => prefix,
+           "delimiter" => delimiter,
+           "prefixes" => safe_prefixes,
+           "objects" => safe_objects,
+           "key_count" => length(safe_objects) + length(safe_prefixes),
+           "is_truncated" => parsed.is_truncated,
+           "next_continuation_token" => parsed.next_continuation_token
+         }}
+
+      {:error, reason} ->
+        {:error, %{"status" => "error", "reason" => reason}}
+    end
   end
 
-  defp handle_list_response(%{"http_status" => status, "body" => body}, _bucket, _prefix, _delim) do
+  defp handle_list_response(
+         %{"http_status" => status, "body" => body},
+         _bucket,
+         _prefix,
+         _delim,
+         _ap
+       ) do
     {:error, s3_http_error(status, body)}
   end
 
@@ -458,27 +501,53 @@ defmodule OxRuntime.Egress.S3Client do
          uri
        )
        when status in [200, 206] do
-    if String.valid?(body) and not binary_parquet_or_compressed?(key, body) do
-      {:ok,
-       %{
-         "status" => "ok",
-         "uri" => uri,
-         "bucket" => bucket,
-         "key" => key,
-         "bytes" => byte_size(body),
-         "partial" => status == 206 or is_binary(Map.get(headers, "content-range")),
-         "content_range" => Map.get(headers, "content-range"),
-         "content_type" => Map.get(headers, "content-type"),
-         "etag" => strip_quotes(Map.get(headers, "etag")),
-         "body" => body
-       }}
-    else
-      {:error,
-       %{
-         "status" => "error",
-         "reason" =>
-           "object #{uri} is binary or compressed (non-UTF-8); use duckdb_query to read Parquet/analytical files or s3_head to inspect metadata"
-       }}
+    partial? = status == 206 or is_binary(Map.get(headers, "content-range"))
+
+    content_encoding =
+      headers |> Map.get("content-encoding", "") |> to_string() |> String.downcase()
+
+    cond do
+      compressed_encoding?(content_encoding) or binary_parquet_or_compressed?(key, body) ->
+        binary_object_error(uri)
+
+      partial? ->
+        case coerce_partial_utf8(body) do
+          {:ok, safe_text} ->
+            {:ok,
+             %{
+               "status" => "ok",
+               "uri" => uri,
+               "bucket" => bucket,
+               "key" => key,
+               "bytes" => byte_size(body),
+               "partial" => true,
+               "content_range" => Map.get(headers, "content-range"),
+               "content_type" => Map.get(headers, "content-type"),
+               "etag" => strip_quotes(Map.get(headers, "etag")),
+               "body" => safe_text
+             }}
+
+          :error ->
+            binary_object_error(uri)
+        end
+
+      String.valid?(body) ->
+        {:ok,
+         %{
+           "status" => "ok",
+           "uri" => uri,
+           "bucket" => bucket,
+           "key" => key,
+           "bytes" => byte_size(body),
+           "partial" => false,
+           "content_range" => Map.get(headers, "content-range"),
+           "content_type" => Map.get(headers, "content-type"),
+           "etag" => strip_quotes(Map.get(headers, "etag")),
+           "body" => body
+         }}
+
+      true ->
+        binary_object_error(uri)
     end
   end
 
@@ -495,6 +564,15 @@ defmodule OxRuntime.Egress.S3Client do
 
   defp handle_get_response(%{"http_status" => status, "body" => body}, _bucket, _key, _uri) do
     {:error, s3_http_error(status, body)}
+  end
+
+  defp binary_object_error(uri) do
+    {:error,
+     %{
+       "status" => "error",
+       "reason" =>
+         "object #{uri} is binary or compressed (non-UTF-8); use duckdb_query to read Parquet/analytical files or s3_head to inspect metadata"
+     }}
   end
 
   defp handle_put_response(
@@ -526,56 +604,65 @@ defmodule OxRuntime.Egress.S3Client do
 
   @doc false
   def parse_list_v2_xml(xml, bucket) when is_binary(xml) do
-    prefixes =
-      Regex.scan(~r/<CommonPrefixes>(.*?)<\/CommonPrefixes>/s, xml)
-      |> Enum.flat_map(fn [_, block] ->
-        case extract_xml_tag(block, "Prefix") do
-          nil -> []
-          p -> [format_s3_uri(bucket, p)]
-        end
-      end)
+    if Regex.match?(~r/<(?:[\w-]+:)?ListBucketResult\b/s, xml) and
+         Regex.match?(~r/<\/(?:[\w-]+:)?ListBucketResult>/s, xml) do
+      prefixes =
+        Regex.scan(
+          ~r/<(?:[\w-]+:)?CommonPrefixes(?:\s[^>]*)?>(.*?)<\/(?:[\w-]+:)?CommonPrefixes>/s,
+          xml
+        )
+        |> Enum.flat_map(fn [_, block] ->
+          case extract_xml_tag(block, "Prefix") do
+            nil -> []
+            p -> [format_s3_uri(bucket, p)]
+          end
+        end)
 
-    objects =
-      Regex.scan(~r/<Contents>(.*?)<\/Contents>/s, xml)
-      |> Enum.flat_map(fn [_, block] ->
-        case extract_xml_tag(block, "Key") do
-          nil ->
-            []
+      objects =
+        Regex.scan(~r/<(?:[\w-]+:)?Contents(?:\s[^>]*)?>(.*?)<\/(?:[\w-]+:)?Contents>/s, xml)
+        |> Enum.flat_map(fn [_, block] ->
+          case extract_xml_tag(block, "Key") do
+            nil ->
+              []
 
-          key ->
-            size =
-              case extract_xml_tag(block, "Size") do
-                s when is_binary(s) ->
-                  case Integer.parse(s) do
-                    {n, ""} -> n
-                    _ -> nil
-                  end
+            key ->
+              size =
+                case extract_xml_tag(block, "Size") do
+                  s when is_binary(s) ->
+                    case Integer.parse(s) do
+                      {n, ""} -> n
+                      _ -> nil
+                    end
 
-                _ ->
-                  nil
-              end
+                  _ ->
+                    nil
+                end
 
-            [
-              %{
-                "uri" => format_s3_uri(bucket, key),
-                "key" => key,
-                "size" => size,
-                "last_modified" => extract_xml_tag(block, "LastModified"),
-                "etag" => strip_quotes(extract_xml_tag(block, "ETag"))
-              }
-            ]
-        end
-      end)
+              [
+                %{
+                  "uri" => format_s3_uri(bucket, key),
+                  "key" => key,
+                  "size" => size,
+                  "last_modified" => extract_xml_tag(block, "LastModified"),
+                  "etag" => strip_quotes(extract_xml_tag(block, "ETag"))
+                }
+              ]
+          end
+        end)
 
-    is_truncated = String.downcase(extract_xml_tag(xml, "IsTruncated") || "false") == "true"
-    next_token = extract_xml_tag(xml, "NextContinuationToken")
+      is_truncated = String.downcase(extract_xml_tag(xml, "IsTruncated") || "false") == "true"
+      next_token = extract_xml_tag(xml, "NextContinuationToken")
 
-    %{
-      prefixes: prefixes,
-      objects: objects,
-      is_truncated: is_truncated,
-      next_continuation_token: next_token
-    }
+      {:ok,
+       %{
+         prefixes: prefixes,
+         objects: objects,
+         is_truncated: is_truncated,
+         next_continuation_token: next_token
+       }}
+    else
+      {:error, "invalid or truncated S3 ListBucketResult XML response"}
+    end
   end
 
   defp s3_http_error(status, body) when is_binary(body) do
@@ -596,19 +683,42 @@ defmodule OxRuntime.Egress.S3Client do
     do: %{"status" => "error", "http_status" => status, "reason" => "S3 HTTP #{status}"}
 
   defp extract_xml_tag(xml, tag) do
-    case Regex.run(~r/<#{tag}>(.*?)<\/#{tag}>/s, xml) do
-      [_, raw] -> unescape_xml(raw)
+    case Regex.run(~r/<(?:[\w-]+:)?#{tag}(?:\s[^>]*)?>(.*?)<\/(?:[\w-]+:)?#{tag}>/s, xml) do
+      [_, raw] -> raw |> unwrap_cdata() |> unescape_xml()
       _ -> nil
     end
   end
 
+  defp unwrap_cdata(str) do
+    Regex.replace(~r/<!\[CDATA\[(.*?)\]\]>/s, str, fn _, inner -> inner end)
+  end
+
+  # Single-pass entity decoder (named + decimal + hex) to prevent double-unescaping
   defp unescape_xml(str) do
-    str
-    |> String.replace("&lt;", "<")
-    |> String.replace("&gt;", ">")
-    |> String.replace("&quot;", "\"")
-    |> String.replace("&apos;", "'")
-    |> String.replace("&amp;", "&")
+    Regex.replace(~r/&(?:lt|gt|quot|apos|amp|#\d+|#x[0-9a-fA-F]+);/, str, fn
+      "&lt;" -> "<"
+      "&gt;" -> ">"
+      "&quot;" -> "\""
+      "&apos;" -> "'"
+      "&amp;" -> "&"
+      "&#x" <> hex -> decode_codepoint(String.trim_trailing(hex, ";"), 16, "&#x" <> hex)
+      "&#" <> dec -> decode_codepoint(String.trim_trailing(dec, ";"), 10, "&#" <> dec)
+    end)
+  end
+
+  defp decode_codepoint(num_str, base, fallback) do
+    case Integer.parse(num_str, base) do
+      {cp, ""} when cp > 0 and cp <= 0x10FFFF and not (cp >= 0xD800 and cp <= 0xDFFF) ->
+        <<cp::utf8>>
+
+      _ ->
+        fallback
+    end
+  end
+
+  defp compressed_encoding?(enc) do
+    enc != "" and
+      Enum.any?(["gzip", "br", "zstd", "deflate", "compress"], &String.contains?(enc, &1))
   end
 
   defp binary_parquet_or_compressed?(key, body) do
@@ -624,9 +734,33 @@ defmodule OxRuntime.Egress.S3Client do
       ".orc",
       ".avro"
     ]) or
-      match?(<<"PAR1", _::binary>>, body) or
       String.contains?(body, <<0>>)
   end
+
+  # Tolerate up to 3 leading continuation bytes and 3 trailing incomplete UTF-8 bytes
+  # when a byte-range GET splits a multi-byte UTF-8 character at chunk boundaries.
+  defp coerce_partial_utf8(body) do
+    trimmed_lead = strip_leading_utf8_continuations(body, 3)
+    trimmed = strip_trailing_incomplete_utf8(trimmed_lead, 3)
+    if String.valid?(trimmed), do: {:ok, trimmed}, else: :error
+  end
+
+  defp strip_leading_utf8_continuations(<<byte, rest::binary>>, n)
+       when n > 0 and byte >= 0x80 and byte <= 0xBF do
+    strip_leading_utf8_continuations(rest, n - 1)
+  end
+
+  defp strip_leading_utf8_continuations(bin, _n), do: bin
+
+  defp strip_trailing_incomplete_utf8(bin, n) when n > 0 and byte_size(bin) > 0 do
+    if String.valid?(bin) do
+      bin
+    else
+      strip_trailing_incomplete_utf8(binary_part(bin, 0, byte_size(bin) - 1), n - 1)
+    end
+  end
+
+  defp strip_trailing_incomplete_utf8(bin, _n), do: bin
 
   defp encode_key_path(""), do: ""
 

@@ -16,12 +16,19 @@ defmodule OxRuntime.EventBus do
   @spec subscribe(String.t(), keyword()) :: {:ok, [map()]}
   def subscribe(agent_id, opts \\ []) do
     since_seq = Keyword.get(opts, :since_seq, nil)
+    limit = Keyword.get(opts, :limit, nil)
     {:ok, _} = Registry.register(@registry, agent_id, [])
 
     replay =
-      case since_seq do
-        nil -> []
-        seq when is_integer(seq) -> Store.list_events(agent_id, seq)
+      case {since_seq, limit} do
+        {nil, _} ->
+          []
+
+        {seq, lim} when is_integer(seq) and is_integer(lim) and lim > 0 ->
+          Store.list_events_limited(agent_id, seq, lim)
+
+        {seq, _} when is_integer(seq) ->
+          Store.list_events(agent_id, seq)
       end
 
     {:ok, replay}
