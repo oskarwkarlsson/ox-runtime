@@ -91,30 +91,40 @@ defmodule OxRuntime.LlmProvider.OpenAICompat do
   end
 
   defp resolve_api_key(opts) do
-    Keyword.get(opts, :api_key) ||
-      case Keyword.get(opts, :api_key_env) do
-        env when is_binary(env) -> System.get_env(env)
-        _ -> nil
-      end
+    non_empty_string(Keyword.get(opts, :api_key)) ||
+      first_env_value(Keyword.get(opts, :api_key_env))
   end
 
   defp resolve_base_url(opts) do
-    Keyword.get(opts, :base_url) ||
-      case Keyword.get(opts, :base_url_env) do
-        env when is_binary(env) -> System.get_env(env)
-        _ -> nil
-      end ||
-      Keyword.get(opts, :default_base_url)
+    non_empty_string(Keyword.get(opts, :base_url)) ||
+      first_env_value(Keyword.get(opts, :base_url_env)) ||
+      non_empty_string(Keyword.get(opts, :default_base_url))
   end
 
   defp resolve_default_model(opts) do
-    Keyword.get(opts, :default_model) ||
-      case Keyword.get(opts, :model_env) do
-        env when is_binary(env) -> System.get_env(env)
-        _ -> nil
-      end ||
+    non_empty_string(Keyword.get(opts, :default_model)) ||
+      first_env_value(Keyword.get(opts, :model_env)) ||
+      non_empty_string(Keyword.get(opts, :fallback_model)) ||
       "gpt-4o-mini"
   end
+
+  defp first_env_value(env) when is_binary(env), do: non_empty_string(System.get_env(env))
+
+  defp first_env_value(envs) when is_list(envs) do
+    Enum.find_value(envs, fn
+      env when is_binary(env) -> non_empty_string(System.get_env(env))
+      _ -> nil
+    end)
+  end
+
+  defp first_env_value(_), do: nil
+
+  defp non_empty_string(val) when is_binary(val) do
+    trimmed = String.trim(val)
+    if trimmed == "", do: nil, else: trimmed
+  end
+
+  defp non_empty_string(_), do: nil
 
   defp maybe_put_tools(payload, tools) when is_list(tools) and tools != [],
     do: Map.put(payload, :tools, tools)

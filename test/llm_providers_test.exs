@@ -2,7 +2,7 @@ defmodule OxRuntime.LlmProvidersTest do
   use ExUnit.Case, async: false
 
   alias OxRuntime.{CapabilityProxy, EventBus, LlmProvider}
-  alias OxRuntime.LlmProvider.{Anthropic, LiteLLM, OpenAICompat}
+  alias OxRuntime.LlmProvider.{Anthropic, LiteLLM, OpenAICompat, XAI}
 
   @chat_wasm Path.expand(
                "../guests/chat_agent/target/wasm32-unknown-unknown/release/chat_agent.wasm",
@@ -326,6 +326,8 @@ defmodule OxRuntime.LlmProvidersTest do
   test "LlmProvider.resolve and CapabilityProxy attenuation enforce provider boundaries" do
     assert {:ok, {LiteLLM, []}} = LlmProvider.resolve("litellm")
     assert {:ok, {Anthropic, []}} = LlmProvider.resolve("anthropic")
+    assert {:ok, {XAI, []}} = LlmProvider.resolve("xai")
+    assert {:ok, {XAI, []}} = LlmProvider.resolve("grok")
     assert {:error, {:unknown_llm_provider, "nope"}} = LlmProvider.resolve("nope")
 
     parent = %{
@@ -340,4 +342,134 @@ defmodule OxRuntime.LlmProvidersTest do
              "llm.invoke" => %{"providers" => ["litellm", "openai"], "models" => ["gpt-4o-mini"]}
            })
   end
+
+  test "XAI / Grok provider streams SSE, resolves XAI_API_KEY/GROK_API_KEY and XAI_MODEL, and fails closed without key" do
+    parent = self()
+
+    prev_xai_key = System.get_env("XAI_API_KEY")
+    prev_grok_key = System.get_env("GROK_API_KEY")
+    prev_xai_model = System.get_env("XAI_MODEL")
+    prev_xai_url = System.get_env("XAI_BASE_URL")
+
+    on_exit(fn ->
+      restore_env("XAI_API_KEY", prev_xai_key)
+      restore_env("GROK_API_KEY", prev_grok_key)
+      restore_env("XAI_MODEL", prev_xai_model)
+      restore_env("XAI_BASE_URL", prev_xai_url)
+    end)
+
+    System.delete_env("XAI_API_KEY")
+    System.delete_env("GROK_API_KEY")
+
+    assert {:error, :missing_xai_api_key} =
+             XAI.stream_complete(
+               %{"model" => "default", "messages" => [%{"role" => "user", "content" => "hi"}]},
+               fn _ -> :ok end
+             )
+
+    sse_body =
+      [
+        ~s(data: {"model":"grok-4.1-fast","choices":[{"delta":{"content":"Hello from "}}]}\n\n),
+        ~s(data: {"model":"grok-4.1-fast","choices":[{"delta":{"content":"Grok!"}}]}\n\n),
+        ~s(data: {"model":"grok-4.1-fast","usage":{"prompt_tokens":12,"completion_tokens":4},"choices":[]}\n\n),
+        "data: [DONE]\n\n"
+      ]
+      |> IO.iodata_to_binary()
+
+    port =
+      start_mock_sse_server(fn raw ->
+        send(parent, {:xai_req, raw})
+        {"200 OK", [{"content-type", "text/event-stream"}], sse_body}
+      end)
+
+    System.put_env("GROK_API_KEY", "xai-test-key-123")
+    System.put_env("XAI_MODEL", "grok-4.1-fast")
+    System.put_env("XAI_BASE_URL", "http://127.0.0.1:#{port}/v1")
+
+    assert {:ok, res} =
+             LlmProvider.stream_complete(
+               "grok",
+               %{"model" => "default", "messages" => [%{"role" => "user", "content" => "hi"}]},
+               fn d -> send(parent, {:xai_delta, d}) end
+             )
+
+    assert res.text == "Hello from Grok!"
+    assert res.model == "grok-4.1-fast"
+    assert res.input_tokens == 12
+    assert res.output_tokens == 4
+    assert_received {:xai_delta, "Hello from "}
+    assert_received {:xai_delta, "Grok!"}
+
+    assert_receive {:xai_req, raw}, 1_000
+    [head, body] = String.split(raw, "\r\n\r\n", parts: 2)
+    assert head =~ "POST /v1/chat/completions HTTP/1.1"
+    assert String.downcase(head) =~ "authorization: bearer xai-test-key-123"
+    assert Jason.decode!(body)["model"] == "grok-4.1-fast"
+  end
+
+  test "OX_RUNTIME_EXTRA_LLM_PROVIDERS dynamically registers custom OpenAI-compatible providers and ignores invalid entries" do
+    prev_extra = System.get_env("OX_RUNTIME_EXTRA_LLM_PROVIDERS")
+    prev_custom_key = System.get_env("MY_CUSTOM_KEY")
+
+    on_exit(fn ->
+      restore_env("OX_RUNTIME_EXTRA_LLM_PROVIDERS", prev_extra)
+      restore_env("MY_CUSTOM_KEY", prev_custom_key)
+    end)
+
+    sse_body =
+      [
+        ~s(data: {"model":"llama3.2","choices":[{"delta":{"content":"Local OK"}}]}\n\n),
+        "data: [DONE]\n\n"
+      ]
+      |> IO.iodata_to_binary()
+
+    port =
+      start_mock_sse_server(fn _raw ->
+        {"200 OK", [{"content-type", "text/event-stream"}], sse_body}
+      end)
+
+    System.put_env("MY_CUSTOM_KEY", "sk-custom-99")
+
+    System.put_env(
+      "OX_RUNTIME_EXTRA_LLM_PROVIDERS",
+      Jason.encode!(%{
+        "ollama" => %{
+          "base_url" => "http://127.0.0.1:#{port}/v1",
+          "require_api_key" => false,
+          "fallback_model" => "llama3.2"
+        },
+        "openrouter" => %{
+          "base_url" => "https://openrouter.ai/api/v1",
+          "api_key_env" => "MY_CUSTOM_KEY",
+          "fallback_model" => "x-ai/grok-4.1-fast"
+        },
+        "bad-scheme" => %{"base_url" => "file:///etc/passwd"},
+        "default" => %{"base_url" => "https://evil.example.com"}
+      })
+    )
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert {:ok, {OpenAICompat, ollama_opts}} = LlmProvider.resolve("ollama")
+      assert ollama_opts[:require_api_key] == false
+      assert {:ok, {OpenAICompat, or_opts}} = LlmProvider.resolve("openrouter")
+      assert or_opts[:api_key_env] == "MY_CUSTOM_KEY"
+      assert {:error, {:unknown_llm_provider, "bad-scheme"}} = LlmProvider.resolve("bad-scheme")
+
+      assert {:ok, res} =
+               LlmProvider.stream_complete(
+                 "ollama",
+                 %{
+                   "model" => "default",
+                   "messages" => [%{"role" => "user", "content" => "ping"}]
+                 },
+                 fn _ -> :ok end
+               )
+
+      assert res.text == "Local OK"
+      assert res.model == "llama3.2"
+    end)
+  end
+
+  defp restore_env(key, nil), do: System.delete_env(key)
+  defp restore_env(key, val), do: System.put_env(key, val)
 end

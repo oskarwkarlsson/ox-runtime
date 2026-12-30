@@ -12,11 +12,17 @@ defmodule OxRuntime.LlmProvider do
     - `"openai"` → `OxRuntime.LlmProvider.OpenAI`
     - `"litellm"` → `OxRuntime.LlmProvider.LiteLLM`
     - `"anthropic"` → `OxRuntime.LlmProvider.Anthropic`
+    - `"xai"` / `"grok"` → `OxRuntime.LlmProvider.XAI`
   - Set the host default via `OX_RUNTIME_LLM_PROVIDER` (or `:default_llm_provider`).
-  - Register extra custom providers via `:llm_providers`, e.g.:
+  - Register extra OpenAI-compatible providers dynamically via `OX_RUNTIME_EXTRA_LLM_PROVIDERS`
+    JSON env var, e.g.:
+    `{"openrouter":{"base_url":"https://openrouter.ai/api/v1","api_key_env":"OPENROUTER_API_KEY","fallback_model":"x-ai/grok-4.1-fast"},"ollama":{"base_url":"http://ollama:11434/v1","require_api_key":false,"fallback_model":"llama3.2"}}`
+  - Or via Application env `:llm_providers`, e.g.:
     `%{"vllm" => {OxRuntime.LlmProvider.OpenAICompat, base_url: "http://vllm:8000/v1", require_api_key: false}}`
   - Single-module override `:llm_provider` remains supported (useful for test mocks).
   """
+
+  require Logger
 
   @type delta_callback :: (String.t() -> any())
   @type provider_entry :: module() | {module(), keyword()}
@@ -36,8 +42,12 @@ defmodule OxRuntime.LlmProvider do
   @builtin_providers %{
     "openai" => OxRuntime.LlmProvider.OpenAI,
     "litellm" => OxRuntime.LlmProvider.LiteLLM,
-    "anthropic" => OxRuntime.LlmProvider.Anthropic
+    "anthropic" => OxRuntime.LlmProvider.Anthropic,
+    "xai" => OxRuntime.LlmProvider.XAI,
+    "grok" => OxRuntime.LlmProvider.XAI
   }
+
+  @provider_name_regex ~r/\A[a-z0-9][a-z0-9._-]{0,31}\z/
 
   @doc """
   Returns the configured single-module override or the default provider module.
@@ -77,8 +87,90 @@ defmodule OxRuntime.LlmProvider do
       |> Enum.map(fn {k, v} -> {String.downcase(to_string(k)), v} end)
       |> Map.new()
 
-    Map.merge(@builtin_providers, custom)
+    @builtin_providers
+    |> Map.merge(env_extra_providers())
+    |> Map.merge(custom)
   end
+
+  defp env_extra_providers do
+    case System.get_env("OX_RUNTIME_EXTRA_LLM_PROVIDERS") do
+      raw when is_binary(raw) ->
+        trimmed = String.trim(raw)
+
+        if trimmed == "" do
+          %{}
+        else
+          case Jason.decode(trimmed) do
+            {:ok, map} when is_map(map) ->
+              Enum.reduce(map, %{}, fn {raw_name, cfg}, acc ->
+                case parse_extra_provider(raw_name, cfg) do
+                  {:ok, name, entry} ->
+                    Map.put(acc, name, entry)
+
+                  :error ->
+                    Logger.warning(
+                      "Ignoring invalid OX_RUNTIME_EXTRA_LLM_PROVIDERS entry: #{inspect(raw_name)}"
+                    )
+
+                    acc
+                end
+              end)
+
+            _ ->
+              Logger.warning("Ignoring malformed OX_RUNTIME_EXTRA_LLM_PROVIDERS JSON")
+              %{}
+          end
+        end
+
+      _ ->
+        %{}
+    end
+  end
+
+  defp parse_extra_provider(raw_name, cfg) when is_binary(raw_name) and is_map(cfg) do
+    name = raw_name |> String.trim() |> String.downcase()
+    base_url = Map.get(cfg, "base_url")
+
+    with true <- name != "default" and Regex.match?(@provider_name_regex, name),
+         true <- valid_http_url?(base_url) do
+      opts =
+        [
+          base_url: String.trim(base_url),
+          require_api_key: Map.get(cfg, "require_api_key", true) != false,
+          include_usage: Map.get(cfg, "include_usage", true) != false
+        ]
+        |> maybe_put_opt(:api_key, Map.get(cfg, "api_key"))
+        |> maybe_put_opt(:api_key_env, Map.get(cfg, "api_key_env"))
+        |> maybe_put_opt(:model_env, Map.get(cfg, "model_env"))
+        |> maybe_put_opt(:default_model, Map.get(cfg, "default_model"))
+        |> maybe_put_opt(:fallback_model, Map.get(cfg, "fallback_model"))
+
+      {:ok, name, {OxRuntime.LlmProvider.OpenAICompat, opts}}
+    else
+      _ -> :error
+    end
+  end
+
+  defp parse_extra_provider(_, _), do: :error
+
+  defp valid_http_url?(url) when is_binary(url) do
+    case URI.parse(String.trim(url)) do
+      %URI{scheme: s, host: h} when is_binary(s) and is_binary(h) and h != "" ->
+        String.downcase(s) in ["http", "https"]
+
+      _ ->
+        false
+    end
+  end
+
+  defp valid_http_url?(_), do: false
+
+  defp maybe_put_opt(opts, key, val) when is_binary(val) do
+    trimmed = String.trim(val)
+    if trimmed == "", do: opts, else: Keyword.put(opts, key, trimmed)
+  end
+
+  defp maybe_put_opt(opts, _key, _), do: opts
 
   @doc """
   Determines the effective logical provider name for an `llm.invoke` request:

@@ -71,7 +71,8 @@ spec:
             #       optional: true
             - name: AWS_REGION
               value: us-east-1
-            # Default LLM provider: "litellm" (also supports "openai" and "anthropic")
+            # Default LLM provider: "litellm" (also supports "openai", "anthropic", "xai"/"grok",
+            # or any custom OpenAI-compatible provider registered via OX_RUNTIME_EXTRA_LLM_PROVIDERS)
             - name: OX_RUNTIME_LLM_PROVIDER
               value: litellm
             - name: LITELLM_BASE_URL
@@ -84,6 +85,18 @@ spec:
                   name: ox-runtime-secrets
                   key: LITELLM_API_KEY
                   optional: true
+            # Optional xAI Grok provider (set OX_RUNTIME_LLM_PROVIDER=xai or grok):
+            - name: XAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ox-runtime-secrets
+                  key: XAI_API_KEY
+                  optional: true
+            # - name: XAI_MODEL
+            #   value: grok-3-mini
+            # Optional extra OpenAI-compatible providers JSON (e.g. OpenRouter, vLLM, Ollama):
+            # - name: OX_RUNTIME_EXTRA_LLM_PROVIDERS
+            #   value: '{"openrouter":{"base_url":"https://openrouter.ai/api/v1","api_key_env":"OPENROUTER_API_KEY"}}'
             # Optional direct provider backends (uncomment if routing directly instead of via LiteLLM):
             # - name: OPENAI_MODEL
             #   value: gpt-4o-mini
