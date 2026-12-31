@@ -25,6 +25,7 @@ defmodule OxRuntime.Channels do
 
   @name_regex ~r/\A[a-z0-9][a-z0-9._-]{0,63}\z/
   @mention_regex ~r/(?:^|[^\w@])@([a-zA-Z0-9](?:[a-zA-Z0-9._-]{0,62}[a-zA-Z0-9])?)/
+  @broadcast_mentions ~w(all everyone bots)
   @max_message_bytes 65_536
   @valid_visibilities ~w(public private)
   @valid_trigger_modes ~w(auto always mention muted)
@@ -704,20 +705,30 @@ defmodule OxRuntime.Channels do
   end
 
   defp should_trigger?(%{trigger_mode: "muted"}, _count, _sender_type, _mentions), do: false
-  defp should_trigger?(%{trigger_mode: "always"}, _count, _sender_type, _mentions), do: true
 
-  defp should_trigger?(%{trigger_mode: "mention"} = agent, _count, _sender_type, mentions) do
-    agent_mentioned?(agent, mentions)
+  # In "always" mode, reply to every human message even in multi-bot channels,
+  # while still requiring explicit @mention from peer agents (avoids unwanted ping-pong).
+  defp should_trigger?(%{trigger_mode: "always"} = agent, _count, sender_type, mentions) do
+    sender_type == "human" or agent_mentioned?(agent, mentions)
+  end
+
+  defp should_trigger?(%{trigger_mode: "mention"} = agent, _count, sender_type, mentions) do
+    (sender_type == "human" and broadcast_mentioned?(mentions)) or
+      agent_mentioned?(agent, mentions)
   end
 
   defp should_trigger?(%{trigger_mode: "auto"} = agent, active_count, sender_type, mentions) do
     cond do
-      active_count <= 1 and sender_type == "human" -> true
+      sender_type == "human" and (active_count <= 1 or broadcast_mentioned?(mentions)) -> true
       true -> agent_mentioned?(agent, mentions)
     end
   end
 
   defp should_trigger?(_, _, _, _), do: false
+
+  defp broadcast_mentioned?(mentions) do
+    Enum.any?(mentions, &(&1 in @broadcast_mentions))
+  end
 
   defp agent_mentioned?(agent, mentions) do
     name_lc = String.downcase(agent.agent_name || "")

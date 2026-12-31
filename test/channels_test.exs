@@ -361,6 +361,92 @@ defmodule OxRuntime.ChannelsTest do
     assert Enum.any?(team_msgs, fn m ->
              m["sender_name"] == bot_b and m["body"]["text"] == "beta finished the handoff!"
            end)
+
+    # 4. Human @all broadcasts to BOTH bots without mentioning each one individually
+    all_ch = uniq("all-room")
+
+    Application.put_env(:ox_runtime, :channel_test_llm_fn, fn input, emit_delta ->
+      sys = input["messages"] |> List.first() |> Map.get("content", "")
+      # Even if an agent outputs "@all", agent-sent @all must NOT broadcast-trigger peers!
+      reply =
+        if String.contains?(sys, "You are #{bot_a}."),
+          do: "alpha says hi @all",
+          else: "beta says hi"
+
+      emit_delta.(reply)
+
+      {:ok,
+       %{
+         text: reply,
+         model: "routing-mock",
+         input_tokens: 10,
+         output_tokens: 6,
+         tool_calls: [],
+         finish_reason: "stop"
+       }}
+    end)
+
+    {201, _, %{"ok" => true}} =
+      http_req(:post, "#{base_url}/v0/channels", "tok-alice", %{
+        "name" => all_ch,
+        "agents" => [bot_a, bot_b]
+      })
+
+    {201, _, %{"ok" => true}} =
+      http_req(:post, "#{base_url}/v0/channels/#{all_ch}/messages", "tok-alice", %{
+        "text" => "Hey @all introduce yourselves"
+      })
+
+    all_msgs =
+      wait_until(fn ->
+        {200, _, %{"messages" => msgs}} =
+          http_req(:get, "#{base_url}/v0/channels/#{all_ch}/messages", "tok-alice")
+
+        senders = Enum.map(msgs, & &1["sender_name"])
+        if bot_a in senders and bot_b in senders, do: {:ok, msgs}, else: false
+      end)
+
+    Process.sleep(200)
+
+    {200, _, %{"messages" => all_settled}} =
+      http_req(:get, "#{base_url}/v0/channels/#{all_ch}/messages", "tok-alice")
+
+    # Exactly 1 human + 2 agent replies (no loop from agent saying @all!)
+    assert length(all_settled) == 3
+    assert length(all_msgs) == 3
+
+    # 5. Multi-bot `trigger_mode: "always"` replies to every human message WITHOUT @mention and without ping-ponging
+    always_ch = uniq("always-room")
+
+    {201, _, %{"ok" => true}} =
+      http_req(:post, "#{base_url}/v0/channels", "tok-alice", %{
+        "name" => always_ch,
+        "agents" => [
+          %{"name" => bot_a, "trigger_mode" => "always"},
+          %{"name" => bot_b, "trigger_mode" => "always"}
+        ]
+      })
+
+    {201, _, %{"ok" => true}} =
+      http_req(:post, "#{base_url}/v0/channels/#{always_ch}/messages", "tok-alice", %{
+        "text" => "hello everyone without any at-mention"
+      })
+
+    wait_until(fn ->
+      {200, _, %{"messages" => msgs}} =
+        http_req(:get, "#{base_url}/v0/channels/#{always_ch}/messages", "tok-alice")
+
+      senders = Enum.map(msgs, & &1["sender_name"])
+      bot_a in senders and bot_b in senders
+    end)
+
+    Process.sleep(200)
+
+    {200, _, %{"messages" => always_settled}} =
+      http_req(:get, "#{base_url}/v0/channels/#{always_ch}/messages", "tok-alice")
+
+    # Both bots replied once to the human message, ZERO bot-to-bot ping-pong!
+    assert length(always_settled) == 3
   end
 
   test "anti-loop max_hops guard stops infinite bot-to-bot ping-pong cleanly", %{

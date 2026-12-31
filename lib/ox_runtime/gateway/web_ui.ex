@@ -33,7 +33,7 @@ defmodule OxRuntime.Gateway.WebUI do
   @spec serve(Plug.Conn.t()) :: Plug.Conn.t()
   def serve(conn) do
     conn
-    |> put_resp_content_type("text/html; charset=utf-8")
+    |> put_resp_content_type("text/html")
     |> put_resp_header("content-security-policy", @csp)
     |> put_resp_header("x-frame-options", "DENY")
     |> put_resp_header("referrer-policy", "no-referrer")
@@ -547,6 +547,14 @@ defmodule OxRuntime.Gateway.WebUI do
             <div class="field">
               <label>Invite Agents</label>
               <div id="ch-agents-checks" class="checks"></div>
+            </div>
+            <div class="field">
+              <label for="ch-trigger">Bot Reply Mode</label>
+              <select id="ch-trigger">
+                <option value="auto">auto (auto-reply if sole bot, @mention/@all if 2+ bots)</option>
+                <option value="always">always (every bot replies to all human messages)</option>
+                <option value="mention">mention (reply only on @bot or @all)</option>
+              </select>
             </div>
             <div id="ch-error" class="err-msg"></div>
             <div class="modal-actions">
@@ -1707,38 +1715,80 @@ defmodule OxRuntime.Gateway.WebUI do
             inviteBtn.style.display = state.isOperator ? "inline-block" : "none";
 
             const agentsInCh = [];
+            const modeCycle = ["auto", "always", "mention", "muted"];
             for (const m of (ch.members || [])) {
-              const chip = document.createElement("span");
-              chip.className = "member-chip" + (m.member_type === "agent" ? " agent" : "");
+              const isAgent = m.member_type === "agent";
+              const chip = document.createElement(isAgent && state.isOperator ? "button" : "span");
+              if (isAgent && state.isOperator) chip.type = "button";
+              chip.className = "member-chip" + (isAgent ? " agent" : "");
               const lbl = document.createElement("span");
-              lbl.textContent = (m.member_type === "agent" ? "@" : "") + m.display_name;
+              lbl.textContent = (isAgent ? "@" : "") + m.display_name;
               chip.appendChild(lbl);
-              if (m.member_type === "agent") {
+              if (isAgent) {
                 const mode = document.createElement("span");
                 mode.className = "mode";
                 mode.textContent = m.trigger_mode;
                 chip.appendChild(mode);
+                if (state.isOperator) {
+                  chip.title = "Click to switch reply mode (auto → always → mention → muted)";
+                  chip.onclick = async () => {
+                    const idx = modeCycle.indexOf(m.trigger_mode);
+                    const nextMode = modeCycle[(idx + 1) % modeCycle.length];
+                    chip.disabled = true;
+                    const res = await api("POST", "/v0/channels/" + encodeURIComponent(ch.channel_id) + "/members", {
+                      member: m.member_id,
+                      trigger_mode: nextMode
+                    });
+                    if (res.data.ok) {
+                      await refreshDashboard();
+                    } else {
+                      chip.disabled = false;
+                    }
+                  };
+                }
                 agentsInCh.push(m);
               }
               membersEl.appendChild(chip);
             }
 
             if (agentsInCh.length > 0) {
+              const alwaysCount = agentsInCh.filter((a) => a.trigger_mode === "always").length;
               const hint = document.createElement("span");
               hint.style.cssText = "font-size:11px;color:var(--muted)";
-              hint.textContent = agentsInCh.length > 1 ? "Mention an agent:" : "Bot in channel:";
+              if (agentsInCh.length > 1 && alwaysCount === agentsInCh.length) {
+                hint.textContent = "All bots reply automatically (or target one):";
+              } else if (agentsInCh.length > 1 && alwaysCount > 0) {
+                hint.textContent = alwaysCount + " bot(s) in always mode · address others:";
+              } else if (agentsInCh.length > 1) {
+                hint.textContent = "Address a bot or @all (click bot chips above to toggle always):";
+              } else {
+                hint.textContent = "Bot in channel:";
+              }
               mentionsEl.appendChild(hint);
+
+              const insertMention = (tag) => {
+                const inp = $("msg-input");
+                const prefix = inp.value && !inp.value.endsWith(" ") ? " " : "";
+                inp.value += prefix + tag + " ";
+                inp.focus();
+              };
+
+              if (agentsInCh.length > 1) {
+                const allBtn = document.createElement("button");
+                allBtn.type = "button";
+                allBtn.className = "mention-btn";
+                allBtn.style.fontWeight = "700";
+                allBtn.textContent = "@all";
+                allBtn.onclick = () => insertMention("@all");
+                mentionsEl.appendChild(allBtn);
+              }
+
               for (const a of agentsInCh) {
                 const b = document.createElement("button");
                 b.type = "button";
                 b.className = "mention-btn";
                 b.textContent = "@" + a.display_name;
-                b.onclick = () => {
-                  const inp = $("msg-input");
-                  const prefix = inp.value && !inp.value.endsWith(" ") ? " " : "";
-                  inp.value += prefix + "@" + a.display_name + " ";
-                  inp.focus();
-                };
+                b.onclick = () => insertMention("@" + a.display_name);
                 mentionsEl.appendChild(b);
               }
             }
@@ -2128,7 +2178,11 @@ defmodule OxRuntime.Gateway.WebUI do
         $("form-channel").onsubmit = async (e) => {
           e.preventDefault();
           $("ch-error").textContent = "";
-          const agents = Array.from($("ch-agents-checks").querySelectorAll("input:checked")).map((cb) => cb.value);
+          const trig = $("ch-trigger").value || "auto";
+          const agents = Array.from($("ch-agents-checks").querySelectorAll("input:checked")).map((cb) => ({
+            id: cb.value,
+            trigger_mode: trig
+          }));
           const res = await api("POST", "/v0/channels", {
             name: $("ch-name").value.trim(),
             topic: $("ch-topic").value.trim(),
