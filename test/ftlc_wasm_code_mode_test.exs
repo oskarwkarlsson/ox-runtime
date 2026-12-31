@@ -180,6 +180,28 @@ defmodule OxRuntime.FtlcWasmCodeModeTest do
     assert [%{"line" => 2, "severity" => "error", "fixits" => fixits} | _] = diag["diagnostics"]
     assert Enum.all?(fixits, &(not String.contains?(&1["file"] || "", "/work/")))
 
+    # 5b. Missing third-party header (e.g. nlohmann/json.hpp) returns stdlib hint; std::cout works out of the box
+    assert {:error, missing_hdr} =
+             CodeEvaluator.execute(
+               %{
+                 "runtime" => "cpp",
+                 "code" => "#include <nlohmann/json.hpp>\nstd::cout << 1;"
+               },
+               grant
+             )
+
+    assert missing_hdr["compile_failed"] == true
+    assert missing_hdr["reason"] =~ "nlohmann/json.hpp"
+    assert missing_hdr["reason"] =~ "only standard C/C++23 library headers"
+
+    assert {:ok, cout_res} =
+             CodeEvaluator.execute(
+               %{"runtime" => "cpp", "code" => ~s|std::cout << 40 + 2 << "\\n";|},
+               grant
+             )
+
+    assert cout_res["result"] == 42
+
     # 6. Uncaught C++ exception captured cleanly
     assert {:error, exc} =
              CodeEvaluator.execute(

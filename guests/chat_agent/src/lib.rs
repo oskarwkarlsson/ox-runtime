@@ -162,7 +162,7 @@ fn tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "eval_code",
-                "description": "Execute code inside an isolated WebAssembly sandbox to compute, parse, filter, or derive answers. Supports runtime=\"js\" (ES2023 JavaScript, use `return <value>;` or expression; global `input` holds JSON input) and runtime=\"cpp\" or \"c\" (C++23/C23 compiled by sandboxed ftlc.wasm to WASM and executed in Wasmtime; print JSON or text to stdout, `input` std::string holds JSON input).",
+                "description": "Execute code inside an isolated WebAssembly sandbox to compute, parse, filter, or derive answers. Supports runtime=\"js\" (ES2023 JavaScript, preferred for JSON processing; use `return <value>;` or expression; global `input` holds parsed JSON input) and runtime=\"cpp\" or \"c\" (C++23/C23 compiled by sandboxed ftlc.wasm to WASM and executed in Wasmtime; ONLY standard C/C++23 library headers are available — NO third-party libraries such as nlohmann/json.hpp or Boost; print JSON or text to stdout with printf/std::printf/std::cout; in cpp snippet mode, `std::string input` holds the raw input string).",
                 "parameters": {
                     "type": "object",
                     "properties": {

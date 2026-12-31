@@ -1965,13 +1965,15 @@ defmodule OxRuntime.Gateway.WebUI do
                 break;
               case "channel.tool.completed": {
                 const p = frame.payload || {};
+                const st = p.status || "ok";
+                const icon = ["error", "denied", "cancelled"].includes(st) ? "✗ " : "✓ ";
                 const extra = [
-                  p.status || "ok",
+                  st,
                   p.row_count !== undefined ? p.row_count + " rows" : "",
                   p.duration_ms !== undefined ? p.duration_ms + "ms" : "",
                   p.reason ? "(" + p.reason + ")" : ""
                 ].filter(Boolean).join(" ");
-                appendTool("✓ " + (frame.agent_name || frame.agent_id) + " " + (p.kind || "tool") + " → " + extra);
+                appendTool(icon + (frame.agent_name || frame.agent_id) + " " + (p.kind || "tool") + " → " + extra);
                 break;
               }
               case "channel.approval.requested":
@@ -2017,7 +2019,9 @@ defmodule OxRuntime.Gateway.WebUI do
             } else if (frame.kind === "effect.started" && !["llm.invoke", "send_message", "emit_event"].includes(p.kind)) {
               appendTool("⚙ running " + p.kind + "…");
             } else if (frame.kind === "effect.completed" && !["llm.invoke", "send_message", "emit_event"].includes(p.kind)) {
-              appendTool("✓ " + p.kind + " → " + (p.status || "ok") + (p.reason ? " (" + p.reason + ")" : ""));
+              const st = p.status || "ok";
+              const icon = ["error", "denied", "cancelled"].includes(st) ? "✗ " : "✓ ";
+              appendTool(icon + p.kind + " → " + st + (p.reason ? " (" + p.reason + ")" : ""));
             } else if (frame.kind === "approval.requested") {
               appendApprovalCard({ agentId: frame.agent_id, agentName: state.active.name, effectId: p.effect_id, kind: p.kind, input: p.input });
             } else if (frame.kind === "approval.resolved") {

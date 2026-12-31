@@ -37,6 +37,7 @@ defmodule OxRuntime.Egress.FtlcCompiler do
   #include <cstring>
   #include <exception>
   #include <iomanip>
+  #include <iostream>
   #include <map>
   #include <numeric>
   #include <optional>
@@ -867,18 +868,28 @@ defmodule OxRuntime.Egress.FtlcCompiler do
   end
 
   defp format_diagnostics(diags, _raw_stderr) do
-    Enum.map_join(diags, "\n", fn d ->
-      loc = if d["line"] > 0, do: "#{d["file"]}:#{d["line"]}:#{d["col"]}: ", else: ""
-      label = if is_binary(d["label"]) and d["label"] != "", do: " (#{d["label"]})", else: ""
+    summary =
+      Enum.map_join(diags, "\n", fn d ->
+        loc = if d["line"] > 0, do: "#{d["file"]}:#{d["line"]}:#{d["col"]}: ", else: ""
+        label = if is_binary(d["label"]) and d["label"] != "", do: " (#{d["label"]})", else: ""
 
-      fix =
-        case d["fixits"] do
-          [%{"text" => txt} | _] when is_binary(txt) -> " [fix: #{txt}]"
-          _ -> ""
-        end
+        fix =
+          case d["fixits"] do
+            [%{"text" => txt} | _] when is_binary(txt) -> " [fix: #{txt}]"
+            _ -> ""
+          end
 
-      "#{loc}#{d["severity"]}: #{d["message"]}#{label}#{fix}"
-    end)
+        "#{loc}#{d["severity"]}: #{d["message"]}#{label}#{fix}"
+      end)
+
+    if Enum.any?(diags, fn d ->
+         is_binary(d["message"]) and String.contains?(d["message"], "file not found")
+       end) do
+      summary <>
+        "\nHint: only standard C/C++23 library headers are available in sandboxed ftlc.wasm (no third-party headers like nlohmann/json.hpp). Use standard headers (<cstdio>, <iostream>, <vector>, <string>, <cmath>, etc.) and print output to stdout, or use runtime=\"js\" for JSON."
+    else
+      summary
+    end
   end
 
   @doc false
