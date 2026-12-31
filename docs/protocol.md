@@ -131,6 +131,7 @@ Initial v0 effect kinds:
 - `duckdb.query` — hardened read-only DuckDB analytical SQL over allowlisted Hive-partitioned S3 Parquet prefixes and views (isolated OS worker, `LocalFileSystem`/`HTTPFileSystem`/`HuggingFaceFileSystem` disabled, prefix-scoped Pod IAM STS temporary secrets, blocked CLI shell/dynamic-SQL functions, locked config).
 - `s3.list` / `s3.head` / `s3.get` / `s3.put` — ergonomic prefix-scoped S3 object browsing, metadata, bounded UTF-8 reads, and opt-in approval-gated writes using Pod IAM SigV4.
 - `code.eval` / `wasm.compile` — zero-host-subprocess WASM code execution (`eval_js.wasm` + `ftlc.wasm`) and C23/C++23 `ox-step-v0` compilation.
+- `skill.read` / `tool.invoke` — progressive-disclosure loading of attached versioned `SKILL.md` skills (and reference files) and sandboxed execution of attached versioned tool plugins (`js` / `cpp` / `c` scripts, `ox-tool-v0` compiled `.wasm`, or declarative `http` API tools intersected with the agent's `http.request` grant and approval gates).
 - `emit_event` — emit a structured `app.*` application event onto the agent's stream.
 - `http.request` / `aws.request` — allowlisted HTTPS and Pod IAM SigV4 egress (denied unless granted in manifest).
 - `actor.spawn` — spawn a child actor with attenuated capabilities (denied unless granted).
@@ -166,6 +167,8 @@ In addition to messaging/subscribing, transport clients can issue lightweight RP
 - `agent.pause` / `agent.resume` / `agent.hibernate` / `agent.stop` — lifecycle transitions (`operator:*` only).
 - `agent.upgrade` — trigger `migrate()` to a new artifact SHA-256 (`operator:*` only).
 - `approval.decision` — resolve a pending approval (`allow_once`, `allow_session`, `deny`; `operator:*` only).
+- `package.list` / `package.get` / `package.publish` / `package.promote` / `package.alias.delete` — publish immutable, content-addressed versioned Skills & Tools and manage mutable channel aliases (`stable`, `canary`) (`operator:*` only on remote gateway).
+- `agent.packages.list` / `agent.packages.set` / `agent.packages.remove` — attach, hot-upgrade, roll back, or detach versioned skills and tools per agent with zero restarts (`operator:*` only on remote gateway).
 - `artifact.put` — upload/register a content-addressed `.wasm` artifact (`operator:*` only; validated for WASM magic header).
 - `subscribe` / `unsubscribe` / `subscribe_address` — stream agent events or operator-addressed messages (remote WebSocket keeps connections alive with periodic RFC 6455 pings).
 - `ping` — health check.

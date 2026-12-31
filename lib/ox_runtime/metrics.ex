@@ -21,6 +21,23 @@ defmodule OxRuntime.Metrics do
     approval_counts = Store.pending_approval_counts()
     all_agents = Store.list_agents()
 
+    {all_pkgs_by_agent, alias_lookup, version_set} =
+      if is_op do
+        pkgs = Store.list_all_agent_packages() |> Enum.group_by(& &1.agent_id)
+
+        aliases =
+          Store.list_package_aliases()
+          |> Map.new(fn a -> {{a.kind, a.name, a.alias}, a.version} end)
+
+        versions =
+          Store.list_package_version_summaries()
+          |> MapSet.new(fn v -> {v.kind, v.name, v.version} end)
+
+        {pkgs, aliases, versions}
+      else
+        {%{}, %{}, MapSet.new()}
+      end
+
     {active_agents, terminated_agents} =
       Enum.split_with(all_agents, fn a -> a.status != "terminated" end)
 
@@ -78,6 +95,33 @@ defmodule OxRuntime.Metrics do
           |> Map.get(a.agent_id, [])
           |> Enum.sort_by(& &1["name"])
 
+        agent_pkgs =
+          if is_op do
+            all_pkgs_by_agent
+            |> Map.get(a.agent_id, [])
+            |> Enum.map(fn p ->
+              clean_ref = p.version_ref |> String.trim() |> String.trim_leading("@")
+
+              target_ver =
+                Map.get(alias_lookup, {p.kind, p.name, String.downcase(clean_ref)}, clean_ref)
+
+              resolved =
+                if MapSet.member?(version_set, {p.kind, p.name, target_ver}),
+                  do: target_ver,
+                  else: nil
+
+              %{
+                "kind" => p.kind,
+                "name" => p.name,
+                "version_ref" => clean_ref,
+                "resolved_version" => resolved,
+                "require_approval" => p.require_approval
+              }
+            end)
+          else
+            []
+          end
+
         %{
           "agent_id" => a.agent_id,
           "name" => a.name || a.agent_id,
@@ -88,6 +132,7 @@ defmodule OxRuntime.Metrics do
           "capabilities" => cap_labels,
           "approval_gated" => if(is_list(approval_gated), do: approval_gated, else: []),
           "channels" => agent_channels,
+          "packages" => agent_pkgs,
           "pending_approvals" => if(is_op, do: Map.get(approval_counts, a.agent_id, 0), else: 0),
           "created_at_ms" => a.created_at_ms,
           "updated_at_ms" => a.updated_at_ms

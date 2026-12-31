@@ -6,7 +6,7 @@
 
 A minimal, machine-agnostic runtime for **long-lived, sandboxed LLM agents**, built on **Elixir/OTP (BEAM)** for lifecycle, messaging, and fault tolerance, with **WebAssembly (Wasmtime via Wasmex)** as the security and execution boundary.
 
-> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + persisted multi-user/multi-agent **Channels** (`#name` rooms with smart `@mention` routing, `max_hops` anti-loop guard, per-channel isolated agent conversations, and a zero-build **Web Chat UI** at `GET /`) + 3-layer agent memory (automatic compaction + SQLite FTS5 `memory.*` + self-only `history.search` + durable `timer.schedule` wakeups) + hardened read-only DuckDB analytical SQL over Hive-partitioned S3 Parquet (`duckdb.query`) + prebuilt prefix-scoped S3 toolset (`s3.list` / `s3.head` / `s3.get` / approval-gated `s3.put`) + authenticated HTTP/REST & WebSocket gateway (`/v0/...`) + built-in **Root Architect** agent & safe capability presets (`mix ox.new` / `mix ox.chat` / `mix ox.channel` over local UDS or remote `ws://`/`wss://`) + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + multi-provider SSE streaming `llm.invoke` (`LiteLLM` proxy, `OpenAI`, `Anthropic`, `Gemini`, `xAI`/`Grok`, plus dynamic `OX_RUNTIME_EXTRA_LLM_PROVIDERS`) with unified structured tool calling + ephemeral WASM code sandbox (`code.eval`: zero-import ES2023 JS + double-sandboxed `ftlc.wasm` C23/C++23-to-WASM Code Mode) + agent-compiled WASM actors (`wasm.compile` + attenuated `actor.spawn`) + `Dockerfile` & `k8s/` starter manifests. **96/96 ExUnit tests passing.**
+> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + **Out-of-Band Versioned Skills & Tool Plugins API** (`/v0/packages`: immutable SHA-256 `SKILL.md` skills, JS/C/C++23 script tools, compiled `ox-tool-v0` `.wasm` tools, and capability-intersected declarative `http` API tools with `@stable`/`@canary` zero-restart hot upgrades & rollbacks) + persisted multi-user/multi-agent **Channels** (`#name` rooms with smart `@mention` routing, `max_hops` anti-loop guard, per-channel isolated agent conversations, and a zero-build **Web Chat UI** at `GET /`) + 3-layer agent memory (automatic compaction + SQLite FTS5 `memory.*` + self-only `history.search` + durable `timer.schedule` wakeups) + hardened read-only DuckDB analytical SQL over Hive-partitioned S3 Parquet (`duckdb.query`) + prebuilt prefix-scoped S3 toolset (`s3.list` / `s3.head` / `s3.get` / approval-gated `s3.put`) + authenticated HTTP/REST & WebSocket gateway (`/v0/...`) + built-in **Root Architect** agent & safe capability presets (`mix ox.new` / `mix ox.chat` / `mix ox.channel` / `mix ox.pkg` over local UDS or remote `ws://`/`wss://`) + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + multi-provider SSE streaming `llm.invoke` (`LiteLLM` proxy, `OpenAI`, `Anthropic`, `Gemini`, `xAI`/`Grok`, plus dynamic `OX_RUNTIME_EXTRA_LLM_PROVIDERS`) with unified structured tool calling + ephemeral WASM code sandbox (`code.eval`: zero-import ES2023 JS + double-sandboxed `ftlc.wasm` C23/C++23-to-WASM Code Mode) + agent-compiled WASM actors (`wasm.compile` + attenuated `actor.spawn`) + `Dockerfile` & `k8s/` starter manifests. **105/105 ExUnit tests passing.**
 
 ---
 
@@ -65,6 +65,32 @@ mix ox.channel create finops --agents architect,analyst --topic "Lakehouse & arc
 # Invite another human or agent (or switch inside chat with /channels, /join, /members, /invite):
 mix ox.channel invite finops user:bob
 mix ox.chat #finops
+```
+
+---
+
+## Out-of-Band Packages & Agent Skills API (`/v0/packages`)
+
+Publish, upgrade, roll back, and version-select agent **Skills** and **Tool Plugins** out-of-band without redeploying `ox-runtime` (Git/OCI/CI ingress syncers can plug straight into this operator-only API):
+
+- **4 sandboxed plugin runtimes:**
+  - **Skills (`kind: "skill"`, `runtime: "markdown"`):** Versioned `SKILL.md` instructions + optional named `references` files loaded on demand via progressive disclosure (`read_skill`).
+  - **Script Tools (`kind: "tool"`, `runtime: "js" | "cpp" | "c"`):** JSON Schema `parameters` + source executed in `eval_js.wasm` / double-sandboxed `ftlc.wasm`, clamped to agent & host policy ceilings.
+  - **Compiled WASM Tools (`kind: "tool"`, `runtime: "wasm"`):** Precompiled `.wasm` binaries implementing the zero-privilege `ox-tool-v0` ABI (`memory`, `ox_alloc`, `ox_free`, `ox_tool_call`), ABI-verified before content-addressed storage in `ArtifactCache`.
+  - **Declarative HTTP API Tools (`kind: "tool"`, `runtime: "http"`):** Static-host URL templates (`{{arg}}` in path/query/JSON `body_template`), host-only `OX_TOOL_SECRET_*` auth injection with error redaction, strictly intersected with the agent's own `http.request` grant and approval gates (with SHA-256 TOCTOU defense).
+- **Immutable versions + mutable channel aliases:** Every `(kind, name, version)` is immutable & SHA-256 content-addressed (`409` on mutation, idempotent `200` on identical republish). Pin bots to exact semver (`1.2.0`) or operator-promoted aliases (`stable`, `canary`) for **zero-restart hot upgrades & 1-click rollbacks** across REST, WebSocket, UDS, `mix ox.pkg`, and the Web UI's **`◈ Packages & Skills`** console.
+
+```bash
+# Publish a versioned SKILL.md (with optional reference docs) and promote @stable:
+mix ox.pkg publish --skill ./SKILL.md --name lakehouse-finops --version 1.0.0 --description "S3 Parquet guide" --alias stable
+
+# Publish a JSON tool bundle (JS / C / C++23 / compiled .wasm / declarative HTTP):
+mix ox.pkg publish --file ./unit_converter.json --alias stable
+
+# Attach to a running bot (zero restart) or hot-promote @stable to a new version:
+mix ox.pkg attach finops-analyst skill lakehouse-finops stable
+mix ox.pkg attach finops-analyst tool unit_converter stable --approval
+mix ox.pkg promote tool unit_converter stable 1.1.0
 ```
 
 ---

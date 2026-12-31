@@ -11,8 +11,17 @@ defmodule OxRuntime.CapabilityProxy do
   for `AgentServer` to supervise asynchronously.
   """
 
-  alias OxRuntime.{EventBus, ID, LlmProvider, Store, TimerWheel}
-  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, DuckDB, FtlcCompiler, HttpClient, S3Client}
+  alias OxRuntime.{EventBus, ID, LlmProvider, Packages, Store, TimerWheel}
+
+  alias OxRuntime.Egress.{
+    AwsClient,
+    CodeEvaluator,
+    DuckDB,
+    FtlcCompiler,
+    HttpClient,
+    PluginExecutor,
+    S3Client
+  }
 
   @type deferred_action ::
           {:approval_required, map()}
@@ -24,6 +33,7 @@ defmodule OxRuntime.CapabilityProxy do
           | {:wasm_compile, map()}
           | {:duckdb_query, map()}
           | {:actor_spawn, map()}
+          | {:tool_invoke, map()}
           | {:immediate_result, String.t(), String.t(), map()}
 
   @spec execute_effects(map(), [map()], (String.t(), map() -> any())) :: [deferred_action()]
@@ -262,6 +272,57 @@ defmodule OxRuntime.CapabilityProxy do
         )
         |> Map.put("approved", true)
 
+      "tool.invoke" ->
+        exec_opts =
+          case Map.get(effect, "package_sha256") do
+            sha when is_binary(sha) and sha != "" -> [expected_sha256: sha]
+            _ -> []
+          end
+
+        case PluginExecutor.execute(agent_meta, input, exec_opts) do
+          {:ok, res} ->
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => "tool.invoke",
+              "package" => res["package"],
+              "package_kind" => "tool",
+              "package_version" => res["package_version"],
+              "package_sha256" => res["package_sha256"],
+              "runtime" => res["runtime"],
+              "duration_ms" => res["duration_ms"]
+            })
+
+            res
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", "tool.invoke")
+            |> Map.put("approved", true)
+
+          {:error, err} ->
+            ev_kind =
+              if err["status"] == "denied", do: "capability.denied", else: "effect.completed"
+
+            emit_event_fn.(
+              ev_kind,
+              %{
+                "effect_id" => effect_id,
+                "kind" => "tool.invoke",
+                "package" => err["package"],
+                "package_kind" => "tool",
+                "package_version" => err["package_version"],
+                "status" => err["status"] || "error",
+                "reason" => err["reason"],
+                "duration_ms" => err["duration_ms"]
+              }
+              |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+              |> Map.new()
+            )
+
+            err
+            |> Map.put("effect_id", effect_id)
+            |> Map.put("kind", "tool.invoke")
+            |> Map.put("approved", true)
+        end
+
       _ ->
         run_effect(agent_meta, caps, effect_id, kind, input, emit_event_fn)
         %{"effect_id" => effect_id, "kind" => kind, "status" => "completed", "approved" => true}
@@ -420,6 +481,13 @@ defmodule OxRuntime.CapabilityProxy do
            }}
         ]
 
+      kind == "skill.read" ->
+        result_body = execute_skill_read(agent_meta.agent_id, effect_id, input, emit_event_fn)
+        [{:immediate_result, effect_id, "skill.read", result_body}]
+
+      kind == "tool.invoke" ->
+        handle_tool_invoke(agent_meta.agent_id, approval_required, normalized, emit_event_fn)
+
       kind in approval_required ->
         emit_event_fn.("approval.requested", normalized)
         [{:approval_required, normalized}]
@@ -518,7 +586,9 @@ defmodule OxRuntime.CapabilityProxy do
               "memory.search",
               "memory.list",
               "memory.delete",
-              "history.search"
+              "history.search",
+              "skill.read",
+              "tool.invoke"
             ],
        do: true
 
@@ -724,7 +794,212 @@ defmodule OxRuntime.CapabilityProxy do
   defp granted?(caps, "duckdb.query"), do: Map.has_key?(caps, "duckdb.query")
   defp granted?(caps, "actor.spawn"), do: Map.has_key?(caps, "actor.spawn")
   defp granted?(caps, "llm.invoke"), do: Map.has_key?(caps, "llm.invoke")
+  # Out-of-band skills and tools authorize via explicit `agent_packages` attachment
+  # intersected with host `:policy`'s optional `allowed_capabilities`.
+  defp granted?(_caps, "skill.read"), do: OxRuntime.Policy.capability_allowed?("skill.read")
+  defp granted?(_caps, "tool.invoke"), do: OxRuntime.Policy.capability_allowed?("tool.invoke")
   defp granted?(_caps, _other), do: false
+
+  defp execute_skill_read(agent_id, effect_id, input, emit_event_fn) do
+    name = Map.get(input, "name")
+    ref = Map.get(input, "reference")
+
+    if not is_binary(name) or String.trim(name) == "" do
+      emit_event_fn.("effect.completed", %{
+        "effect_id" => effect_id,
+        "kind" => "skill.read",
+        "status" => "error",
+        "reason" => "missing required string \"name\""
+      })
+
+      %{
+        "effect_id" => effect_id,
+        "kind" => "skill.read",
+        "status" => "error",
+        "reason" => "missing required string \"name\""
+      }
+    else
+      safe_label = String.slice(String.trim(name), 0, 64)
+
+      case Packages.read_skill(agent_id, name, ref) do
+        {:ok, skill_data} ->
+          emit_event_fn.("effect.completed", %{
+            "effect_id" => effect_id,
+            "kind" => "skill.read",
+            "package" => skill_data["name"],
+            "package_kind" => "skill",
+            "package_version" => skill_data["version"],
+            "package_sha256" => skill_data["sha256"],
+            "status" => "ok"
+          })
+
+          skill_data
+          |> Map.put("effect_id", effect_id)
+          |> Map.put("kind", "skill.read")
+          |> Map.put("status", "ok")
+
+        {:error, :not_attached} ->
+          emit_event_fn.("capability.denied", %{
+            "effect_id" => effect_id,
+            "kind" => "skill.read",
+            "requested_package" => safe_label,
+            "package_kind" => "skill",
+            "reason" => "skill #{inspect(safe_label)} is not attached to this agent"
+          })
+
+          %{
+            "effect_id" => effect_id,
+            "kind" => "skill.read",
+            "status" => "denied",
+            "reason" => "skill #{inspect(safe_label)} is not attached to this agent"
+          }
+
+        {:error, {:reference_not_found, skill}} ->
+          emit_event_fn.("effect.completed", %{
+            "effect_id" => effect_id,
+            "kind" => "skill.read",
+            "package" => skill.name,
+            "package_kind" => "skill",
+            "package_version" => skill.resolved_version,
+            "package_sha256" => skill.sha256,
+            "status" => "error",
+            "reason" => "reference_not_found"
+          })
+
+          %{
+            "effect_id" => effect_id,
+            "kind" => "skill.read",
+            "status" => "error",
+            "reason" => "reference_not_found"
+          }
+
+        {:error, reason} ->
+          emit_event_fn.("effect.completed", %{
+            "effect_id" => effect_id,
+            "kind" => "skill.read",
+            "requested_package" => safe_label,
+            "package_kind" => "skill",
+            "status" => "error",
+            "reason" => to_string(reason)
+          })
+
+          %{
+            "effect_id" => effect_id,
+            "kind" => "skill.read",
+            "status" => "error",
+            "reason" => to_string(reason)
+          }
+      end
+    end
+  end
+
+  defp handle_tool_invoke(agent_id, approval_required, normalized, emit_event_fn) do
+    effect_id = normalized["effect_id"]
+    input = normalized["input"] || %{}
+    tool_name = Map.get(input, "name")
+
+    cond do
+      not is_binary(tool_name) or String.trim(tool_name) == "" ->
+        reason = "tool.invoke requires non-empty string \"name\""
+
+        emit_event_fn.("effect.completed", %{
+          "effect_id" => effect_id,
+          "kind" => "tool.invoke",
+          "status" => "error",
+          "reason" => reason
+        })
+
+        [
+          {:immediate_result, effect_id, "tool.invoke",
+           %{
+             "effect_id" => effect_id,
+             "kind" => "tool.invoke",
+             "status" => "error",
+             "reason" => reason
+           }}
+        ]
+
+      true ->
+        safe_label = String.slice(String.trim(tool_name), 0, 64)
+
+        case Packages.resolve_attached(agent_id, "tool", tool_name) do
+          {:error, :not_attached} ->
+            reason = "tool #{inspect(safe_label)} is not attached to this agent"
+
+            emit_event_fn.("capability.denied", %{
+              "effect_id" => effect_id,
+              "kind" => "tool.invoke",
+              "requested_package" => safe_label,
+              "package_kind" => "tool",
+              "reason" => reason
+            })
+
+            [
+              {:immediate_result, effect_id, "tool.invoke",
+               %{
+                 "effect_id" => effect_id,
+                 "kind" => "tool.invoke",
+                 "status" => "denied",
+                 "reason" => reason
+               }}
+            ]
+
+          {:error, :version_not_found} ->
+            reason = "attached tool #{inspect(safe_label)} version could not be resolved"
+
+            emit_event_fn.("effect.completed", %{
+              "effect_id" => effect_id,
+              "kind" => "tool.invoke",
+              "requested_package" => safe_label,
+              "package_kind" => "tool",
+              "status" => "error",
+              "reason" => reason
+            })
+
+            [
+              {:immediate_result, effect_id, "tool.invoke",
+               %{
+                 "effect_id" => effect_id,
+                 "kind" => "tool.invoke",
+                 "status" => "error",
+                 "reason" => reason
+               }}
+            ]
+
+          {:ok, tool} ->
+            needs_approval? =
+              tool.require_approval or
+                "tool.invoke" in approval_required or
+                "tool:#{tool.name}" in approval_required or
+                (tool.runtime == "http" and "http.request" in approval_required) or
+                (tool.runtime in ["js", "cpp", "c"] and "code.eval" in approval_required)
+
+            if needs_approval? do
+              enriched =
+                normalized
+                |> Map.put("package", tool.name)
+                |> Map.put("package_kind", "tool")
+                |> Map.put("package_version", tool.resolved_version)
+                |> Map.put("package_sha256", tool.sha256)
+                |> Map.put("runtime", tool.runtime)
+                |> then(fn m ->
+                  if tool.runtime == "http" do
+                    m
+                    |> Map.put("http_method", Map.get(tool.payload, "method", "GET"))
+                    |> Map.put("http_url", Map.get(tool.payload, "url", ""))
+                  else
+                    m
+                  end
+                end)
+
+              emit_event_fn.("approval.requested", enriched)
+              [{:approval_required, enriched}]
+            else
+              [{:tool_invoke, normalized}]
+            end
+        end
+    end
+  end
 
   defp run_effect(agent_meta, caps, effect_id, "send_message", input, emit_event_fn) do
     agent_id = agent_meta.agent_id

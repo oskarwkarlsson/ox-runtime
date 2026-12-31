@@ -8,11 +8,12 @@ defmodule OxRuntime.Gateway.Router do
 
   use Plug.Router
 
-  alias OxRuntime.{ArtifactCache, CapabilityProxy, Channels, ID, Metrics, Store}
+  alias OxRuntime.{ArtifactCache, CapabilityProxy, Channels, ID, Metrics, Packages, Store}
   alias OxRuntime.Egress.FtlcCompiler
   alias OxRuntime.Gateway.{Auth, WebUI}
 
   @max_wasm_bytes 16 * 1024 * 1024
+  @max_package_json_bytes 22 * 1024 * 1024
   @max_json_bytes 1 * 1024 * 1024
   @allowed_create_keys ~w(
     name preset prompt system_prompt purpose model provider greeting
@@ -538,6 +539,156 @@ defmodule OxRuntime.Gateway.Router do
     end
   end
 
+  # -- Packages & Skills Registry (out-of-band versioned plugins) --
+
+  get "/v0/packages" do
+    require_operator(conn, fn conn ->
+      conn = fetch_query_params(conn)
+      raw_kind = conn.query_params["kind"]
+
+      cond do
+        is_binary(raw_kind) and raw_kind != "" and raw_kind not in ["skill", "tool"] ->
+          send_error(conn, 400, "invalid_package_kind")
+
+        true ->
+          opts =
+            []
+            |> then(fn acc ->
+              if raw_kind in ["skill", "tool"], do: Keyword.put(acc, :kind, raw_kind), else: acc
+            end)
+            |> then(fn acc ->
+              case conn.query_params["name"] do
+                n when is_binary(n) and n != "" -> Keyword.put(acc, :name, String.downcase(n))
+                _ -> acc
+              end
+            end)
+
+          send_json(conn, 200, %{"ok" => true, "packages" => Packages.list(opts)})
+      end
+    end)
+  end
+
+  get "/v0/packages/:kind/:name" do
+    require_operator(conn, fn conn ->
+      case Packages.get(kind, name) do
+        {:ok, pkg} -> send_json(conn, 200, %{"ok" => true, "package" => pkg})
+        {:error, :not_found} -> send_error(conn, 404, "not_found")
+      end
+    end)
+  end
+
+  post "/v0/packages" do
+    require_operator(conn, fn conn ->
+      with {:ok, payload, conn} <- read_json_body(conn, @max_package_json_bytes) do
+        case Packages.publish(payload, conn.assigns.principal) do
+          {:ok, :created, pkg} ->
+            send_json(conn, 201, %{"ok" => true, "status" => "created", "package" => pkg})
+
+          {:ok, :unchanged, pkg} ->
+            send_json(conn, 200, %{"ok" => true, "status" => "unchanged", "package" => pkg})
+
+          {:error, :version_already_exists} ->
+            send_error(conn, 409, "version_already_exists")
+
+          {:error, :not_found} ->
+            send_error(conn, 404, "wasm_artifact_not_found")
+
+          {:error, reason} ->
+            send_error(conn, 400, format_client_error(reason))
+        end
+      else
+        {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
+        {:error, :invalid_json} -> send_error(conn, 400, "invalid_json")
+      end
+    end)
+  end
+
+  put "/v0/packages/:kind/:name/aliases/:alias_name" do
+    require_operator(conn, fn conn ->
+      with {:ok, payload, conn} <- read_json_body(conn, @max_json_bytes),
+           version when is_binary(version) and version != "" <- Map.get(payload, "version") do
+        case Packages.promote_alias(kind, name, alias_name, version, conn.assigns.principal) do
+          {:ok, res} ->
+            send_json(conn, 200, %{"ok" => true, "alias" => res})
+
+          {:error, :version_not_found} ->
+            send_error(conn, 404, "version_not_found")
+
+          {:error, reason} ->
+            send_error(conn, 400, format_client_error(reason))
+        end
+      else
+        {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
+        {:error, :invalid_json} -> send_error(conn, 400, "invalid_json")
+        _ -> send_error(conn, 400, "missing_version")
+      end
+    end)
+  end
+
+  delete "/v0/packages/:kind/:name/aliases/:alias_name" do
+    require_operator(conn, fn conn ->
+      conn = fetch_query_params(conn)
+      force? = conn.query_params["force"] in ["1", "true"]
+
+      case Packages.delete_alias(kind, name, alias_name, force: force?) do
+        :ok -> send_json(conn, 200, %{"ok" => true})
+        {:error, :not_found} -> send_error(conn, 404, "not_found")
+        {:error, :alias_in_use} -> send_error(conn, 409, "alias_in_use")
+        {:error, reason} -> send_error(conn, 400, format_client_error(reason))
+      end
+    end)
+  end
+
+  get "/v0/agents/:id_or_name/packages" do
+    require_operator(conn, fn conn ->
+      case OxRuntime.resolve_agent(id_or_name) do
+        {:ok, %{agent_id: agent_id}} ->
+          send_json(conn, 200, %{
+            "ok" => true,
+            "agent_id" => agent_id,
+            "packages" => Packages.list_for_agent(agent_id)
+          })
+
+        {:error, :not_found} ->
+          send_error(conn, 404, "not_found")
+      end
+    end)
+  end
+
+  post "/v0/agents/:id_or_name/packages" do
+    require_operator(conn, fn conn ->
+      with {:ok, payload, conn} <- read_json_body(conn, @max_json_bytes) do
+        case Packages.attach_to_agent(id_or_name, payload, conn.assigns.principal) do
+          {:ok, attachment} ->
+            send_json(conn, 200, %{"ok" => true, "attachment" => attachment})
+
+          {:error, :package_or_agent_not_found} ->
+            send_error(conn, 404, "package_or_agent_not_found")
+
+          {:error, :agent_terminated} ->
+            send_error(conn, 409, "agent_terminated")
+
+          {:error, reason} ->
+            send_error(conn, 400, format_client_error(reason))
+        end
+      else
+        {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
+        {:error, :invalid_json} -> send_error(conn, 400, "invalid_json")
+      end
+    end)
+  end
+
+  delete "/v0/agents/:id_or_name/packages/:kind/:name" do
+    require_operator(conn, fn conn ->
+      case Packages.detach_from_agent(id_or_name, kind, name, conn.assigns.principal) do
+        :ok -> send_json(conn, 200, %{"ok" => true, "removed" => true})
+        {:error, :not_found} -> send_error(conn, 404, "not_found")
+        {:error, :agent_terminated} -> send_error(conn, 409, "agent_terminated")
+        {:error, reason} -> send_error(conn, 400, format_client_error(reason))
+      end
+    end)
+  end
+
   # -- WebSocket upgrade --
 
   get "/v0/ws" do
@@ -575,7 +726,7 @@ defmodule OxRuntime.Gateway.Router do
       OxRuntime.Gateway.Socket,
       state,
       timeout: 60_000,
-      max_frame_size: @max_wasm_bytes
+      max_frame_size: @max_package_json_bytes
     )
     |> halt()
   rescue

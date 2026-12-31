@@ -9,10 +9,10 @@ defmodule OxRuntime.Gateway.Socket do
 
   @behaviour WebSock
 
-  alias OxRuntime.{CapabilityProxy, Channels, EventBus, ID, Store}
+  alias OxRuntime.{CapabilityProxy, Channels, EventBus, ID, Packages, Store}
   alias OxRuntime.Gateway.Auth
 
-  @max_frame_bytes 16 * 1024 * 1024
+  @max_frame_bytes 22 * 1024 * 1024
   @ws_keepalive_ms 25_000
   @max_replay_events 5_000
   @max_channel_replay_events 500
@@ -782,6 +782,155 @@ defmodule OxRuntime.Gateway.Socket do
      %{state | channel_subscriptions: MapSet.delete(state.channel_subscriptions, channel_id)}}
   end
 
+  # -- Packages & Skills frames --
+
+  defp handle_frame(%{"type" => "package.list"} = frame, state) do
+    require_operator(frame, state, fn ->
+      raw_kind = Map.get(frame, "kind")
+
+      if is_binary(raw_kind) and raw_kind != "" and raw_kind not in ["skill", "tool"] do
+        {[reply_err(frame, "invalid_package_kind")], state}
+      else
+        opts =
+          []
+          |> then(fn acc ->
+            if raw_kind in ["skill", "tool"], do: Keyword.put(acc, :kind, raw_kind), else: acc
+          end)
+          |> then(fn acc ->
+            case Map.get(frame, "name") do
+              n when is_binary(n) and n != "" -> Keyword.put(acc, :name, String.downcase(n))
+              _ -> acc
+            end
+          end)
+
+        {[reply_ok(frame, %{"packages" => Packages.list(opts)})], state}
+      end
+    end)
+  end
+
+  defp handle_frame(%{"type" => "package.get", "kind" => kind, "name" => name} = frame, state)
+       when is_binary(kind) and is_binary(name) do
+    require_operator(frame, state, fn ->
+      reply =
+        case Packages.get(kind, name) do
+          {:ok, pkg} -> reply_ok(frame, %{"package" => pkg})
+          {:error, :not_found} -> reply_err(frame, "not_found")
+        end
+
+      {[reply], state}
+    end)
+  end
+
+  defp handle_frame(%{"type" => "package.publish"} = frame, state) do
+    require_operator(frame, state, fn ->
+      reply =
+        case Packages.publish(frame, state.principal) do
+          {:ok, status, pkg} ->
+            reply_ok(frame, %{"status" => Atom.to_string(status), "package" => pkg})
+
+          {:error, :not_found} ->
+            reply_err(frame, "wasm_artifact_not_found")
+
+          {:error, reason} ->
+            reply_err(frame, format_err(reason))
+        end
+
+      {[reply], state}
+    end)
+  end
+
+  defp handle_frame(
+         %{
+           "type" => "package.promote",
+           "kind" => kind,
+           "name" => name,
+           "alias" => alias_name,
+           "version" => version
+         } = frame,
+         state
+       )
+       when is_binary(kind) and is_binary(name) and is_binary(alias_name) and is_binary(version) do
+    require_operator(frame, state, fn ->
+      reply =
+        case Packages.promote_alias(kind, name, alias_name, version, state.principal) do
+          {:ok, res} -> reply_ok(frame, %{"alias" => res})
+          {:error, reason} -> reply_err(frame, format_err(reason))
+        end
+
+      {[reply], state}
+    end)
+  end
+
+  defp handle_frame(
+         %{
+           "type" => "package.alias.delete",
+           "kind" => kind,
+           "name" => name,
+           "alias" => alias_name
+         } =
+           frame,
+         state
+       )
+       when is_binary(kind) and is_binary(name) and is_binary(alias_name) do
+    require_operator(frame, state, fn ->
+      force? = Map.get(frame, "force", false) == true
+
+      reply =
+        case Packages.delete_alias(kind, name, alias_name, force: force?) do
+          :ok -> reply_ok(frame, %{"deleted" => true})
+          {:error, reason} -> reply_err(frame, format_err(reason))
+        end
+
+      {[reply], state}
+    end)
+  end
+
+  defp handle_frame(%{"type" => "agent.packages.list", "agent_id" => ref} = frame, state)
+       when is_binary(ref) do
+    require_operator(frame, state, fn ->
+      reply =
+        case OxRuntime.resolve_agent(ref) do
+          {:ok, %{agent_id: aid}} ->
+            reply_ok(frame, %{"agent_id" => aid, "packages" => Packages.list_for_agent(aid)})
+
+          {:error, :not_found} ->
+            reply_err(frame, "not_found")
+        end
+
+      {[reply], state}
+    end)
+  end
+
+  defp handle_frame(%{"type" => "agent.packages.set", "agent_id" => ref} = frame, state)
+       when is_binary(ref) do
+    require_operator(frame, state, fn ->
+      reply =
+        case Packages.attach_to_agent(ref, frame, state.principal) do
+          {:ok, att} -> reply_ok(frame, %{"attachment" => att})
+          {:error, reason} -> reply_err(frame, format_err(reason))
+        end
+
+      {[reply], state}
+    end)
+  end
+
+  defp handle_frame(
+         %{"type" => "agent.packages.remove", "agent_id" => ref, "kind" => kind, "name" => name} =
+           frame,
+         state
+       )
+       when is_binary(ref) and is_binary(kind) and is_binary(name) do
+    require_operator(frame, state, fn ->
+      reply =
+        case Packages.detach_from_agent(ref, kind, name, state.principal) do
+          :ok -> reply_ok(frame, %{"removed" => true})
+          {:error, reason} -> reply_err(frame, format_err(reason))
+        end
+
+      {[reply], state}
+    end)
+  end
+
   defp handle_frame(frame, state) do
     {[reply_err(frame, "unsupported_frame_type")], state}
   end
@@ -789,7 +938,9 @@ defmodule OxRuntime.Gateway.Socket do
   # -- Helpers --
 
   defp format_err(reason) when is_atom(reason), do: Atom.to_string(reason)
-  defp format_err(reason), do: inspect(reason)
+  defp format_err({tag, _detail}) when is_atom(tag), do: Atom.to_string(tag)
+  defp format_err({tag, field, _}) when is_atom(tag), do: "#{tag}: #{field}"
+  defp format_err(_reason), do: "request_failed"
 
   defp require_operator(frame, state, fun) do
     if Auth.operator?(state.principal) do

@@ -527,7 +527,8 @@ fn build_llm_effect(state: &State, suffix: &str) -> Value {
     let mut llm_input = json!({
         "model": state.model,
         "messages": llm_messages,
-        "stream": true
+        "stream": true,
+        "_ox_allow_plugins": state.enable_tools
     });
 
     if let Some(ref prov) = state.provider {
@@ -600,7 +601,8 @@ fn build_channel_llm_effect(
     let mut llm_input = json!({
         "model": state.model,
         "messages": llm_messages,
-        "stream": true
+        "stream": true,
+        "_ox_allow_plugins": state.enable_tools
     });
 
     if let Some(ref prov) = state.provider {
@@ -848,13 +850,20 @@ fn trim_history_capped(
     }
 
     // Also enforce an approximate serialized byte budget so large tool responses can never
-    // permanently wedge the agent against max_state_bytes.
+    // permanently wedge the agent against max_state_bytes, while preserving the active turn
+    // (from the last `role: "user"` message onward) so tool-result follow-ups never become empty.
     let mut est_bytes: usize = messages
         .iter()
         .map(|m| serde_json::to_string(m).map(|s| s.len()).unwrap_or(0))
         .sum();
     let mut dropped_for_size = Vec::new();
     while est_bytes > max_bytes && messages.len() > 2 {
+        let last_user_idx = messages
+            .iter()
+            .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"));
+        if last_user_idx == Some(0) {
+            break;
+        }
         let removed = messages.remove(0);
         est_bytes = est_bytes.saturating_sub(
             serde_json::to_string(&removed).map(|s| s.len()).unwrap_or(0),
@@ -892,9 +901,36 @@ fn translate_tool_call(
     if !state.enable_tools {
         return Err(format!("tools are disabled for this agent (requested {name})"));
     }
-    if let Some(ref allowed) = state.enabled_tools {
-        if !allowed.iter().any(|a| a == name) {
-            return Err(format!("tool {name} is not enabled for this agent"));
+    let is_builtin = matches!(
+        name,
+        "eval_code"
+            | "http_get"
+            | "aws_request"
+            | "kv_get"
+            | "kv_put"
+            | "kv_list"
+            | "duckdb_query"
+            | "s3_list"
+            | "s3_head"
+            | "s3_get"
+            | "s3_put"
+            | "memory_put"
+            | "memory_search"
+            | "memory_list"
+            | "memory_delete"
+            | "history_search"
+            | "schedule_timer"
+            | "cancel_timer"
+            | "compile_wasm_agent"
+            | "spawn_agent"
+            | "send_agent_message"
+            | "update_purpose"
+    );
+    if is_builtin {
+        if let Some(ref allowed) = state.enabled_tools {
+            if !allowed.iter().any(|a| a == name) {
+                return Err(format!("tool {name} is not enabled for this agent"));
+            }
         }
     }
     let raw_args = func.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
@@ -1169,7 +1205,52 @@ fn translate_tool_call(
                 }
             })
         }
-        other => return Err(format!("unknown tool: {other}")),
+        "read_skill" => {
+            let skill_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .ok_or_else(|| "read_skill requires string 'name'".to_string())?;
+            let valid_skill = !skill_name.is_empty()
+                && skill_name.len() <= 64
+                && skill_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            if !valid_skill {
+                return Err("read_skill 'name' must be a valid 1-64 char slug".to_string());
+            }
+            let mut input = json!({ "name": skill_name });
+            if let Some(r) = args.get("reference").and_then(|v| v.as_str()) {
+                let rt = r.trim();
+                if !rt.is_empty() && rt.len() <= 64 {
+                    input["reference"] = json!(rt);
+                }
+            }
+            json!({
+                "effect_id": eff_id,
+                "kind": "skill.read",
+                "input": input
+            })
+        }
+        other => {
+            // Dynamic out-of-band plugin tool (host strictly enforces agent_packages attachment).
+            let valid_slug = !other.is_empty()
+                && other.len() <= 64
+                && other
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+            if !valid_slug {
+                return Err(format!("unknown tool: {other}"));
+            }
+            json!({
+                "effect_id": eff_id,
+                "kind": "tool.invoke",
+                "input": {
+                    "name": other,
+                    "arguments": args
+                }
+            })
+        }
     };
 
     // kv.put, send_message, update_purpose, and timers complete synchronously without an effect.result callback.

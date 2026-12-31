@@ -70,6 +70,7 @@ defmodule OxRuntime.Store do
     kind TEXT NOT NULL,
     input_json TEXT NOT NULL,
     channel_id TEXT,
+    meta_json TEXT,
     created_at_ms INTEGER NOT NULL,
     PRIMARY KEY (agent_id, effect_id),
     FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
@@ -154,6 +155,47 @@ defmodule OxRuntime.Store do
     PRIMARY KEY (channel_id, seq),
     FOREIGN KEY (channel_id) REFERENCES channels(channel_id) ON DELETE CASCADE
   );
+
+  CREATE TABLE IF NOT EXISTS package_versions (
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    version TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    runtime TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    manifest_json TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    published_by TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (kind, name, version)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_package_versions_lookup ON package_versions(kind, name, created_at_ms DESC);
+
+  CREATE TABLE IF NOT EXISTS package_aliases (
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    version TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (kind, name, alias),
+    FOREIGN KEY (kind, name, version) REFERENCES package_versions(kind, name, version) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS agent_packages (
+    agent_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    version_ref TEXT NOT NULL,
+    require_approval INTEGER NOT NULL DEFAULT 0,
+    updated_by TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, kind, name),
+    FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_agent_packages_agent ON agent_packages(agent_id);
   """
 
   # -- Client API --
@@ -266,6 +308,50 @@ defmodule OxRuntime.Store do
 
   def admin_metrics(server \\ __MODULE__),
     do: GenServer.call(server, :admin_metrics)
+
+  # -- Packages & Skills Registry API --
+
+  def publish_package_version(pkg, aliases \\ [], server \\ __MODULE__),
+    do: GenServer.call(server, {:publish_package_version, pkg, aliases})
+
+  def get_package_version(kind, name, version, server \\ __MODULE__),
+    do: GenServer.call(server, {:get_package_version, kind, name, version})
+
+  def list_package_versions(opts \\ [], server \\ __MODULE__),
+    do: GenServer.call(server, {:list_package_versions, opts})
+
+  def list_package_version_summaries(opts \\ [], server \\ __MODULE__),
+    do: GenServer.call(server, {:list_package_version_summaries, opts})
+
+  def set_package_alias(kind, name, alias_name, version, updated_by, server \\ __MODULE__),
+    do: GenServer.call(server, {:set_package_alias, kind, name, alias_name, version, updated_by})
+
+  def delete_package_alias(kind, name, alias_name, server \\ __MODULE__),
+    do: GenServer.call(server, {:delete_package_alias, kind, name, alias_name})
+
+  def count_active_pins_for_alias(kind, name, alias_name, server \\ __MODULE__),
+    do: GenServer.call(server, {:count_active_pins_for_alias, kind, name, alias_name})
+
+  def list_package_aliases(opts \\ [], server \\ __MODULE__),
+    do: GenServer.call(server, {:list_package_aliases, opts})
+
+  def resolve_package_ref(kind, name, version_ref, server \\ __MODULE__),
+    do: GenServer.call(server, {:resolve_package_ref, kind, name, version_ref})
+
+  def put_agent_package(entry, server \\ __MODULE__),
+    do: GenServer.call(server, {:put_agent_package, entry})
+
+  def delete_agent_package(agent_id, kind, name, server \\ __MODULE__),
+    do: GenServer.call(server, {:delete_agent_package, agent_id, kind, name})
+
+  def delete_agent_packages_for_agent(agent_id, server \\ __MODULE__),
+    do: GenServer.call(server, {:delete_agent_packages_for_agent, agent_id})
+
+  def list_agent_packages(agent_id, server \\ __MODULE__),
+    do: GenServer.call(server, {:list_agent_packages, agent_id})
+
+  def list_all_agent_packages(server \\ __MODULE__),
+    do: GenServer.call(server, :list_all_agent_packages)
 
   @impl OxRuntime.StoreBehaviour
   def append_event(agent_id, kind, payload, server \\ __MODULE__) do
@@ -388,8 +474,9 @@ defmodule OxRuntime.Store do
     :ok = Sqlite3.execute(conn, "PRAGMA foreign_keys = ON;")
     :ok = Sqlite3.execute(conn, "PRAGMA busy_timeout = 5000;")
     :ok = Sqlite3.execute(conn, @schema)
-    # Safe idempotent migration for pre-channel SQLite databases
+    # Safe idempotent migrations for pre-channel / pre-packages SQLite databases
     _ = Sqlite3.execute(conn, "ALTER TABLE pending_approvals ADD COLUMN channel_id TEXT;")
+    _ = Sqlite3.execute(conn, "ALTER TABLE pending_approvals ADD COLUMN meta_json TEXT;")
 
     {:ok, %{conn: conn, db_path: db_path}}
   end
@@ -1070,8 +1157,8 @@ defmodule OxRuntime.Store do
       {:reply, {:error, :approval_already_exists}, state}
     else
       sql = """
-      INSERT INTO pending_approvals (agent_id, effect_id, kind, input_json, channel_id, created_at_ms)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+      INSERT INTO pending_approvals (agent_id, effect_id, kind, input_json, channel_id, meta_json, created_at_ms)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
       """
 
       channel_id =
@@ -1080,6 +1167,19 @@ defmodule OxRuntime.Store do
           _ -> nil
         end
 
+      meta =
+        Map.take(effect, [
+          "package",
+          "package_kind",
+          "package_version",
+          "package_sha256",
+          "runtime",
+          "http_method",
+          "http_url"
+        ])
+
+      meta_json = if map_size(meta) > 0, do: Jason.encode!(meta), else: nil
+
       res =
         exec_params(conn, sql, [
           agent_id,
@@ -1087,6 +1187,7 @@ defmodule OxRuntime.Store do
           Map.get(effect, "kind", ""),
           Jason.encode!(Map.get(effect, "input", %{})),
           channel_id,
+          meta_json,
           now
         ])
 
@@ -1112,7 +1213,7 @@ defmodule OxRuntime.Store do
 
   def handle_call({:list_approvals, agent_id}, _from, %{conn: conn} = state) do
     sql = """
-    SELECT effect_id, kind, input_json, channel_id
+    SELECT effect_id, kind, input_json, channel_id, meta_json
     FROM pending_approvals
     WHERE agent_id = ?1
     ORDER BY created_at_ms ASC
@@ -1121,16 +1222,19 @@ defmodule OxRuntime.Store do
     approvals =
       conn
       |> query_all(sql, [agent_id])
-      |> Enum.map(fn [effect_id, kind, input_json, channel_id] ->
+      |> Enum.map(fn [effect_id, kind, input_json, channel_id, meta_json] ->
         base = %{
           "effect_id" => effect_id,
           "kind" => kind,
           "input" => Jason.decode!(input_json)
         }
 
-        if is_binary(channel_id) and channel_id != "",
-          do: Map.put(base, "channel_id", channel_id),
-          else: base
+        base =
+          if is_binary(channel_id) and channel_id != "",
+            do: Map.put(base, "channel_id", channel_id),
+            else: base
+
+        merge_approval_meta(base, meta_json)
       end)
 
     {:reply, approvals, state}
@@ -1947,7 +2051,7 @@ defmodule OxRuntime.Store do
       conn
       |> query_all(
         """
-        SELECT p.agent_id, COALESCE(a.name, p.agent_id), p.effect_id, p.kind, p.input_json, p.created_at_ms
+        SELECT p.agent_id, COALESCE(a.name, p.agent_id), p.effect_id, p.kind, p.input_json, p.meta_json, p.created_at_ms
         FROM pending_approvals p
         LEFT JOIN agents a ON a.agent_id = p.agent_id
         ORDER BY p.created_at_ms ASC
@@ -1955,7 +2059,7 @@ defmodule OxRuntime.Store do
         """,
         []
       )
-      |> Enum.map(fn [aid, aname, eid, kind, ijson, created] ->
+      |> Enum.map(fn [aid, aname, eid, kind, ijson, mjson, created] ->
         input =
           case Jason.decode(ijson) do
             {:ok, decoded} -> decoded
@@ -1970,6 +2074,7 @@ defmodule OxRuntime.Store do
           "input" => input,
           "created_at_ms" => created
         }
+        |> merge_approval_meta(mjson)
       end)
 
     # 9. Recent capability denials (security audit tail)
@@ -2003,6 +2108,71 @@ defmodule OxRuntime.Store do
         }
       end)
 
+    # 10. Out-of-band package & skill version telemetry
+    packages_by_version =
+      conn
+      |> query_all(
+        """
+        SELECT
+          json_extract(payload_json, '$.package') AS pkg_name,
+          COALESCE(NULLIF(json_extract(payload_json, '$.package_version'), ''), 'unknown') AS pkg_ver,
+          COALESCE(NULLIF(json_extract(payload_json, '$.package_kind'), ''), 'tool') AS pkg_kind,
+          COUNT(*) AS total,
+          COALESCE(SUM(CASE
+            WHEN kind = 'effect.completed'
+             AND COALESCE(json_extract(payload_json, '$.status'), 'ok') IN ('ok', 'completed')
+            THEN 1 ELSE 0 END), 0) AS ok_cnt,
+          COALESCE(SUM(CASE
+            WHEN kind = 'effect.completed'
+             AND COALESCE(json_extract(payload_json, '$.status'), 'ok') NOT IN ('ok', 'completed', 'denied')
+            THEN 1 ELSE 0 END), 0) AS err_cnt,
+          COALESCE(SUM(CASE
+            WHEN kind = 'capability.denied'
+              OR (kind = 'effect.completed' AND json_extract(payload_json, '$.status') = 'denied')
+            THEN 1 ELSE 0 END), 0) AS denied_cnt,
+          AVG(CASE
+            WHEN json_extract(payload_json, '$.duration_ms') IS NOT NULL
+            THEN CAST(json_extract(payload_json, '$.duration_ms') AS REAL)
+            ELSE NULL
+          END) AS avg_ms
+        FROM events
+        WHERE kind IN ('effect.completed', 'capability.denied')
+          AND json_extract(payload_json, '$.package') IS NOT NULL
+          AND json_extract(payload_json, '$.package_version') IS NOT NULL
+          AND json_extract(payload_json, '$.package_version') != ''
+        GROUP BY pkg_kind, pkg_name, pkg_ver
+        ORDER BY total DESC
+        LIMIT 100
+        """,
+        []
+      )
+      |> Enum.map(fn [pname, pver, pkind, total, ok_cnt, err_cnt, denied_cnt, avg_ms] ->
+        %{
+          "kind" => pkind,
+          "name" => pname,
+          "version" => pver,
+          "total" => total,
+          "ok" => ok_cnt,
+          "errors" => err_cnt,
+          "denied" => denied_cnt,
+          "avg_duration_ms" => if(is_number(avg_ms), do: Float.round(avg_ms * 1.0, 1), else: nil)
+        }
+      end)
+
+    pkg_versions_total = single_count(conn, "SELECT COUNT(*) FROM package_versions")
+
+    pkg_skills_count =
+      single_count(conn, "SELECT COUNT(DISTINCT name) FROM package_versions WHERE kind = 'skill'")
+
+    pkg_tools_count =
+      single_count(conn, "SELECT COUNT(DISTINCT name) FROM package_versions WHERE kind = 'tool'")
+
+    pkg_attached_count =
+      single_count(
+        conn,
+        "SELECT COUNT(*) FROM agent_packages ap JOIN agents a ON a.agent_id = ap.agent_id WHERE a.status != 'terminated'"
+      )
+
     reply = %{
       "agents_by_status" => agents_by_status,
       "channels" => channels_summary,
@@ -2020,11 +2190,420 @@ defmodule OxRuntime.Store do
         "recent_calls" => recent_calls
       },
       "effects_by_kind" => effects_by_kind,
+      "packages" => %{
+        "skills" => pkg_skills_count,
+        "tools" => pkg_tools_count,
+        "versions" => pkg_versions_total,
+        "attachments" => pkg_attached_count,
+        "by_version" => packages_by_version
+      },
       "pending_approvals" => pending_approvals,
       "recent_denials" => recent_denials
     }
 
     {:reply, reply, state}
+  end
+
+  # -- Packages & Skills handle_call --
+
+  def handle_call({:publish_package_version, pkg, aliases}, _from, %{conn: conn} = state) do
+    now = System.system_time(:millisecond)
+    created = Map.get(pkg, :created_at_ms, now)
+    manifest_json = Jason.encode!(pkg.manifest)
+    payload_json = Jason.encode!(pkg.payload)
+
+    :ok = Sqlite3.execute(conn, "BEGIN IMMEDIATE;")
+
+    reply =
+      try do
+        case query_all_checked(
+               conn,
+               """
+               SELECT kind, name, version, sha256, runtime, description, manifest_json, payload_json, published_by, created_at_ms
+               FROM package_versions
+               WHERE kind = ?1 AND name = ?2 AND version = ?3
+               LIMIT 1
+               """,
+               [pkg.kind, pkg.name, pkg.version]
+             ) do
+          {:ok, [existing_row]} ->
+            existing = row_to_package_version(existing_row)
+
+            if existing.sha256 == pkg.sha256 do
+              with :ok <-
+                     upsert_aliases_tx(
+                       conn,
+                       pkg.kind,
+                       pkg.name,
+                       pkg.version,
+                       aliases,
+                       pkg.published_by,
+                       now
+                     ) do
+                :ok = Sqlite3.execute(conn, "COMMIT;")
+                {:ok, :unchanged, existing}
+              else
+                err ->
+                  _ = Sqlite3.execute(conn, "ROLLBACK;")
+                  err
+              end
+            else
+              _ = Sqlite3.execute(conn, "ROLLBACK;")
+              {:error, :version_already_exists}
+            end
+
+          {:ok, []} ->
+            sql = """
+            INSERT INTO package_versions
+              (kind, name, version, sha256, runtime, description, manifest_json, payload_json, published_by, created_at_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            """
+
+            with :ok <-
+                   exec_params(conn, sql, [
+                     pkg.kind,
+                     pkg.name,
+                     pkg.version,
+                     pkg.sha256,
+                     pkg.runtime,
+                     pkg.description || "",
+                     manifest_json,
+                     payload_json,
+                     pkg.published_by,
+                     created
+                   ]),
+                 :ok <-
+                   upsert_aliases_tx(
+                     conn,
+                     pkg.kind,
+                     pkg.name,
+                     pkg.version,
+                     aliases,
+                     pkg.published_by,
+                     now
+                   ) do
+              :ok = Sqlite3.execute(conn, "COMMIT;")
+
+              {:ok, :created,
+               %{
+                 kind: pkg.kind,
+                 name: pkg.name,
+                 version: pkg.version,
+                 sha256: pkg.sha256,
+                 runtime: pkg.runtime,
+                 description: pkg.description || "",
+                 manifest: pkg.manifest,
+                 payload: pkg.payload,
+                 published_by: pkg.published_by,
+                 created_at_ms: created
+               }}
+            else
+              err ->
+                _ = Sqlite3.execute(conn, "ROLLBACK;")
+                err
+            end
+
+          {:error, reason} ->
+            _ = Sqlite3.execute(conn, "ROLLBACK;")
+            {:error, reason}
+        end
+      rescue
+        e ->
+          _ = Sqlite3.execute(conn, "ROLLBACK;")
+          {:error, e}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:get_package_version, kind, name, version}, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT kind, name, version, sha256, runtime, description, manifest_json, payload_json, published_by, created_at_ms
+    FROM package_versions
+    WHERE kind = ?1 AND name = ?2 AND version = ?3
+    LIMIT 1
+    """
+
+    reply =
+      case query_all(conn, sql, [kind, name, version]) do
+        [row] -> {:ok, row_to_package_version(row)}
+        [] -> {:error, :not_found}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:list_package_versions, opts}, _from, %{conn: conn} = state) do
+    kind = Keyword.get(opts, :kind)
+    name = Keyword.get(opts, :name)
+
+    {clauses, params} =
+      []
+      |> then(fn acc -> if is_binary(kind), do: acc ++ [{"kind = ?", kind}], else: acc end)
+      |> then(fn acc -> if is_binary(name), do: acc ++ [{"name = ?", name}], else: acc end)
+      |> Enum.with_index(1)
+      |> Enum.reduce({[], []}, fn {{frag, val}, idx}, {c, p} ->
+        {c ++ [String.replace(frag, "?", "?#{idx}")], p ++ [val]}
+      end)
+
+    where = if clauses == [], do: "", else: "WHERE " <> Enum.join(clauses, " AND ")
+
+    sql = """
+    SELECT kind, name, version, sha256, runtime, description, manifest_json, payload_json, published_by, created_at_ms
+    FROM package_versions
+    #{where}
+    ORDER BY kind ASC, name ASC, created_at_ms DESC
+    LIMIT 1000
+    """
+
+    rows = conn |> query_all(sql, params) |> Enum.map(&row_to_package_version/1)
+    {:reply, rows, state}
+  end
+
+  def handle_call({:list_package_version_summaries, opts}, _from, %{conn: conn} = state) do
+    kind = Keyword.get(opts, :kind)
+    name = Keyword.get(opts, :name)
+
+    {clauses, params} =
+      []
+      |> then(fn acc -> if is_binary(kind), do: acc ++ [{"kind = ?", kind}], else: acc end)
+      |> then(fn acc -> if is_binary(name), do: acc ++ [{"name = ?", name}], else: acc end)
+      |> Enum.with_index(1)
+      |> Enum.reduce({[], []}, fn {{frag, val}, idx}, {c, p} ->
+        {c ++ [String.replace(frag, "?", "?#{idx}")], p ++ [val]}
+      end)
+
+    where = if clauses == [], do: "", else: "WHERE " <> Enum.join(clauses, " AND ")
+
+    sql = """
+    SELECT kind, name, version, sha256, runtime, description, manifest_json, published_by, created_at_ms
+    FROM package_versions
+    #{where}
+    ORDER BY kind ASC, name ASC, created_at_ms DESC
+    LIMIT 1000
+    """
+
+    rows = conn |> query_all(sql, params) |> Enum.map(&row_to_package_version_summary/1)
+    {:reply, rows, state}
+  end
+
+  def handle_call(
+        {:set_package_alias, kind, name, alias_name, version, updated_by},
+        _from,
+        %{conn: conn} = state
+      ) do
+    now = System.system_time(:millisecond)
+
+    exists =
+      query_all(
+        conn,
+        "SELECT 1 FROM package_versions WHERE kind = ?1 AND name = ?2 AND version = ?3 LIMIT 1",
+        [kind, name, version]
+      ) != []
+
+    reply =
+      if exists do
+        upsert_aliases_tx(conn, kind, name, version, [alias_name], updated_by, now)
+      else
+        {:error, :version_not_found}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:delete_package_alias, kind, name, alias_name}, _from, %{conn: conn} = state) do
+    exists =
+      query_all(
+        conn,
+        "SELECT 1 FROM package_aliases WHERE kind = ?1 AND name = ?2 AND alias = ?3 LIMIT 1",
+        [kind, name, alias_name]
+      ) != []
+
+    res =
+      if exists do
+        exec_params(
+          conn,
+          "DELETE FROM package_aliases WHERE kind = ?1 AND name = ?2 AND alias = ?3",
+          [kind, name, alias_name]
+        )
+      else
+        {:error, :not_found}
+      end
+
+    {:reply, res, state}
+  end
+
+  def handle_call(
+        {:count_active_pins_for_alias, kind, name, alias_name},
+        _from,
+        %{conn: conn} = state
+      ) do
+    sql = """
+    SELECT COUNT(*)
+    FROM agent_packages ap
+    JOIN agents a ON a.agent_id = ap.agent_id
+    WHERE a.status != 'terminated'
+      AND ap.kind = ?1
+      AND ap.name = ?2
+      AND LOWER(LTRIM(ap.version_ref, '@')) = LOWER(?3)
+    """
+
+    cnt =
+      case query_all(conn, sql, [kind, name, alias_name]) do
+        [[n]] when is_integer(n) -> n
+        _ -> 0
+      end
+
+    {:reply, cnt, state}
+  end
+
+  def handle_call({:list_package_aliases, opts}, _from, %{conn: conn} = state) do
+    kind = Keyword.get(opts, :kind)
+    name = Keyword.get(opts, :name)
+
+    {clauses, params} =
+      []
+      |> then(fn acc -> if is_binary(kind), do: acc ++ [{"kind = ?", kind}], else: acc end)
+      |> then(fn acc -> if is_binary(name), do: acc ++ [{"name = ?", name}], else: acc end)
+      |> Enum.with_index(1)
+      |> Enum.reduce({[], []}, fn {{frag, val}, idx}, {c, p} ->
+        {c ++ [String.replace(frag, "?", "?#{idx}")], p ++ [val]}
+      end)
+
+    where = if clauses == [], do: "", else: "WHERE " <> Enum.join(clauses, " AND ")
+
+    sql = """
+    SELECT kind, name, alias, version, updated_by, updated_at_ms
+    FROM package_aliases
+    #{where}
+    ORDER BY kind ASC, name ASC, alias ASC
+    """
+
+    rows =
+      conn
+      |> query_all(sql, params)
+      |> Enum.map(fn [k, n, al, ver, by, ts] ->
+        %{kind: k, name: n, alias: al, version: ver, updated_by: by, updated_at_ms: ts}
+      end)
+
+    {:reply, rows, state}
+  end
+
+  def handle_call({:resolve_package_ref, kind, name, version_ref}, _from, %{conn: conn} = state) do
+    clean_ref = version_ref |> String.trim() |> String.trim_leading("@")
+    alias_ref = String.downcase(clean_ref)
+
+    # 1. Try case-insensitive alias lookup first, then exact immutable version
+    {target_version, via_alias} =
+      case query_all(
+             conn,
+             "SELECT version FROM package_aliases WHERE kind = ?1 AND name = ?2 AND alias = ?3 LIMIT 1",
+             [kind, name, alias_ref]
+           ) do
+        [[ver]] -> {ver, alias_ref}
+        [] -> {clean_ref, nil}
+      end
+
+    reply =
+      case query_all(
+             conn,
+             """
+             SELECT kind, name, version, sha256, runtime, description, manifest_json, payload_json, published_by, created_at_ms
+             FROM package_versions
+             WHERE kind = ?1 AND name = ?2 AND version = ?3
+             LIMIT 1
+             """,
+             [kind, name, target_version]
+           ) do
+        [row] ->
+          pkg = row_to_package_version(row)
+          {:ok, %{package: pkg, resolved_version: pkg.version, via_alias: via_alias}}
+
+        [] ->
+          {:error, :not_found}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:put_agent_package, entry}, _from, %{conn: conn} = state) do
+    now = System.system_time(:millisecond)
+    req_ap = if Map.get(entry, :require_approval) in [true, 1], do: 1, else: 0
+
+    sql = """
+    INSERT INTO agent_packages (agent_id, kind, name, version_ref, require_approval, updated_by, updated_at_ms)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+    ON CONFLICT(agent_id, kind, name) DO UPDATE SET
+      version_ref = excluded.version_ref,
+      require_approval = excluded.require_approval,
+      updated_by = excluded.updated_by,
+      updated_at_ms = excluded.updated_at_ms
+    """
+
+    res =
+      exec_params(conn, sql, [
+        entry.agent_id,
+        entry.kind,
+        entry.name,
+        entry.version_ref,
+        req_ap,
+        Map.get(entry, :updated_by, "operator:api"),
+        now
+      ])
+
+    {:reply, res, state}
+  end
+
+  def handle_call({:delete_agent_package, agent_id, kind, name}, _from, %{conn: conn} = state) do
+    exists =
+      query_all(
+        conn,
+        "SELECT 1 FROM agent_packages WHERE agent_id = ?1 AND kind = ?2 AND name = ?3 LIMIT 1",
+        [agent_id, kind, name]
+      ) != []
+
+    res =
+      if exists do
+        exec_params(
+          conn,
+          "DELETE FROM agent_packages WHERE agent_id = ?1 AND kind = ?2 AND name = ?3",
+          [agent_id, kind, name]
+        )
+      else
+        {:error, :not_found}
+      end
+
+    {:reply, res, state}
+  end
+
+  def handle_call({:delete_agent_packages_for_agent, agent_id}, _from, %{conn: conn} = state) do
+    res = exec_params(conn, "DELETE FROM agent_packages WHERE agent_id = ?1", [agent_id])
+    {:reply, res, state}
+  end
+
+  def handle_call({:list_agent_packages, agent_id}, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT agent_id, kind, name, version_ref, require_approval, updated_by, updated_at_ms
+    FROM agent_packages
+    WHERE agent_id = ?1
+    ORDER BY kind ASC, name ASC
+    """
+
+    rows = conn |> query_all(sql, [agent_id]) |> Enum.map(&row_to_agent_package/1)
+    {:reply, rows, state}
+  end
+
+  def handle_call(:list_all_agent_packages, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT ap.agent_id, ap.kind, ap.name, ap.version_ref, ap.require_approval, ap.updated_by, ap.updated_at_ms
+    FROM agent_packages ap
+    JOIN agents a ON a.agent_id = ap.agent_id
+    WHERE a.status != 'terminated'
+    ORDER BY ap.agent_id ASC, ap.kind ASC, ap.name ASC
+    """
+
+    rows = conn |> query_all(sql, []) |> Enum.map(&row_to_agent_package/1)
+    {:reply, rows, state}
   end
 
   # -- Helpers --
@@ -2277,5 +2856,105 @@ defmodule OxRuntime.Store do
       {:ok, %{size: size}} when is_integer(size) -> size
       _ -> 0
     end
+  end
+
+  defp upsert_aliases_tx(_conn, _kind, _name, _version, [], _by, _now), do: :ok
+
+  defp upsert_aliases_tx(conn, kind, name, version, aliases, updated_by, now)
+       when is_list(aliases) do
+    sql = """
+    INSERT INTO package_aliases (kind, name, alias, version, updated_by, updated_at_ms)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+    ON CONFLICT(kind, name, alias) DO UPDATE SET
+      version = excluded.version,
+      updated_by = excluded.updated_by,
+      updated_at_ms = excluded.updated_at_ms
+    """
+
+    Enum.reduce_while(aliases, :ok, fn alias_name, :ok ->
+      case exec_params(conn, sql, [kind, name, alias_name, version, updated_by, now]) do
+        :ok -> {:cont, :ok}
+        err -> {:halt, err}
+      end
+    end)
+  end
+
+  defp row_to_package_version([
+         kind,
+         name,
+         version,
+         sha256,
+         runtime,
+         description,
+         manifest_json,
+         payload_json,
+         published_by,
+         created_at_ms
+       ]) do
+    %{
+      kind: kind,
+      name: name,
+      version: version,
+      sha256: sha256,
+      runtime: runtime,
+      description: description,
+      manifest: Jason.decode!(manifest_json),
+      payload: Jason.decode!(payload_json),
+      published_by: published_by,
+      created_at_ms: created_at_ms
+    }
+  end
+
+  defp row_to_package_version_summary([
+         kind,
+         name,
+         version,
+         sha256,
+         runtime,
+         description,
+         manifest_json,
+         published_by,
+         created_at_ms
+       ]) do
+    %{
+      kind: kind,
+      name: name,
+      version: version,
+      sha256: sha256,
+      runtime: runtime,
+      description: description,
+      manifest: Jason.decode!(manifest_json),
+      published_by: published_by,
+      created_at_ms: created_at_ms
+    }
+  end
+
+  defp merge_approval_meta(base, meta_json) when is_binary(meta_json) and meta_json != "" do
+    case Jason.decode(meta_json) do
+      {:ok, meta} when is_map(meta) -> Map.merge(meta, base)
+      _ -> base
+    end
+  end
+
+  defp merge_approval_meta(base, _), do: base
+
+  defp row_to_agent_package([
+         agent_id,
+         kind,
+         name,
+         version_ref,
+         req_ap,
+         updated_by,
+         updated_at_ms
+       ]) do
+    %{
+      agent_id: agent_id,
+      kind: kind,
+      name: name,
+      version_ref: version_ref,
+      require_approval: req_ap == 1,
+      updated_by: updated_by,
+      updated_at_ms: updated_at_ms
+    }
   end
 end

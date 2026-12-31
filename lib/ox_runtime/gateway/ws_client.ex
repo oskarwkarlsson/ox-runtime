@@ -7,7 +7,7 @@ defmodule OxRuntime.Gateway.WsClient do
 
   @ws_guid "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
   @max_upgrade_bytes 65_536
-  @max_frame_bytes 16 * 1024 * 1024
+  @max_frame_bytes 22 * 1024 * 1024
   @max_control_payload 125
 
   defstruct [:mod, :sock, :state_pid]

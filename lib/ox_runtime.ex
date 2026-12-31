@@ -4,7 +4,56 @@ defmodule OxRuntime do
   long-lived, sandboxed, machine-agnostic LLM agents.
   """
 
-  alias OxRuntime.{AgentServer, ArtifactCache, Channels, EventBus, ID, Presets, Store, TimerWheel}
+  alias OxRuntime.{
+    AgentServer,
+    ArtifactCache,
+    Channels,
+    EventBus,
+    ID,
+    Packages,
+    Presets,
+    Store,
+    TimerWheel
+  }
+
+  # -- Packages & Skills Facade --
+
+  @spec publish_package(map(), String.t()) ::
+          {:ok, :created | :unchanged, map()} | {:error, term()}
+  def publish_package(params, principal \\ "operator:local") do
+    Packages.publish(params, principal)
+  end
+
+  @spec list_packages(keyword()) :: [map()]
+  def list_packages(opts \\ []), do: Packages.list(opts)
+
+  @spec get_package(String.t(), String.t()) :: {:ok, map()} | {:error, :not_found}
+  def get_package(kind, name), do: Packages.get(kind, name)
+
+  @spec promote_package_alias(String.t(), String.t(), String.t(), String.t(), String.t()) ::
+          {:ok, map()} | {:error, term()}
+  def promote_package_alias(kind, name, alias_name, version, principal \\ "operator:local") do
+    Packages.promote_alias(kind, name, alias_name, version, principal)
+  end
+
+  @spec delete_package_alias(String.t(), String.t(), String.t(), keyword()) ::
+          :ok | {:error, term()}
+  def delete_package_alias(kind, name, alias_name, opts \\ []) do
+    Packages.delete_alias(kind, name, alias_name, opts)
+  end
+
+  @spec list_agent_packages(String.t()) :: [map()]
+  def list_agent_packages(agent_id), do: Packages.list_for_agent(agent_id)
+
+  @spec attach_package(String.t(), map(), String.t()) :: {:ok, map()} | {:error, term()}
+  def attach_package(agent_ref, params, principal \\ "operator:local") do
+    Packages.attach_to_agent(agent_ref, params, principal)
+  end
+
+  @spec detach_package(String.t(), String.t(), String.t(), String.t()) :: :ok | {:error, term()}
+  def detach_package(agent_ref, kind, name, principal \\ "operator:local") do
+    Packages.detach_from_agent(agent_ref, kind, name, principal)
+  end
 
   # -- Channel Facade --
 
@@ -127,6 +176,7 @@ defmodule OxRuntime do
             now = System.system_time(:millisecond)
             _ = TimerWheel.cancel_all(agent_id)
             _ = Store.delete_approvals_for_agent(agent_id)
+            _ = Store.delete_agent_packages_for_agent(agent_id)
             :ok = Store.update_agent_status(agent_id, "terminated", now)
             {:ok, event} = Store.append_event(agent_id, "lifecycle.terminated", %{})
             EventBus.publish(agent_id, event)

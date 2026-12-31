@@ -360,6 +360,10 @@ defmodule OxRuntime.Gateway.WebUI do
             <button id="nav-overview" class="nav-item active">
               <span class="nav-left"><span>⌂</span><span class="nav-name">Overview</span></span>
             </button>
+            <button id="nav-packages" class="nav-item" style="display:none">
+              <span class="nav-left"><span>◈</span><span class="nav-name">Packages &amp; Skills</span></span>
+              <span id="nav-pkg-badge" class="badge" style="display:none">0</span>
+            </button>
             <button id="nav-admin" class="nav-item" style="display:none">
               <span class="nav-left"><span>▤</span><span class="nav-name">Admin &amp; Metrics</span></span>
               <span id="nav-admin-badge" class="badge warn" style="display:none">0</span>
@@ -391,6 +395,7 @@ defmodule OxRuntime.Gateway.WebUI do
         <main>
           <div class="mobile-nav">
             <button id="mnav-overview" class="sm">Overview</button>
+            <button id="mnav-packages" class="sm" style="display:none">Packages</button>
             <button id="mnav-admin" class="sm" style="display:none">Admin</button>
             <button id="mnav-logout" class="sm ghost" style="margin-left:auto">Sign out</button>
           </div>
@@ -506,6 +511,14 @@ defmodule OxRuntime.Gateway.WebUI do
 
               <div class="panel-box">
                 <div class="section-block-head" style="margin:0">
+                  <div class="section-block-title">Plugin &amp; Skill Version Telemetry</div>
+                  <span class="badge" id="adm-pkgs-meta">0 packages</span>
+                </div>
+                <div class="table-wrap" id="adm-packages-table"></div>
+              </div>
+
+              <div class="panel-box">
+                <div class="section-block-head" style="margin:0">
                   <div class="section-block-title">Agents Usage &amp; Lifecycle Controls</div>
                   <span class="badge" id="adm-agents-total">0</span>
                 </div>
@@ -521,7 +534,171 @@ defmodule OxRuntime.Gateway.WebUI do
               </div>
             </div>
           </section>
+
+          <!-- VIEW 4: PACKAGES & SKILLS REGISTRY (OPERATOR ONLY) -->
+          <section id="view-packages" class="view-pane">
+            <div class="top-bar">
+              <div>
+                <div class="top-bar-title">Packages &amp; Skills Registry</div>
+                <div class="top-bar-sub">Publish immutable skills &amp; tools out-of-band, promote/roll back aliases (stable, canary), and hot-attach versions per bot.</div>
+              </div>
+              <div class="top-bar-actions">
+                <input id="pkg-filter" type="search" placeholder="Filter skills or tools…" style="width:190px;padding:6px 10px" />
+                <button id="pkg-btn-attach">+ Attach to Bot</button>
+                <button id="pkg-btn-publish" class="primary">+ Publish Package</button>
+                <button id="pkg-btn-refresh">↻ Refresh</button>
+              </div>
+            </div>
+            <div class="scroll-body">
+              <div id="pkg-status-msg" class="err-msg" style="min-height:0;margin:0"></div>
+              <div id="pkg-kpis" class="kpi-grid"></div>
+
+              <div>
+                <div class="section-block-head">
+                  <div class="section-block-title">Published Skills &amp; Tools <span id="pkg-grid-count" class="badge">0</span></div>
+                </div>
+                <div id="pkg-grid" class="card-grid"></div>
+              </div>
+
+              <div class="panel-box">
+                <div class="section-block-head" style="margin:0">
+                  <div class="section-block-title">Per-Bot Package Pins</div>
+                  <span class="badge" id="pkg-pins-count">0</span>
+                </div>
+                <div class="table-wrap" id="pkg-pins-table"></div>
+              </div>
+            </div>
+          </section>
         </main>
+      </div>
+
+      <!-- Publish Package Modal -->
+      <div id="modal-publish-pkg" class="modal-backdrop">
+        <div class="modal" style="max-width:560px;max-height:90vh;overflow-y:auto">
+          <h3>Publish Immutable Skill or Tool</h3>
+          <form id="form-publish-pkg">
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+              <div class="field">
+                <label for="pub-kind">Kind</label>
+                <select id="pub-kind">
+                  <option value="skill">skill (SKILL.md instructions)</option>
+                  <option value="tool">tool (executable plugin)</option>
+                </select>
+              </div>
+              <div class="field" id="pub-runtime-field" style="display:none">
+                <label for="pub-runtime">Tool Runtime</label>
+                <select id="pub-runtime">
+                  <option value="js">js (ES2023 WASM sandbox)</option>
+                  <option value="cpp">cpp (C++23 via ftlc.wasm)</option>
+                  <option value="c">c (C23 via ftlc.wasm)</option>
+                  <option value="http">http (allowlisted REST API)</option>
+                  <option value="wasm">wasm (base64 ox-tool-v0 .wasm)</option>
+                </select>
+              </div>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px">
+              <div class="field">
+                <label for="pub-name">Name</label>
+                <input id="pub-name" placeholder="fx_convert" required />
+              </div>
+              <div class="field">
+                <label for="pub-version">SemVer</label>
+                <input id="pub-version" placeholder="1.0.0" value="1.0.0" required />
+              </div>
+              <div class="field">
+                <label for="pub-aliases">Aliases (csv)</label>
+                <input id="pub-aliases" placeholder="stable, canary" value="stable" />
+              </div>
+            </div>
+            <div class="field">
+              <label for="pub-desc">Description</label>
+              <input id="pub-desc" placeholder="Short description shown to LLMs &amp; operators" />
+            </div>
+
+            <!-- Skill payload -->
+            <div id="pub-skill-fields">
+              <div class="field">
+                <label for="pub-instructions">SKILL.md Instructions</label>
+                <textarea id="pub-instructions" rows="6" placeholder="# Skill Instructions&#10;Write clear procedural steps..."></textarea>
+              </div>
+            </div>
+
+            <!-- Tool payload -->
+            <div id="pub-tool-fields" style="display:none">
+              <div class="field">
+                <label for="pub-schema">Parameters JSON Schema</label>
+                <textarea id="pub-schema" rows="4" class="mono">{"type":"object","properties":{"value":{"type":"number"}},"required":["value"]}</textarea>
+              </div>
+              <div class="field" id="pub-code-field">
+                <label for="pub-code">Source Code</label>
+                <textarea id="pub-code" rows="6" class="mono" placeholder="return { doubled: input.value * 2 };"></textarea>
+              </div>
+              <div class="field" id="pub-wasm-field" style="display:none">
+                <label for="pub-wasm-b64">Compiled .wasm (Base64, ox-tool-v0 ABI)</label>
+                <textarea id="pub-wasm-b64" rows="4" class="mono" placeholder="AGFzbQE..."></textarea>
+              </div>
+              <div id="pub-http-fields" style="display:none">
+                <div style="display:grid;grid-template-columns:110px 1fr;gap:10px">
+                  <div class="field">
+                    <label for="pub-http-method">Method</label>
+                    <select id="pub-http-method">
+                      <option value="GET">GET</option>
+                      <option value="POST">POST</option>
+                      <option value="PUT">PUT</option>
+                      <option value="DELETE">DELETE</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="pub-http-url">URL Template (static host, {{arg}} in path/query)</label>
+                    <input id="pub-http-url" placeholder="https://api.example.com/v1/items/{{id}}" />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="pub-http-auth-env">Optional Host Secret Env (OX_TOOL_SECRET_*)</label>
+                  <input id="pub-http-auth-env" placeholder="OX_TOOL_SECRET_MY_API_KEY" />
+                </div>
+              </div>
+            </div>
+
+            <div id="pub-error" class="err-msg"></div>
+            <div class="modal-actions">
+              <button type="button" data-close="modal-publish-pkg">Cancel</button>
+              <button type="submit" class="primary">Publish Version</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <!-- Attach / Upgrade Package on Bot Modal -->
+      <div id="modal-attach-pkg" class="modal-backdrop">
+        <div class="modal">
+          <h3>Attach or Upgrade Plugin on Bot</h3>
+          <form id="form-attach-pkg">
+            <div class="field">
+              <label for="att-agent">Bot</label>
+              <select id="att-agent" required></select>
+            </div>
+            <div class="field">
+              <label for="att-pkg">Package</label>
+              <select id="att-pkg" required></select>
+            </div>
+            <div class="field">
+              <label for="att-version">Version or Alias (e.g. stable, canary, or 1.0.0)</label>
+              <select id="att-version" required></select>
+            </div>
+            <div class="field" id="att-approval-field">
+              <label class="check-pill" style="cursor:pointer;width:fit-content">
+                <input id="att-approval" type="checkbox" />
+                <span>Require operator approval before invoking tool</span>
+              </label>
+            </div>
+            <div id="att-error" class="err-msg"></div>
+            <div class="modal-actions">
+              <button type="button" data-close="modal-attach-pkg">Cancel</button>
+              <button id="att-submit-btn" type="submit" class="primary">Save Pin</button>
+            </div>
+          </form>
+        </div>
       </div>
 
       <!-- New Channel Modal -->
@@ -661,9 +838,10 @@ defmodule OxRuntime.Gateway.WebUI do
           ws: null,
           reqSeq: 1,
           waiters: new Map(),
-          view: "overview", // "overview" | "chat" | "admin"
+          view: "overview", // "overview" | "chat" | "admin" | "packages"
           dashboard: null,
           adminMetrics: null,
+          packages: [],
           adminTimer: null,
           channels: [],
           agents: [],
@@ -830,16 +1008,19 @@ defmodule OxRuntime.Gateway.WebUI do
         }
 
         function setView(viewName) {
-          if (viewName === "admin" && !state.isOperator) return;
+          if ((viewName === "admin" || viewName === "packages") && !state.isOperator) return;
           state.view = viewName;
           $("view-overview").classList.toggle("active", viewName === "overview");
           $("view-chat").classList.toggle("active", viewName === "chat");
           $("view-admin").classList.toggle("active", viewName === "admin");
+          $("view-packages").classList.toggle("active", viewName === "packages");
           $("nav-overview").classList.toggle("active", viewName === "overview");
+          $("nav-packages").classList.toggle("active", viewName === "packages");
           $("nav-admin").classList.toggle("active", viewName === "admin");
           renderSidebar();
           manageAdminPolling();
           if (viewName === "overview") refreshDashboard();
+          if (viewName === "packages") refreshPackages();
           if (viewName === "admin") refreshAdminMetrics();
         }
 
@@ -1134,6 +1315,28 @@ defmodule OxRuntime.Gateway.WebUI do
           }
           chSec.append(chLbl, chPills);
           card.appendChild(chSec);
+
+          // Attached skills & tools pills
+          if (ag.packages && ag.packages.length > 0) {
+            const pkSec = document.createElement("div");
+            pkSec.style.cssText = "display:flex;flex-direction:column;gap:5px";
+            const pkLbl = document.createElement("div");
+            pkLbl.style.cssText = "font-size:11px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:0.04em";
+            pkLbl.textContent = "Skills & Tools (" + ag.packages.length + ")";
+            const pkPills = document.createElement("div");
+            pkPills.className = "pill-row";
+            for (const pk of ag.packages) {
+              const b = document.createElement("span");
+              b.className = "badge " + (pk.kind === "skill" ? "ok" : "accent");
+              const verLabel = pk.resolved_version && pk.resolved_version !== pk.version_ref
+                ? pk.version_ref + "→" + pk.resolved_version
+                : (pk.resolved_version || pk.version_ref);
+              b.textContent = pk.kind + ":" + pk.name + "@" + verLabel;
+              pkPills.appendChild(b);
+            }
+            pkSec.append(pkLbl, pkPills);
+            card.appendChild(pkSec);
+          }
 
           const foot = document.createElement("div");
           foot.className = "card-footer";
@@ -1442,6 +1645,26 @@ defmodule OxRuntime.Gateway.WebUI do
             "No tool executions recorded yet."
           );
 
+          // Plugin & Skill Version Telemetry Table
+          const pkgMeta = m.packages || {};
+          $("adm-pkgs-meta").textContent =
+            (pkgMeta.skills || 0) + " skills · " + (pkgMeta.tools || 0) + " tools · " + (pkgMeta.versions || 0) + " versions";
+          renderSimpleTable(
+            $("adm-packages-table"),
+            ["Kind", "Package", "Version", "Calls", "OK", "Errors", "Denied", "Avg ms"],
+            (pkgMeta.by_version || []).map((r) => [
+              r.kind,
+              { text: r.name, cls: "mono" },
+              { text: r.version === "unknown" ? "—" : ("v" + r.version), cls: "mono" },
+              { text: fmtNum(r.total), cls: "num" },
+              { text: fmtNum(r.ok), cls: "num" },
+              { text: fmtNum(r.errors), cls: "num" },
+              { text: fmtNum(r.denied), cls: "num" },
+              { text: r.avg_duration_ms !== null && r.avg_duration_ms !== undefined ? r.avg_duration_ms + "ms" : "—", cls: "num" }
+            ]),
+            "No plugin skill/tool calls recorded yet."
+          );
+
           // Per-Agent Usage & Lifecycle Table
           const agentRows = (m.llm_usage && m.llm_usage.by_agent) || [];
           $("adm-agents-total").textContent =
@@ -1629,6 +1852,366 @@ defmodule OxRuntime.Gateway.WebUI do
           btn.disabled = true;
           await api("POST", "/v0/agents/" + encodeURIComponent(agentId) + "/" + action, {});
           await Promise.all([refreshAdminMetrics(), refreshDashboard()]);
+        }
+
+        // -- PACKAGES & SKILLS VIEW --
+
+        async function refreshPackages() {
+          if (!state.isOperator) return;
+          $("pkg-status-msg").textContent = "";
+          const [pkgRes] = await Promise.all([api("GET", "/v0/packages"), refreshDashboard()]);
+          if (!pkgRes.data.ok) {
+            $("pkg-status-msg").textContent = "Failed to load packages: " + (pkgRes.data.error || "request_failed");
+            return;
+          }
+          state.packages = pkgRes.data.packages || [];
+          const badge = $("nav-pkg-badge");
+          badge.textContent = String(state.packages.length);
+          badge.style.display = state.packages.length > 0 ? "inline-block" : "none";
+          renderPackagesView();
+        }
+
+        function renderPackagesView() {
+          $("pkg-btn-attach").disabled = state.agents.length === 0 || state.packages.length === 0;
+          const q = ($("pkg-filter").value || "").trim().toLowerCase();
+          const pkgs = state.packages.filter((p) => {
+            if (!q) return true;
+            return (p.name || "").toLowerCase().includes(q) ||
+              (p.description || "").toLowerCase().includes(q) ||
+              (p.kind || "").toLowerCase().includes(q) ||
+              (p.runtime || "").toLowerCase().includes(q);
+          });
+
+          const skillsCnt = state.packages.filter((p) => p.kind === "skill").length;
+          const toolsCnt = state.packages.filter((p) => p.kind === "tool").length;
+          const verCnt = state.packages.reduce((s, p) => s + ((p.versions || []).length), 0);
+          const pinRows = [];
+          for (const ag of state.agents) {
+            for (const pk of (ag.packages || [])) {
+              pinRows.push({ agent: ag, pkg: pk });
+            }
+          }
+
+          const kpis = $("pkg-kpis");
+          kpis.textContent = "";
+          kpis.appendChild(makeKpiCard("Skills", fmtNum(skillsCnt), "Progressive-disclosure SKILL.md"));
+          kpis.appendChild(makeKpiCard("Tools", fmtNum(toolsCnt), "JS / C / C++23 / WASM / HTTP"));
+          kpis.appendChild(makeKpiCard("Immutable Versions", fmtNum(verCnt), "Content-addressed by SHA-256"));
+          kpis.appendChild(makeKpiCard("Bot Attachments", fmtNum(pinRows.length), "Hot-reloaded with zero restarts"));
+
+          const grid = $("pkg-grid");
+          grid.textContent = "";
+          $("pkg-grid-count").textContent = String(pkgs.length);
+
+          if (pkgs.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "entity-card";
+            empty.style.color = "var(--muted)";
+            empty.textContent = q
+              ? "No skills or tools match your filter."
+              : "No packages published yet. Click + Publish Package (or POST /v0/packages from CI) to add your first skill or tool.";
+            grid.appendChild(empty);
+          } else {
+            for (const pkg of pkgs) {
+              grid.appendChild(buildPackageCard(pkg));
+            }
+          }
+
+          // Per-bot pins table
+          $("pkg-pins-count").textContent = String(pinRows.length);
+          const pinsWrap = $("pkg-pins-table");
+          pinsWrap.textContent = "";
+          if (pinRows.length === 0) {
+            const p = document.createElement("div");
+            p.style.cssText = "color:var(--muted);font-size:12px;padding:6px 0";
+            p.textContent = "No bots have out-of-band skills or tools attached yet.";
+            pinsWrap.appendChild(p);
+          } else {
+            const table = document.createElement("table");
+            const thead = document.createElement("thead");
+            const hr = document.createElement("tr");
+            for (const h of ["Bot", "Kind", "Package", "Pin", "Resolved", "Approval", "Actions"]) {
+              const th = document.createElement("th");
+              th.textContent = h;
+              hr.appendChild(th);
+            }
+            thead.appendChild(hr);
+            const tbody = document.createElement("tbody");
+            for (const { agent, pkg } of pinRows) {
+              const tr = document.createElement("tr");
+              const tdBot = document.createElement("td");
+              tdBot.textContent = "@" + (agent.name || agent.agent_id);
+              const tdKind = document.createElement("td");
+              const kb = document.createElement("span");
+              kb.className = "badge " + (pkg.kind === "skill" ? "ok" : "accent");
+              kb.textContent = pkg.kind;
+              tdKind.appendChild(kb);
+              const tdName = document.createElement("td");
+              tdName.className = "mono";
+              tdName.textContent = pkg.name;
+              const tdPin = document.createElement("td");
+              tdPin.className = "mono";
+              tdPin.textContent = pkg.version_ref;
+              const tdRes = document.createElement("td");
+              tdRes.className = "mono";
+              tdRes.textContent = pkg.resolved_version ? "v" + pkg.resolved_version : "unresolved";
+              const tdAp = document.createElement("td");
+              tdAp.textContent = pkg.kind === "skill" ? "—" : (pkg.require_approval ? "⚑ required" : "auto");
+              const tdAct = document.createElement("td");
+              const actWrap = document.createElement("div");
+              actWrap.style.cssText = "display:inline-flex;gap:5px";
+              const upgBtn = document.createElement("button");
+              upgBtn.className = "sm";
+              upgBtn.textContent = "Change";
+              upgBtn.onclick = () => openAttachPackageModal(agent.agent_id, pkg.kind + ":" + pkg.name);
+              const detBtn = document.createElement("button");
+              detBtn.className = "sm danger";
+              detBtn.textContent = "Detach";
+              detBtn.onclick = async () => {
+                detBtn.disabled = true;
+                $("pkg-status-msg").textContent = "";
+                try {
+                  const res = await api(
+                    "DELETE",
+                    "/v0/agents/" + encodeURIComponent(agent.agent_id) + "/packages/" + encodeURIComponent(pkg.kind) + "/" + encodeURIComponent(pkg.name)
+                  );
+                  if (!res.data.ok) {
+                    $("pkg-status-msg").textContent = "Detach failed: " + (res.data.error || "request_failed");
+                    return;
+                  }
+                  await refreshPackages();
+                } finally {
+                  detBtn.disabled = false;
+                }
+              };
+              actWrap.append(upgBtn, detBtn);
+              tdAct.appendChild(actWrap);
+              tr.append(tdBot, tdKind, tdName, tdPin, tdRes, tdAp, tdAct);
+              tbody.appendChild(tr);
+            }
+            table.append(thead, tbody);
+            pinsWrap.appendChild(table);
+          }
+        }
+
+        function buildPackageCard(pkg) {
+          const card = document.createElement("div");
+          card.className = "entity-card";
+
+          const head = document.createElement("div");
+          head.className = "card-head";
+          const titleRow = document.createElement("div");
+          titleRow.className = "card-title-row";
+          const kindB = document.createElement("span");
+          kindB.className = "badge " + (pkg.kind === "skill" ? "ok" : "accent");
+          kindB.textContent = pkg.kind;
+          const nm = document.createElement("span");
+          nm.className = "mono";
+          nm.textContent = pkg.name;
+          titleRow.append(kindB, nm);
+
+          const badges = document.createElement("div");
+          badges.className = "pill-row";
+          const rtB = document.createElement("span");
+          rtB.className = "badge";
+          rtB.textContent = pkg.runtime;
+          const attB = document.createElement("span");
+          attB.className = "badge";
+          attB.textContent = (pkg.attached_agents || 0) + " bots";
+          badges.append(rtB, attB);
+          head.append(titleRow, badges);
+          card.appendChild(head);
+
+          const desc = document.createElement("div");
+          desc.className = "card-subtitle";
+          desc.textContent = pkg.description || "(no description)";
+          card.appendChild(desc);
+
+          // Aliases bar
+          const aliasEntries = Object.entries(pkg.aliases || {});
+          if (aliasEntries.length > 0) {
+            const aRow = document.createElement("div");
+            aRow.className = "pill-row";
+            for (const [al, ver] of aliasEntries) {
+              const p = document.createElement("span");
+              p.className = "badge warn";
+              p.textContent = "@" + al + " → v" + ver;
+              aRow.appendChild(p);
+            }
+            card.appendChild(aRow);
+          }
+
+          // Versions list with 1-click promote/rollback to stable/canary
+          const vBox = document.createElement("div");
+          vBox.style.cssText = "display:flex;flex-direction:column;gap:5px";
+          const allVersions = pkg.versions || [];
+          for (const v of allVersions.slice(0, 6)) {
+            const row = document.createElement("div");
+            row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 8px;border-radius:6px;background:var(--bg);border:1px solid var(--border);font-size:11px";
+            const left = document.createElement("span");
+            left.className = "mono";
+            left.textContent = "v" + v.version + " · " + String(v.sha256 || "").slice(0, 8);
+            const right = document.createElement("span");
+            right.style.cssText = "display:inline-flex;gap:4px";
+
+            for (const chAlias of ["stable", "canary"]) {
+              const isCurrent = (pkg.aliases || {})[chAlias] === v.version;
+              const b = document.createElement("button");
+              b.type = "button";
+              b.className = "sm" + (isCurrent ? " ok" : "");
+              b.textContent = isCurrent ? ("✓ @" + chAlias) : ("→ @" + chAlias);
+              b.disabled = isCurrent;
+              b.onclick = async () => {
+                b.disabled = true;
+                $("pkg-status-msg").textContent = "";
+                try {
+                  const res = await api(
+                    "PUT",
+                    "/v0/packages/" + encodeURIComponent(pkg.kind) + "/" + encodeURIComponent(pkg.name) + "/aliases/" + encodeURIComponent(chAlias),
+                    { version: v.version }
+                  );
+                  if (!res.data.ok) {
+                    $("pkg-status-msg").textContent = "Promote failed: " + (res.data.error || "request_failed");
+                    return;
+                  }
+                  await refreshPackages();
+                } finally {
+                  if (!isCurrent) b.disabled = false;
+                }
+              };
+              right.appendChild(b);
+            }
+            row.append(left, right);
+            vBox.appendChild(row);
+          }
+          if (allVersions.length > 6) {
+            const more = document.createElement("div");
+            more.style.cssText = "font-size:11px;color:var(--muted);padding-left:4px";
+            more.textContent = "+" + (allVersions.length - 6) + " older version(s)";
+            vBox.appendChild(more);
+          }
+          card.appendChild(vBox);
+
+          const foot = document.createElement("div");
+          foot.className = "card-footer";
+          const meta = document.createElement("span");
+          meta.style.cssText = "font-size:11px;color:var(--muted)";
+          meta.textContent = allVersions.length + " version(s)";
+          const attBtn = document.createElement("button");
+          attBtn.className = "sm primary";
+          attBtn.textContent = "+ Attach to Bot";
+          attBtn.disabled = state.agents.length === 0;
+          attBtn.onclick = () => openAttachPackageModal(null, pkg.kind + ":" + pkg.name);
+          foot.append(meta, attBtn);
+          card.appendChild(foot);
+          return card;
+        }
+
+        function syncPublishFormFields() {
+          const kind = $("pub-kind").value;
+          const rt = $("pub-runtime").value;
+          $("pub-runtime-field").style.display = kind === "tool" ? "flex" : "none";
+          $("pub-skill-fields").style.display = kind === "skill" ? "block" : "none";
+          $("pub-tool-fields").style.display = kind === "tool" ? "block" : "none";
+          $("pub-code-field").style.display = ["js", "cpp", "c"].includes(rt) ? "flex" : "none";
+          $("pub-wasm-field").style.display = rt === "wasm" ? "flex" : "none";
+          $("pub-http-fields").style.display = rt === "http" ? "block" : "none";
+        }
+
+        function openPublishPackageModal() {
+          $("pub-error").textContent = "";
+          $("pub-kind").value = "skill";
+          $("pub-runtime").value = "js";
+          $("pub-http-method").value = "GET";
+          $("pub-schema").value = '{"type":"object","properties":{"value":{"type":"number"}},"required":["value"]}';
+          $("pub-name").value = "";
+          $("pub-version").value = "1.0.0";
+          $("pub-aliases").value = "stable";
+          $("pub-desc").value = "";
+          $("pub-instructions").value = "";
+          $("pub-code").value = "";
+          $("pub-wasm-b64").value = "";
+          $("pub-http-url").value = "";
+          $("pub-http-auth-env").value = "";
+          syncPublishFormFields();
+          $("modal-publish-pkg").classList.add("open");
+          $("pub-name").focus();
+        }
+
+        function findExistingAttachment(agentId, pkgKey) {
+          const ag = state.agents.find((a) => a.agent_id === agentId);
+          if (!ag || !ag.packages) return null;
+          const [kind, name] = (pkgKey || "").split(":", 2);
+          return ag.packages.find((p) => p.kind === kind && p.name === name) || null;
+        }
+
+        function populateAttachVersionOptions() {
+          const key = $("att-pkg").value;
+          const agentId = $("att-agent").value;
+          const sel = $("att-version");
+          sel.textContent = "";
+          const pkg = state.packages.find((p) => (p.kind + ":" + p.name) === key);
+          const isTool = pkg && pkg.kind === "tool";
+          $("att-approval-field").style.display = isTool ? "flex" : "none";
+          if (!pkg) {
+            $("att-approval").checked = false;
+            return;
+          }
+          for (const [al, ver] of Object.entries(pkg.aliases || {})) {
+            const opt = document.createElement("option");
+            opt.value = al;
+            opt.textContent = "@" + al + " (currently v" + ver + ")";
+            sel.appendChild(opt);
+          }
+          for (const v of (pkg.versions || [])) {
+            const opt = document.createElement("option");
+            opt.value = v.version;
+            opt.textContent = "v" + v.version + " (exact pin)";
+            sel.appendChild(opt);
+          }
+          const existing = findExistingAttachment(agentId, key);
+          if (existing) {
+            const cleanRef = String(existing.version_ref || "").replace(/^@/, "");
+            if (Array.from(sel.options).some((o) => o.value === cleanRef)) {
+              sel.value = cleanRef;
+            }
+            $("att-approval").checked = isTool && !!existing.require_approval;
+          } else {
+            $("att-approval").checked = false;
+          }
+        }
+
+        function openAttachPackageModal(preAgentId, prePkgKey) {
+          $("att-error").textContent = "";
+          const agSel = $("att-agent");
+          agSel.textContent = "";
+          for (const a of state.agents) {
+            const opt = document.createElement("option");
+            opt.value = a.agent_id;
+            opt.textContent = "@" + (a.name || a.agent_id);
+            agSel.appendChild(opt);
+          }
+          if (preAgentId) agSel.value = preAgentId;
+
+          const pkSel = $("att-pkg");
+          pkSel.textContent = "";
+          for (const p of state.packages) {
+            const opt = document.createElement("option");
+            opt.value = p.kind + ":" + p.name;
+            opt.textContent = p.kind + ": " + p.name + " [" + p.runtime + "]";
+            pkSel.appendChild(opt);
+          }
+          if (prePkgKey) pkSel.value = prePkgKey;
+          populateAttachVersionOptions();
+
+          const missingPrereqs = state.agents.length === 0 || state.packages.length === 0;
+          $("att-submit-btn").disabled = missingPrereqs;
+          if (missingPrereqs) {
+            $("att-error").textContent = state.agents.length === 0
+              ? "Create at least one active bot before attaching packages."
+              : "Publish at least one skill or tool before attaching.";
+          }
+          $("modal-attach-pkg").classList.add("open");
         }
 
         // -- CHAT VIEW --
@@ -2017,11 +2600,15 @@ defmodule OxRuntime.Gateway.WebUI do
               const text = (p.body && p.body.text) || "";
               appendMessage({ sender: p.from || "user", senderType: "human", text, ts: frame.ts_ms, seq: frame.seq });
             } else if (frame.kind === "effect.started" && !["llm.invoke", "send_message", "emit_event"].includes(p.kind)) {
-              appendTool("⚙ running " + p.kind + "…");
+              const label = p.kind === "tool.invoke" && p.package ? ("tool:" + p.package) : p.kind;
+              appendTool("⚙ running " + label + "…");
             } else if (frame.kind === "effect.completed" && !["llm.invoke", "send_message", "emit_event"].includes(p.kind)) {
               const st = p.status || "ok";
               const icon = ["error", "denied", "cancelled"].includes(st) ? "✗ " : "✓ ";
-              appendTool(icon + p.kind + " → " + st + (p.reason ? " (" + p.reason + ")" : ""));
+              const label = p.package
+                ? ((p.package_kind === "skill" ? "skill:" : "tool:") + p.package + (p.package_version ? "@" + p.package_version : ""))
+                : p.kind;
+              appendTool(icon + label + " → " + st + (p.reason ? " (" + p.reason + ")" : ""));
             } else if (frame.kind === "approval.requested") {
               appendApprovalCard({ agentId: frame.agent_id, agentName: state.active.name, effectId: p.effect_id, kind: p.kind, input: p.input });
             } else if (frame.kind === "approval.resolved") {
@@ -2122,6 +2709,8 @@ defmodule OxRuntime.Gateway.WebUI do
           $("ov-btn-new-channel").style.display = opDisplay;
           $("ov-btn-new-agent").style.display = opDisplay;
           $("agents-section").style.display = state.isOperator ? "block" : "none";
+          $("nav-packages").style.display = state.isOperator ? "flex" : "none";
+          $("mnav-packages").style.display = opDisplay;
           $("nav-admin").style.display = state.isOperator ? "flex" : "none";
           $("mnav-admin").style.display = opDisplay;
 
@@ -2129,6 +2718,7 @@ defmodule OxRuntime.Gateway.WebUI do
           $("app").style.display = "grid";
           connectWs();
           setView("overview");
+          if (state.isOperator) refreshPackages();
         }
 
         function logout() {
@@ -2154,12 +2744,103 @@ defmodule OxRuntime.Gateway.WebUI do
         $("nav-overview").onclick = () => { unsubscribeCurrent(); setView("overview"); };
         $("mnav-overview").onclick = () => { unsubscribeCurrent(); setView("overview"); };
         $("btn-back-overview").onclick = () => { unsubscribeCurrent(); setView("overview"); };
+        $("nav-packages").onclick = () => { unsubscribeCurrent(); setView("packages"); };
+        $("mnav-packages").onclick = () => { unsubscribeCurrent(); setView("packages"); };
         $("nav-admin").onclick = () => { unsubscribeCurrent(); setView("admin"); };
         $("mnav-admin").onclick = () => { unsubscribeCurrent(); setView("admin"); };
         $("ov-btn-refresh").onclick = refreshDashboard;
         $("overview-filter").oninput = renderOverview;
+        $("pkg-btn-refresh").onclick = refreshPackages;
+        $("pkg-filter").oninput = renderPackagesView;
+        $("pkg-btn-publish").onclick = openPublishPackageModal;
+        $("pkg-btn-attach").onclick = () => openAttachPackageModal(null, null);
+        $("pub-kind").onchange = syncPublishFormFields;
+        $("pub-runtime").onchange = syncPublishFormFields;
+        $("att-agent").onchange = populateAttachVersionOptions;
+        $("att-pkg").onchange = populateAttachVersionOptions;
         $("adm-btn-refresh").onclick = refreshAdminMetrics;
         $("adm-autorefresh").onchange = manageAdminPolling;
+
+        $("form-publish-pkg").onsubmit = async (e) => {
+          e.preventDefault();
+          $("pub-error").textContent = "";
+          const submitBtn = $("form-publish-pkg").querySelector('button[type="submit"]');
+          const kind = $("pub-kind").value;
+          const aliases = $("pub-aliases").value.split(",").map((s) => s.trim()).filter(Boolean);
+          const payload = {
+            kind,
+            name: $("pub-name").value.trim(),
+            version: $("pub-version").value.trim(),
+            description: $("pub-desc").value.trim(),
+            aliases
+          };
+          if (kind === "skill") {
+            payload.instructions = $("pub-instructions").value;
+          } else {
+            const rt = $("pub-runtime").value;
+            payload.runtime = rt;
+            try {
+              payload.parameters = JSON.parse($("pub-schema").value || "{}");
+            } catch (_) {
+              $("pub-error").textContent = "Invalid parameters JSON Schema";
+              return;
+            }
+            if (["js", "cpp", "c"].includes(rt)) {
+              payload.code = $("pub-code").value;
+            } else if (rt === "wasm") {
+              payload.wasm_b64 = $("pub-wasm-b64").value.trim();
+            } else if (rt === "http") {
+              payload.http = {
+                method: $("pub-http-method").value,
+                url: $("pub-http-url").value.trim(),
+                auth_env: $("pub-http-auth-env").value.trim()
+              };
+            }
+          }
+          submitBtn.disabled = true;
+          try {
+            const res = await api("POST", "/v0/packages", payload);
+            if (!res.data.ok) {
+              $("pub-error").textContent = res.data.error || "publish_failed";
+              return;
+            }
+            $("modal-publish-pkg").classList.remove("open");
+            await refreshPackages();
+          } finally {
+            submitBtn.disabled = false;
+          }
+        };
+
+        $("form-attach-pkg").onsubmit = async (e) => {
+          e.preventDefault();
+          $("att-error").textContent = "";
+          const agentId = ($("att-agent").value || "").trim();
+          const pkgKey = ($("att-pkg").value || "").trim();
+          const [kind, name] = pkgKey.split(":", 2);
+          const version = ($("att-version").value || "").trim();
+          if (!agentId || !kind || !name || !version) {
+            $("att-error").textContent = "Select a bot, package, and version or alias.";
+            return;
+          }
+          const submitBtn = $("att-submit-btn");
+          submitBtn.disabled = true;
+          try {
+            const res = await api("POST", "/v0/agents/" + encodeURIComponent(agentId) + "/packages", {
+              kind,
+              name,
+              version,
+              require_approval: kind === "tool" && $("att-approval").checked
+            });
+            if (!res.data.ok) {
+              $("att-error").textContent = res.data.error || "attach_failed";
+              return;
+            }
+            $("modal-attach-pkg").classList.remove("open");
+            await refreshPackages();
+          } finally {
+            submitBtn.disabled = false;
+          }
+        };
 
         $("btn-send").onclick = sendMessage;
         $("msg-input").addEventListener("keydown", (e) => {

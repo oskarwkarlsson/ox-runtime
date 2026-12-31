@@ -83,6 +83,35 @@ defmodule OxRuntime.Policy do
 
   def clamp_spec(other), do: {:error, {:invalid_spec, other}}
 
+  @doc """
+  Returns the effective host-side resource ceilings from `:ox_runtime, :policy`
+  merged with safe defaults (used by plugin execution to enforce host ceilings).
+  """
+  @spec effective_ceilings() :: map()
+  def effective_ceilings do
+    policy = load_policy()
+
+    Map.new(@ceiling_keys, fn {str_key, atom_key} ->
+      {str_key, ceiling_for(policy, str_key, atom_key)}
+    end)
+  end
+
+  @doc """
+  Returns `true` if `cap_name` is permitted by host `:policy`'s optional
+  `allowed_capabilities` list (returns `true` when no allowlist is configured).
+  """
+  @spec capability_allowed?(String.t()) :: boolean()
+  def capability_allowed?(cap_name) when is_binary(cap_name) do
+    policy = load_policy()
+    allowed = Map.get(policy, :allowed_capabilities, Map.get(policy, "allowed_capabilities"))
+
+    case allowed do
+      nil -> true
+      list when is_list(list) -> Enum.any?(list, &(to_string(&1) == cap_name))
+      _ -> false
+    end
+  end
+
   defp validate_spec_fields(spec) do
     name = Map.get(spec, "name")
     agent_id = Map.get(spec, "agent_id")

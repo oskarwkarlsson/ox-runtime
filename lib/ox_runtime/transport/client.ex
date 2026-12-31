@@ -4,7 +4,7 @@ defmodule OxRuntime.Transport.Client do
   Used by the terminal chat CLI (`mix ox.chat`) and integration tests.
   """
 
-  @max_buffer_bytes 16 * 1024 * 1024
+  @max_buffer_bytes 22 * 1024 * 1024
 
   def connect(socket_path) when is_binary(socket_path) do
     :gen_tcp.connect(

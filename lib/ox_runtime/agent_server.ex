@@ -15,8 +15,26 @@ defmodule OxRuntime.AgentServer do
 
   use GenServer
 
-  alias OxRuntime.{ArtifactCache, CapabilityProxy, EventBus, LlmProvider, Store, TimerWheel}
-  alias OxRuntime.Egress.{AwsClient, CodeEvaluator, DuckDB, FtlcCompiler, HttpClient, S3Client}
+  alias OxRuntime.{
+    ArtifactCache,
+    CapabilityProxy,
+    EventBus,
+    LlmProvider,
+    Packages,
+    Store,
+    TimerWheel
+  }
+
+  alias OxRuntime.Egress.{
+    AwsClient,
+    CodeEvaluator,
+    DuckDB,
+    FtlcCompiler,
+    HttpClient,
+    PluginExecutor,
+    S3Client
+  }
+
   alias OxRuntime.Wasm.Runner
 
   @default_max_state_bytes 2 * 1024 * 1024
@@ -305,6 +323,7 @@ defmodule OxRuntime.AgentServer do
     state = cancel_in_flight(state, "agent_stopped")
     _ = TimerWheel.cancel_all(state.agent_id)
     _ = Store.delete_approvals_for_agent(state.agent_id)
+    _ = Store.delete_agent_packages_for_agent(state.agent_id)
     now = System.system_time(:millisecond)
     :ok = Store.update_agent_status(state.agent_id, "terminated", now)
     {_ev, state} = emit_and_track(state, "lifecycle.terminated", %{})
@@ -637,6 +656,21 @@ defmodule OxRuntime.AgentServer do
                     |> Enum.reject(fn {_k, v} -> is_nil(v) end)
                     |> Map.new()
 
+                  "tool.invoke" ->
+                    %{
+                      "effect_id" => effect_id,
+                      "kind" => "tool.invoke",
+                      "package" => res["package"],
+                      "package_kind" => "tool",
+                      "package_version" => res["package_version"],
+                      "package_sha256" => res["package_sha256"],
+                      "runtime" => res["runtime"],
+                      "duration_ms" => res["duration_ms"],
+                      "fuel_used" => res["fuel_used"]
+                    }
+                    |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+                    |> Map.new()
+
                   _ ->
                     %{
                       "effect_id" => effect_id,
@@ -648,12 +682,25 @@ defmodule OxRuntime.AgentServer do
               {_ev, state} = emit_and_track(state, "effect.completed", completed_payload)
 
               if ch_id = Map.get(task_entry, :channel_id) do
+                ch_payload =
+                  completed_payload
+                  |> Map.put_new("status", "ok")
+                  |> then(fn p ->
+                    case Map.get(p, "package") do
+                      pkg when kind == "tool.invoke" and is_binary(pkg) and pkg != "" ->
+                        Map.put(p, "kind", "tool:#{pkg}")
+
+                      _ ->
+                        p
+                    end
+                  end)
+
                 OxRuntime.Channels.publish_agent_activity(
                   ch_id,
                   state.agent_id,
                   state.spec["name"],
                   "channel.tool.completed",
-                  Map.put_new(completed_payload, "status", "ok")
+                  ch_payload
                 )
               end
 
@@ -674,22 +721,38 @@ defmodule OxRuntime.AgentServer do
               event_kind =
                 if err["status"] == "denied", do: "capability.denied", else: "effect.completed"
 
-              err_payload = %{
-                "effect_id" => effect_id,
-                "kind" => kind,
-                "status" => err["status"],
-                "reason" => err["reason"]
-              }
+              err_payload =
+                %{
+                  "effect_id" => effect_id,
+                  "kind" => kind,
+                  "status" => err["status"],
+                  "reason" => err["reason"],
+                  "package" => err["package"],
+                  "package_kind" => err["package_kind"],
+                  "package_version" => err["package_version"],
+                  "duration_ms" => err["duration_ms"]
+                }
+                |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+                |> Map.new()
 
               {_ev, state} = emit_and_track(state, event_kind, err_payload)
 
               if ch_id = Map.get(task_entry, :channel_id) do
+                ch_err_payload =
+                  case Map.get(err_payload, "package") || Map.get(task_entry, :package) do
+                    pkg when kind == "tool.invoke" and is_binary(pkg) and pkg != "" ->
+                      Map.put(err_payload, "kind", "tool:#{pkg}")
+
+                    _ ->
+                      err_payload
+                  end
+
                 OxRuntime.Channels.publish_agent_activity(
                   ch_id,
                   state.agent_id,
                   state.spec["name"],
                   "channel.tool.completed",
-                  err_payload
+                  ch_err_payload
                 )
               end
 
@@ -884,23 +947,42 @@ defmodule OxRuntime.AgentServer do
           end
         end
 
-        err_payload = %{
-          "effect_id" => effect_id,
-          "kind" => kind,
-          "status" => "error",
-          "reason" => reason_str
-        }
+        err_payload =
+          %{
+            "effect_id" => effect_id,
+            "kind" => kind,
+            "status" => "error",
+            "reason" => reason_str
+          }
+          |> then(fn p ->
+            case Map.get(task_entry, :package) do
+              pkg when is_binary(pkg) and pkg != "" ->
+                p |> Map.put("package", pkg) |> Map.put("package_kind", "tool")
+
+              _ ->
+                p
+            end
+          end)
 
         {_ev, state} = emit_and_track(state, "effect.completed", err_payload)
 
         if kind != "llm.invoke" do
           if ch_id = Map.get(task_entry, :channel_id) do
+            ch_err =
+              case Map.get(task_entry, :package) do
+                pkg when kind == "tool.invoke" and is_binary(pkg) and pkg != "" ->
+                  Map.put(err_payload, "kind", "tool:#{pkg}")
+
+                _ ->
+                  err_payload
+              end
+
             OxRuntime.Channels.publish_agent_activity(
               ch_id,
               state.agent_id,
               state.spec["name"],
               "channel.tool.completed",
-              err_payload
+              ch_err
             )
           end
         end
@@ -1047,6 +1129,10 @@ defmodule OxRuntime.AgentServer do
 
             "actor.spawn" ->
               state = start_actor_spawn_task(state, effect, %{"approved" => true})
+              {:reply, :ok, reset_idle_timer(state)}
+
+            "tool.invoke" ->
+              state = start_plugin_tool_task(state, effect, %{"approved" => true})
               {:reply, :ok, reset_idle_timer(state)}
 
             "llm.invoke" ->
@@ -1326,16 +1412,30 @@ defmodule OxRuntime.AgentServer do
         case Store.put_approval(acc.agent_id, eff) do
           :ok ->
             if ch_id = Map.get(eff, "channel_id") do
-              OxRuntime.Channels.publish_agent_activity(
-                ch_id,
-                acc.agent_id,
-                acc.spec["name"],
-                "channel.approval.requested",
+              ap_payload =
                 %{
                   "effect_id" => eff["effect_id"],
                   "kind" => eff["kind"],
                   "input" => eff["input"]
                 }
+                |> Map.merge(
+                  Map.take(eff, [
+                    "package",
+                    "package_kind",
+                    "package_version",
+                    "package_sha256",
+                    "runtime",
+                    "http_method",
+                    "http_url"
+                  ])
+                )
+
+              OxRuntime.Channels.publish_agent_activity(
+                ch_id,
+                acc.agent_id,
+                acc.spec["name"],
+                "channel.approval.requested",
+                ap_payload
               )
             end
 
@@ -1395,6 +1495,11 @@ defmodule OxRuntime.AgentServer do
       {:actor_spawn, eff}, acc ->
         dispatch_async_if_allowed(acc, eff, "actor.spawn", fn s ->
           start_actor_spawn_task(s, eff)
+        end)
+
+      {:tool_invoke, eff}, acc ->
+        dispatch_async_if_allowed(acc, eff, "tool.invoke", fn s ->
+          start_plugin_tool_task(s, eff)
         end)
     end)
   end
@@ -1588,6 +1693,48 @@ defmodule OxRuntime.AgentServer do
     %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, entry)}
   end
 
+  defp start_plugin_tool_task(state, effect, extra_fields \\ %{}) do
+    parent = self()
+    effect_id = effect["effect_id"]
+    input = effect["input"] || %{}
+    tool_name = Map.get(input, "name") || "plugin"
+    expected_sha256 = Map.get(effect, "package_sha256")
+    channel_id = Map.get(effect, "channel_id")
+    meta = %{agent_id: state.agent_id, spec: state.spec}
+
+    {_ev, state} =
+      emit_and_track(state, "effect.started", %{
+        "effect_id" => effect_id,
+        "kind" => "tool.invoke",
+        "package" => tool_name
+      })
+
+    if is_binary(channel_id) do
+      OxRuntime.Channels.publish_agent_activity(
+        channel_id,
+        state.agent_id,
+        state.spec["name"],
+        "channel.tool.started",
+        %{"effect_id" => effect_id, "kind" => "tool:#{tool_name}", "package" => tool_name}
+      )
+    end
+
+    {:ok, pid} =
+      Task.Supervisor.start_child(OxRuntime.TaskSupervisor, fn ->
+        exec_opts =
+          if is_binary(expected_sha256) and expected_sha256 != "",
+            do: [expected_sha256: expected_sha256],
+            else: []
+
+        result = PluginExecutor.execute(meta, input, exec_opts)
+        send(parent, {:egress_completed, effect_id, "tool.invoke", result, extra_fields})
+      end)
+
+    ref = Process.monitor(pid)
+    entry = %{pid: pid, ref: ref, kind: "tool.invoke", package: tool_name, channel_id: channel_id}
+    %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, entry)}
+  end
+
   defp start_llm_task(state, effect, extra_fields \\ %{}) do
     effect_id = effect["effect_id"]
 
@@ -1626,6 +1773,7 @@ defmodule OxRuntime.AgentServer do
             _ ->
               effect["input"]
           end
+          |> inject_attached_packages(agent_id)
 
         provider_name = LlmProvider.effective_provider_name(input, grant)
 
@@ -1695,6 +1843,67 @@ defmodule OxRuntime.AgentServer do
         ref = Process.monitor(pid)
         entry = %{pid: pid, ref: ref, kind: "llm.invoke", channel_id: channel_id}
         %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, entry)}
+    end
+  end
+
+  defp inject_attached_packages(input, agent_id) when is_map(input) do
+    {allow_plugins, input} = Map.pop(input, "_ox_allow_plugins", true)
+
+    if allow_plugins == false or Map.get(input, "tool_choice") == "none" do
+      input
+    else
+      attached = Packages.resolve_for_agent(agent_id)
+
+      input =
+        case Packages.skill_prompt_appendix(attached.skills) do
+          nil ->
+            input
+
+          appendix ->
+            msgs =
+              case Map.get(input, "messages") do
+                list when is_list(list) -> list
+                _ -> []
+              end
+
+            updated_msgs =
+              case msgs do
+                [%{"role" => "system", "content" => content} = sys | rest]
+                when is_binary(content) ->
+                  [Map.put(sys, "content", content <> "\n\n" <> appendix) | rest]
+
+                other ->
+                  [%{"role" => "system", "content" => appendix} | other]
+              end
+
+            Map.put(input, "messages", updated_msgs)
+        end
+
+      extra_tools = Packages.llm_tool_definitions_for_agent(attached)
+
+      if extra_tools == [] do
+        input
+      else
+        existing =
+          input
+          |> Map.get("tools", [])
+          |> List.wrap()
+          |> Enum.filter(&is_map/1)
+
+        existing_names =
+          existing
+          |> Enum.map(&get_in(&1, ["function", "name"]))
+          |> MapSet.new()
+
+        new_defs =
+          Enum.reject(extra_tools, fn td ->
+            MapSet.member?(existing_names, get_in(td, ["function", "name"]))
+          end)
+
+        input
+        |> Map.put("tools", existing ++ new_defs)
+        |> Map.put_new("tool_choice", "auto")
+      end
     end
   end
 

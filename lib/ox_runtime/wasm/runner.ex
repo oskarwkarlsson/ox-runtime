@@ -42,6 +42,7 @@ defmodule OxRuntime.Wasm.Runner do
     }
 
     with {:ok, engine, store, module} <- load_store_and_module(wasm_bytes, sha256, store_limits),
+         :ok <- Wasmex.StoreOrCaller.set_fuel(store, fuel_limit),
          {:ok, instance} <- Wasmex.Instance.new(store, module, %{}),
          {:ok, pid} <- Wasmex.start_link(%{store: store, module: module, instance: instance}),
          {:ok, memory} <- Wasmex.memory(pid) do
@@ -257,6 +258,34 @@ defmodule OxRuntime.Wasm.Runner do
 
         other ->
           {:error, {:invalid_guest_output, other}}
+      end
+    end
+  end
+
+  @doc """
+  Executes a versioned `ox-tool-v0` WebAssembly tool plugin inside a fuel- and
+  memory-bounded Wasmtime instance (`ox_tool_call(ptr, len) -> u64`).
+  """
+  @spec call_tool_guest(t(), map()) ::
+          {:ok, %{result: term(), fuel_used: non_neg_integer()}} | {:error, term()}
+  def call_tool_guest(%__MODULE__{} = runner, request_map) when is_map(request_map) do
+    request_json = Jason.encode!(request_map)
+
+    with :ok <- reset_fuel(runner),
+         {:ok, ptr, len} <- alloc_and_write(runner, request_json),
+         {:ok, packed} <- call_with_timeout(runner, "ox_tool_call", [ptr, len]),
+         _ <- safe_free(runner, ptr, len),
+         {:ok, decoded} <- read_and_decode_output(runner, packed),
+         {:ok, fuel_used} <- measure_fuel_used(runner) do
+      case decoded do
+        %{"ok" => result} ->
+          {:ok, %{result: result, fuel_used: fuel_used}}
+
+        %{"err" => reason} ->
+          {:error, {:tool_error, reason}}
+
+        other ->
+          {:error, {:invalid_tool_output, other}}
       end
     end
   end
@@ -537,7 +566,7 @@ defmodule OxRuntime.Wasm.Runner do
   defp safe_free(%__MODULE__{}, _ptr, 0), do: :ok
 
   defp safe_free(%__MODULE__{} = runner, ptr, len) do
-    _ = Wasmex.call_function(runner.pid, "ox_free", [ptr, len])
+    _ = Wasmex.call_function(runner.pid, "ox_free", [ptr, len], runner.timeout_ms)
     :ok
   catch
     _, _ -> :ok
