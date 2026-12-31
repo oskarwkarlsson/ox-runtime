@@ -172,11 +172,21 @@ defmodule OxRuntime.Gateway.Auth do
 
     bearer_token =
       Enum.find_value(protocols, fn proto ->
-        if String.starts_with?(proto, "bearer.") do
-          token = String.replace_prefix(proto, "bearer.", "")
-          if token != "", do: token, else: nil
-        else
-          nil
+        cond do
+          String.starts_with?(proto, "bearer-b64.") ->
+            encoded = String.replace_prefix(proto, "bearer-b64.", "")
+
+            case Base.url_decode64(encoded, padding: false) do
+              {:ok, decoded} when decoded != "" -> decoded
+              _ -> nil
+            end
+
+          String.starts_with?(proto, "bearer.") ->
+            token = String.replace_prefix(proto, "bearer.", "")
+            if token != "", do: token, else: nil
+
+          true ->
+            nil
         end
       end)
 

@@ -9,12 +9,13 @@ defmodule OxRuntime.Gateway.Socket do
 
   @behaviour WebSock
 
-  alias OxRuntime.{CapabilityProxy, EventBus, ID, Store}
+  alias OxRuntime.{CapabilityProxy, Channels, EventBus, ID, Store}
   alias OxRuntime.Gateway.Auth
 
   @max_frame_bytes 16 * 1024 * 1024
   @ws_keepalive_ms 25_000
   @max_replay_events 5_000
+  @max_channel_replay_events 500
   @allowed_create_keys ~w(
     name preset prompt system_prompt purpose model provider greeting
     allow_hosts allow_services allow_s3_prefixes allow_s3_write_prefixes
@@ -28,11 +29,49 @@ defmodule OxRuntime.Gateway.Socket do
     state = %{
       principal: Map.fetch!(opts, :principal),
       subscriptions: MapSet.new(),
+      channel_subscriptions: MapSet.new(),
       addresses: MapSet.new()
     }
 
-    case Map.get(opts, :auto_subscribe) do
-      agent_id when is_binary(agent_id) and agent_id != "" ->
+    cond do
+      is_binary(Map.get(opts, :auto_subscribe_channel)) and
+          Map.get(opts, :auto_subscribe_channel) != "" ->
+        channel_id = Map.get(opts, :auto_subscribe_channel)
+        since_seq = Map.get(opts, :since_seq, 0)
+
+        {:ok, replay} =
+          EventBus.subscribe_channel(channel_id,
+            since_seq: since_seq,
+            limit: @max_channel_replay_events
+          )
+
+        ch_name =
+          case Store.get_channel(channel_id) do
+            {:ok, %{name: n}} -> n
+            _ -> channel_id
+          end
+
+        ack =
+          encode_frame(%{
+            "v" => 0,
+            "type" => "reply",
+            "ok" => true,
+            "channel_id" => channel_id,
+            "channel_name" => ch_name,
+            "replayed" => length(replay)
+          })
+
+        replay_frames = Enum.map(replay, &encode_frame/1)
+
+        next_state = %{
+          state
+          | channel_subscriptions: MapSet.put(state.channel_subscriptions, channel_id)
+        }
+
+        {:push, [ack | replay_frames], next_state}
+
+      is_binary(Map.get(opts, :auto_subscribe)) and Map.get(opts, :auto_subscribe) != "" ->
+        agent_id = Map.get(opts, :auto_subscribe)
         since_seq = Map.get(opts, :since_seq, 0)
 
         {:ok, replay} =
@@ -58,7 +97,7 @@ defmodule OxRuntime.Gateway.Socket do
         next_state = %{state | subscriptions: MapSet.put(state.subscriptions, agent_id)}
         {:push, [ack | replay_frames], next_state}
 
-      _ ->
+      true ->
         {:ok, state}
     end
   end
@@ -123,6 +162,35 @@ defmodule OxRuntime.Gateway.Socket do
     {:push, [encode_frame(message)], state}
   end
 
+  def handle_info({:ox_channel_event, event}, state) do
+    cid = event["channel_id"]
+
+    # Immediately revoke live subscription if this principal was removed from a private channel.
+    if event["kind"] == "channel.member.left" and event["member_id"] == state.principal and
+         is_binary(cid) and not Auth.operator?(state.principal) do
+      revoked? =
+        case Channels.resolve(cid) do
+          {:ok, ch} -> Channels.authorize_read(ch, state.principal) != :ok
+          _ -> true
+        end
+
+      if revoked? do
+        EventBus.unsubscribe_channel(cid)
+
+        next_state = %{
+          state
+          | channel_subscriptions: MapSet.delete(state.channel_subscriptions, cid)
+        }
+
+        {:push, [encode_frame(event)], next_state}
+      else
+        {:push, [encode_frame(event)], state}
+      end
+    else
+      {:push, [encode_frame(event)], state}
+    end
+  end
+
   def handle_info(_other, state) do
     {:ok, state}
   end
@@ -130,6 +198,7 @@ defmodule OxRuntime.Gateway.Socket do
   @impl true
   def terminate(_reason, state) do
     Enum.each(state.subscriptions, &EventBus.unsubscribe/1)
+    Enum.each(state.channel_subscriptions, &EventBus.unsubscribe_channel/1)
     Enum.each(state.addresses, &EventBus.unsubscribe_address/1)
     :ok
   end
@@ -221,54 +290,58 @@ defmodule OxRuntime.Gateway.Socket do
 
   defp handle_frame(%{"type" => "agent.events", "agent_id" => id_or_name} = frame, state)
        when is_binary(id_or_name) do
-    since_seq =
-      case Map.get(frame, "since_seq", 0) do
-        n when is_integer(n) and n >= 0 -> n
-        _ -> 0
-      end
+    require_operator(frame, state, fn ->
+      since_seq =
+        case Map.get(frame, "since_seq", 0) do
+          n when is_integer(n) and n >= 0 -> n
+          _ -> 0
+        end
 
-    limit =
-      case Map.get(frame, "limit", 1_000) do
-        n when is_integer(n) and n > 0 -> min(n, 10_000)
-        _ -> 1_000
-      end
+      limit =
+        case Map.get(frame, "limit", 1_000) do
+          n when is_integer(n) and n > 0 -> min(n, 10_000)
+          _ -> 1_000
+        end
 
-    reply =
-      case OxRuntime.resolve_agent(id_or_name) do
-        {:ok, %{agent_id: agent_id}} ->
-          events = Store.list_events_limited(agent_id, since_seq, limit)
-          reply_ok(frame, %{"agent_id" => agent_id, "events" => events})
+      reply =
+        case OxRuntime.resolve_agent(id_or_name) do
+          {:ok, %{agent_id: agent_id}} ->
+            events = Store.list_events_limited(agent_id, since_seq, limit)
+            reply_ok(frame, %{"agent_id" => agent_id, "events" => events})
 
-        {:error, :not_found} ->
-          reply_err(frame, "not_found")
-      end
+          {:error, :not_found} ->
+            reply_err(frame, "not_found")
+        end
 
-    {[reply], state}
+      {[reply], state}
+    end)
   end
 
   defp handle_frame(%{"type" => "agent.status", "agent_id" => id_or_name} = frame, state)
        when is_binary(id_or_name) do
-    reply =
-      case OxRuntime.read_agent_status(id_or_name) do
-        {:ok, status} ->
-          reply_ok(frame, %{
-            "agent_id" => status.agent_id,
-            "name" => status.name,
-            "status" => status.status,
-            "artifact_sha256" => status.artifact_sha256,
-            "artifact_version" => status.artifact_version,
-            "seq" => status.seq,
-            "state" => status.state,
-            "pending_approvals" => status.pending_approvals,
-            "in_flight_effects" => status.in_flight_effects,
-            "spent_usd" => status.spent_usd
-          })
+    require_operator(frame, state, fn ->
+      reply =
+        case OxRuntime.read_agent_status(id_or_name) do
+          {:ok, status} ->
+            reply_ok(frame, %{
+              "agent_id" => status.agent_id,
+              "name" => status.name,
+              "status" => status.status,
+              "artifact_sha256" => status.artifact_sha256,
+              "artifact_version" => status.artifact_version,
+              "seq" => status.seq,
+              "state" => status.state,
+              "pending_approvals" => status.pending_approvals,
+              "in_flight_effects" => status.in_flight_effects,
+              "spent_usd" => status.spent_usd
+            })
 
-        {:error, :not_found} ->
-          reply_err(frame, "not_found")
-      end
+          {:error, :not_found} ->
+            reply_err(frame, "not_found")
+        end
 
-    {[reply], state}
+      {[reply], state}
+    end)
   end
 
   defp handle_frame(%{"type" => "agent.pause", "agent_id" => id_or_name} = frame, state)
@@ -361,41 +434,43 @@ defmodule OxRuntime.Gateway.Socket do
 
   defp handle_frame(%{"type" => "subscribe", "agent_id" => id_or_name} = frame, state)
        when is_binary(id_or_name) do
-    since_seq =
-      case Map.get(frame, "since_seq", nil) do
-        n when is_integer(n) and n >= 0 -> n
-        _ -> nil
+    require_operator(frame, state, fn ->
+      since_seq =
+        case Map.get(frame, "since_seq", nil) do
+          n when is_integer(n) and n >= 0 -> n
+          _ -> nil
+        end
+
+      case OxRuntime.resolve_agent(id_or_name) do
+        {:ok, %{agent_id: agent_id, name: name}} ->
+          {:ok, replay} =
+            if MapSet.member?(state.subscriptions, agent_id) do
+              events =
+                if is_integer(since_seq),
+                  do: Store.list_events_limited(agent_id, since_seq, @max_replay_events),
+                  else: []
+
+              {:ok, events}
+            else
+              EventBus.subscribe(agent_id, since_seq: since_seq, limit: @max_replay_events)
+            end
+
+          ack =
+            reply_ok(frame, %{
+              "agent_id" => agent_id,
+              "name" => name,
+              "replayed" => length(replay)
+            })
+
+          replay_frames = Enum.map(replay, &encode_frame/1)
+
+          {[ack | replay_frames],
+           %{state | subscriptions: MapSet.put(state.subscriptions, agent_id)}}
+
+        {:error, :not_found} ->
+          {[reply_err(frame, "not_found")], state}
       end
-
-    case OxRuntime.resolve_agent(id_or_name) do
-      {:ok, %{agent_id: agent_id, name: name}} ->
-        {:ok, replay} =
-          if MapSet.member?(state.subscriptions, agent_id) do
-            events =
-              if is_integer(since_seq),
-                do: Store.list_events_limited(agent_id, since_seq, @max_replay_events),
-                else: []
-
-            {:ok, events}
-          else
-            EventBus.subscribe(agent_id, since_seq: since_seq, limit: @max_replay_events)
-          end
-
-        ack =
-          reply_ok(frame, %{
-            "agent_id" => agent_id,
-            "name" => name,
-            "replayed" => length(replay)
-          })
-
-        replay_frames = Enum.map(replay, &encode_frame/1)
-
-        {[ack | replay_frames],
-         %{state | subscriptions: MapSet.put(state.subscriptions, agent_id)}}
-
-      {:error, :not_found} ->
-        {[reply_err(frame, "not_found")], state}
-    end
+    end)
   end
 
   defp handle_frame(%{"type" => "unsubscribe", "agent_id" => id_or_name} = frame, state)
@@ -425,51 +500,65 @@ defmodule OxRuntime.Gateway.Socket do
   end
 
   defp handle_frame(%{"type" => "message", "to" => to} = frame, state) when is_binary(to) do
-    delivery = Map.get(frame, "delivery", "queue")
-    kind = Map.get(frame, "kind", "chat.message")
+    require_operator(frame, state, fn ->
+      delivery = Map.get(frame, "delivery", "queue")
+      kind = Map.get(frame, "kind", "chat.message")
 
-    cond do
-      delivery not in ["queue", "interrupt"] ->
-        {[reply_err(frame, "invalid_delivery")], state}
+      body =
+        case frame do
+          %{"body" => b} when is_map(b) -> {:ok, b}
+          %{"text" => t} when is_binary(t) -> {:ok, %{"text" => t}}
+          _ -> {:error, :missing_body}
+        end
 
-      not is_binary(kind) or CapabilityProxy.reserved_runtime_kind?(kind) ->
-        {[reply_err(frame, "reserved_message_kind")], state}
+      cond do
+        delivery not in ["queue", "interrupt"] ->
+          {[reply_err(frame, "invalid_delivery")], state}
 
-      true ->
-        reply =
-          case OxRuntime.resolve_agent(to) do
-            {:ok, %{agent_id: agent_id}} ->
-              msg =
-                frame
-                |> Map.put("v", 0)
-                |> Map.put(
-                  "id",
-                  if(is_binary(Map.get(frame, "id")), do: frame["id"], else: ID.generate("msg"))
-                )
-                |> Map.put("from", state.principal)
-                |> Map.put("to", agent_id)
-                |> Map.put("kind", kind)
-                |> Map.put("delivery", delivery)
-                |> Map.put("ts_ms", System.system_time(:millisecond))
+        not is_binary(kind) or CapabilityProxy.reserved_runtime_kind?(kind) ->
+          {[reply_err(frame, "reserved_message_kind")], state}
 
-              case OxRuntime.send_message(agent_id, msg) do
-                :ok ->
-                  reply_ok(frame, %{
-                    "delivered" => true,
-                    "id" => msg["id"],
-                    "agent_id" => agent_id
-                  })
+        match?({:error, :missing_body}, body) ->
+          {[reply_err(frame, "missing_message_body")], state}
 
-                {:error, reason} ->
-                  reply_err(frame, inspect(reason))
-              end
+        true ->
+          {:ok, safe_body} = body
 
-            {:error, :not_found} ->
-              reply_err(frame, "not_found")
-          end
+          reply =
+            case OxRuntime.resolve_agent(to) do
+              {:ok, %{agent_id: agent_id}} ->
+                msg = %{
+                  "v" => 0,
+                  "type" => "message",
+                  "id" =>
+                    if(is_binary(Map.get(frame, "id")), do: frame["id"], else: ID.generate("msg")),
+                  "from" => state.principal,
+                  "to" => agent_id,
+                  "kind" => kind,
+                  "delivery" => delivery,
+                  "body" => safe_body,
+                  "ts_ms" => System.system_time(:millisecond)
+                }
 
-        {[reply], state}
-    end
+                case OxRuntime.send_message(agent_id, msg) do
+                  :ok ->
+                    reply_ok(frame, %{
+                      "delivered" => true,
+                      "id" => msg["id"],
+                      "agent_id" => agent_id
+                    })
+
+                  {:error, reason} ->
+                    reply_err(frame, format_err(reason))
+                end
+
+              {:error, :not_found} ->
+                reply_err(frame, "not_found")
+            end
+
+          {[reply], state}
+      end
+    end)
   end
 
   defp handle_frame(
@@ -482,25 +571,215 @@ defmodule OxRuntime.Gateway.Socket do
          state
        )
        when is_binary(id_or_name) and is_binary(effect_id) and is_binary(decision) do
-    if decision not in ["allow_once", "allow_session", "deny"] do
-      {[reply_err(frame, "invalid_decision")], state}
-    else
+    require_operator(frame, state, fn ->
+      if decision not in ["allow_once", "allow_session", "deny"] do
+        {[reply_err(frame, "invalid_decision")], state}
+      else
+        reply =
+          with {:ok, %{agent_id: agent_id}} <- OxRuntime.resolve_agent(id_or_name),
+               :ok <- OxRuntime.resolve_approval(agent_id, effect_id, decision, state.principal) do
+            reply_ok(frame, %{
+              "agent_id" => agent_id,
+              "effect_id" => effect_id,
+              "decision" => decision
+            })
+          else
+            {:error, :not_found} -> reply_err(frame, "not_found")
+            {:error, :forbidden} -> reply_err(frame, "operator_principal_required")
+            {:error, reason} -> reply_err(frame, format_err(reason))
+          end
+
+        {[reply], state}
+      end
+    end)
+  end
+
+  # -- Channel frames --
+
+  defp handle_frame(%{"type" => "channel.create"} = frame, state) do
+    require_operator(frame, state, fn ->
       reply =
-        with {:ok, %{agent_id: agent_id}} <- OxRuntime.resolve_agent(id_or_name),
-             :ok <- OxRuntime.resolve_approval(agent_id, effect_id, decision, state.principal) do
-          reply_ok(frame, %{
-            "agent_id" => agent_id,
-            "effect_id" => effect_id,
-            "decision" => decision
-          })
-        else
-          {:error, :not_found} -> reply_err(frame, "not_found")
-          {:error, :forbidden} -> reply_err(frame, "operator_principal_required")
-          {:error, reason} -> reply_err(frame, inspect(reason))
+        case Channels.create(frame, state.principal) do
+          {:ok, ch} -> reply_ok(frame, %{"channel" => Channels.serialize(ch)})
+          {:error, reason} -> reply_err(frame, format_err(reason))
         end
 
       {[reply], state}
+    end)
+  end
+
+  defp handle_frame(%{"type" => "channel.list"} = frame, state) do
+    channels =
+      Channels.list_for_principal(state.principal)
+      |> Enum.map(&Channels.serialize/1)
+
+    {[reply_ok(frame, %{"channels" => channels})], state}
+  end
+
+  defp handle_frame(%{"type" => "channel.get", "channel_id" => ref} = frame, state)
+       when is_binary(ref) do
+    reply =
+      case Channels.get_for_principal(ref, state.principal) do
+        {:ok, ch} -> reply_ok(frame, %{"channel" => Channels.serialize(ch)})
+        {:error, reason} -> reply_err(frame, format_err(reason))
+      end
+
+    {[reply], state}
+  end
+
+  defp handle_frame(%{"type" => type, "channel_id" => ref} = frame, state)
+       when type in ["channel.add_member", "channel.join"] and is_binary(ref) do
+    member_ref =
+      Map.get(frame, "member") || Map.get(frame, "member_id") || Map.get(frame, "agent") ||
+        state.principal
+
+    reply =
+      if is_binary(member_ref) do
+        case Channels.add_member(ref, member_ref, frame, state.principal) do
+          {:ok, m} -> reply_ok(frame, %{"member" => m})
+          {:error, reason} -> reply_err(frame, format_err(reason))
+        end
+      else
+        reply_err(frame, "missing_member")
+      end
+
+    {[reply], state}
+  end
+
+  defp handle_frame(%{"type" => "channel.remove_member", "channel_id" => ref} = frame, state)
+       when is_binary(ref) do
+    member_ref =
+      Map.get(frame, "member") || Map.get(frame, "member_id") || Map.get(frame, "agent")
+
+    reply =
+      if is_binary(member_ref) and String.trim(member_ref) != "" do
+        case Channels.remove_member(ref, member_ref, state.principal) do
+          :ok -> reply_ok(frame, %{"removed" => true})
+          {:error, reason} -> reply_err(frame, format_err(reason))
+        end
+      else
+        reply_err(frame, "missing_member")
+      end
+
+    {[reply], state}
+  end
+
+  defp handle_frame(%{"type" => "channel.messages", "channel_id" => ref} = frame, state)
+       when is_binary(ref) do
+    since_seq =
+      case Map.get(frame, "since_seq", 0) do
+        n when is_integer(n) and n >= 0 -> n
+        _ -> 0
+      end
+
+    limit =
+      case Map.get(frame, "limit", 200) do
+        n when is_integer(n) and n > 0 -> min(n, @max_replay_events)
+        _ -> 200
+      end
+
+    reply =
+      case Channels.list_messages(ref, state.principal, since_seq, limit) do
+        {:ok, ch, msgs} ->
+          reply_ok(frame, %{
+            "channel_id" => ch.channel_id,
+            "channel_name" => ch.name,
+            "messages" => msgs
+          })
+
+        {:error, reason} ->
+          reply_err(frame, format_err(reason))
+      end
+
+    {[reply], state}
+  end
+
+  defp handle_frame(%{"type" => "channel.post", "channel_id" => ref} = frame, state)
+       when is_binary(ref) do
+    text =
+      case frame do
+        %{"text" => t} when is_binary(t) -> t
+        %{"body" => %{"text" => t}} when is_binary(t) -> t
+        _ -> nil
+      end
+
+    delivery = Map.get(frame, "delivery", "queue")
+
+    reply =
+      cond do
+        not is_binary(text) or String.trim(text) == "" ->
+          reply_err(frame, "missing_message_text")
+
+        delivery not in ["queue", "interrupt"] ->
+          reply_err(frame, "invalid_delivery")
+
+        true ->
+          case Channels.post_human_message(ref, state.principal, text, delivery: delivery) do
+            {:ok, ev} -> reply_ok(frame, %{"message" => ev})
+            {:error, reason} -> reply_err(frame, format_err(reason))
+          end
+      end
+
+    {[reply], state}
+  end
+
+  defp handle_frame(%{"type" => "subscribe_channel", "channel_id" => ref} = frame, state)
+       when is_binary(ref) do
+    since_seq =
+      case Map.get(frame, "since_seq", nil) do
+        n when is_integer(n) and n >= 0 -> n
+        _ -> nil
+      end
+
+    with {:ok, ch} <- Channels.resolve(ref),
+         :ok <- Channels.authorize_read(ch, state.principal) do
+      {:ok, replay} =
+        if MapSet.member?(state.channel_subscriptions, ch.channel_id) do
+          msgs =
+            if is_integer(since_seq),
+              do:
+                Store.list_channel_messages(ch.channel_id, since_seq, @max_channel_replay_events),
+              else: []
+
+          {:ok, msgs}
+        else
+          EventBus.subscribe_channel(ch.channel_id,
+            since_seq: since_seq,
+            limit: @max_channel_replay_events
+          )
+        end
+
+      ack =
+        reply_ok(frame, %{
+          "channel_id" => ch.channel_id,
+          "channel_name" => ch.name,
+          "replayed" => length(replay)
+        })
+
+      replay_frames = Enum.map(replay, &encode_frame/1)
+
+      {[ack | replay_frames],
+       %{
+         state
+         | channel_subscriptions: MapSet.put(state.channel_subscriptions, ch.channel_id)
+       }}
+    else
+      {:error, reason} -> {[reply_err(frame, format_err(reason))], state}
     end
+  end
+
+  defp handle_frame(%{"type" => "unsubscribe_channel", "channel_id" => ref} = frame, state)
+       when is_binary(ref) do
+    channel_id =
+      case Channels.resolve(ref) do
+        {:ok, %{channel_id: cid}} -> cid
+        _ -> ref
+      end
+
+    EventBus.unsubscribe_channel(channel_id)
+
+    {[reply_ok(frame, %{"channel_id" => channel_id})],
+     %{state | channel_subscriptions: MapSet.delete(state.channel_subscriptions, channel_id)}}
   end
 
   defp handle_frame(frame, state) do
@@ -508,6 +787,9 @@ defmodule OxRuntime.Gateway.Socket do
   end
 
   # -- Helpers --
+
+  defp format_err(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp format_err(reason), do: inspect(reason)
 
   defp require_operator(frame, state, fun) do
     if Auth.operator?(state.principal) do

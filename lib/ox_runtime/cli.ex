@@ -14,7 +14,10 @@ defmodule OxRuntime.CLI do
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["status", "<name-or-id>"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["events", "<name-or-id>", "--since", "0"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["send", "<name-or-id>", "hello"])'
-      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["chat", "<name-or-id>"])'
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["chat", "<name-or-id-or-#channel>"])'
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["channels"])'
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["channel", "create", "finops", "--agents", "architect,analyst"])'
+      /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["channel", "invite", "finops", "user:bob"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["approve", "<name-or-id>", "<effect_id>"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["deny", "<name-or-id>", "<effect_id>"])'
       /app/bin/ox_runtime eval 'OxRuntime.CLI.main(["stop", "<name-or-id>"])'
@@ -54,6 +57,12 @@ defmodule OxRuntime.CLI do
           allow_s3_prefixes: :keep,
           allow_s3_write_prefixes: :keep,
           allow_regions: :keep,
+          topic: :string,
+          private: :boolean,
+          agents: :keep,
+          members: :keep,
+          trigger: :string,
+          max_hops: :integer,
           no_approval: :boolean,
           no_chat: :boolean
         ]
@@ -138,11 +147,11 @@ defmodule OxRuntime.CLI do
 
   defp run_uds(args, opts) do
     socket_path =
-      opts[:socket] ||
-        System.get_env("OX_RUNTIME_SOCKET_PATH") ||
+      non_empty_string(opts[:socket]) ||
+        non_empty_string(System.get_env("OX_RUNTIME_SOCKET_PATH")) ||
         default_socket_path()
 
-    from_addr = opts[:from] || "operator:cli"
+    from_addr = non_empty_string(opts[:from]) || "operator:cli"
 
     case args do
       ["new"] ->
@@ -234,6 +243,64 @@ defmodule OxRuntime.CLI do
         end)
 
       ["chat", target] ->
+        TerminalChat.attach(target, Keyword.merge(opts, socket: socket_path, from: from_addr))
+
+      ["channels"] ->
+        run_uds(["channel", "list"], opts)
+
+      ["channel", "list"] ->
+        with_socket(socket_path, fn sock ->
+          case Client.request(sock, %{"type" => "channel.list", "from" => from_addr}) do
+            {:ok, %{"ok" => true, "channels" => channels}} ->
+              print_channels(channels)
+              :ok
+
+            other ->
+              report_error("channel list", other)
+          end
+        end)
+
+      ["channel", "create", name] ->
+        frame = build_channel_create_frame(name, from_addr, opts)
+
+        with_socket(socket_path, fn sock ->
+          case Client.request(sock, frame, 15_000) do
+            {:ok, %{"ok" => true, "channel" => ch}} ->
+              IO.puts("##{ch["name"]} (#{ch["channel_id"]})")
+              :ok
+
+            other ->
+              report_error("channel create", other)
+          end
+        end)
+
+      ["channel", "invite", channel, member] ->
+        frame = %{
+          "type" => "channel.add_member",
+          "from" => from_addr,
+          "channel_id" => channel,
+          "member" => member,
+          "trigger_mode" => opts[:trigger] || "auto"
+        }
+
+        with_socket(socket_path, fn sock ->
+          case Client.request(sock, frame, 15_000) do
+            {:ok, %{"ok" => true, "member" => m}} ->
+              IO.puts(
+                "invited #{m["display_name"]} (#{m["member_type"]}, trigger=#{m["trigger_mode"]})"
+              )
+
+              :ok
+
+            other ->
+              report_error("channel invite", other)
+          end
+        end)
+
+      ["channel", "join", channel] ->
+        target =
+          if String.starts_with?(channel, ["#", "chn_"]), do: channel, else: "#" <> channel
+
         TerminalChat.attach(target, Keyword.merge(opts, socket: socket_path, from: from_addr))
 
       ["send", agent_id | text_parts] when text_parts != [] ->
@@ -397,6 +464,42 @@ defmodule OxRuntime.CLI do
     end)
   end
 
+  defp print_channels([]), do: IO.puts("(no channels)")
+
+  defp print_channels(channels) do
+    Enum.each(channels, fn ch ->
+      members = Enum.map_join(ch["members"] || [], ", ", & &1["display_name"])
+
+      IO.puts(
+        "##{ch["name"]}\t#{ch["channel_id"]}\t#{ch["visibility"]}\tmsgs=#{ch["last_seq"]}\t[#{members}]"
+      )
+    end)
+  end
+
+  defp build_channel_create_frame(name, from_addr, opts) do
+    %{
+      "type" => "channel.create",
+      "from" => from_addr,
+      "name" => name,
+      "topic" => opts[:topic] || "",
+      "visibility" => if(opts[:private], do: "private", else: "public"),
+      "agents" => csv_opts(opts, :agents),
+      "members" => csv_opts(opts, :members)
+    }
+    |> then(fn m ->
+      if is_integer(opts[:max_hops]), do: Map.put(m, "max_hops", opts[:max_hops]), else: m
+    end)
+  end
+
+  defp csv_opts(opts, key) do
+    opts
+    |> Keyword.get_values(key)
+    |> Enum.flat_map(&String.split(&1, ","))
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+  end
+
   defp report_error(cmd, {:ok, %{"ok" => false, "error" => err}}) do
     IO.puts(:stderr, "#{cmd} failed: #{err}")
     {:error, err}
@@ -423,7 +526,11 @@ defmodule OxRuntime.CLI do
       status <name-or-id>
       events <name-or-id> [--since <seq>]
       send <name-or-id> <text>
-      chat <name-or-id> [--since <seq>]   (works over both local UDS and remote --url WebSocket)
+      chat <name-or-id-or-#channel> [--since <seq>]   (works over both local UDS and remote --url WebSocket)
+      channels
+      channel create <name> [--topic TEXT] [--private] [--agents a,b] [--members user:bob]
+      channel invite <channel> <agent-or-user> [--trigger auto|always|mention|muted]
+      channel join <channel>
       approve <name-or-id> <effect_id>
       deny <name-or-id> <effect_id>
       stop <name-or-id>
@@ -446,6 +553,12 @@ defmodule OxRuntime.CLI do
         TerminalChat.wizard(Keyword.merge(opts, url: raw_url, token: token))
 
       ["chat", target] ->
+        TerminalChat.attach(target, Keyword.merge(opts, url: raw_url, token: token))
+
+      ["channel", "join", channel] ->
+        target =
+          if String.starts_with?(channel, ["#", "chn_"]), do: channel, else: "#" <> channel
+
         TerminalChat.attach(target, Keyword.merge(opts, url: raw_url, token: token))
 
       _ ->
@@ -563,6 +676,61 @@ defmodule OxRuntime.CLI do
 
           other ->
             report_error("stop", other)
+        end
+
+      ["channels"] ->
+        run_http_rest(base_url, token, ["channel", "list"], opts)
+
+      ["channel", "list"] ->
+        case http_json(:get, "#{base_url}/v0/channels", token, nil) do
+          {:ok, %{"ok" => true, "channels" => channels}} ->
+            print_channels(channels)
+            :ok
+
+          other ->
+            report_error("channel list", other)
+        end
+
+      ["channel", "create", name] ->
+        body =
+          %{
+            "name" => name,
+            "topic" => opts[:topic] || "",
+            "visibility" => if(opts[:private], do: "private", else: "public"),
+            "agents" => csv_opts(opts, :agents),
+            "members" => csv_opts(opts, :members)
+          }
+          |> then(fn m ->
+            if is_integer(opts[:max_hops]), do: Map.put(m, "max_hops", opts[:max_hops]), else: m
+          end)
+
+        case http_json(:post, "#{base_url}/v0/channels", token, body) do
+          {:ok, %{"ok" => true, "channel" => ch}} ->
+            IO.puts("##{ch["name"]} (#{ch["channel_id"]})")
+            :ok
+
+          other ->
+            report_error("channel create", other)
+        end
+
+      ["channel", "invite", channel, member] ->
+        url = "#{base_url}/v0/channels/#{encode_segment(channel)}/members"
+
+        body = %{
+          "member" => member,
+          "trigger_mode" => opts[:trigger] || "auto"
+        }
+
+        case http_json(:post, url, token, body) do
+          {:ok, %{"ok" => true, "member" => m}} ->
+            IO.puts(
+              "invited #{m["display_name"]} (#{m["member_type"]}, trigger=#{m["trigger_mode"]})"
+            )
+
+            :ok
+
+          other ->
+            report_error("channel invite", other)
         end
 
       _ ->

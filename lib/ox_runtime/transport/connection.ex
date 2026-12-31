@@ -5,7 +5,7 @@ defmodule OxRuntime.Transport.Connection do
 
   use GenServer
 
-  alias OxRuntime.{CapabilityProxy, EventBus, ID, Store}
+  alias OxRuntime.{CapabilityProxy, Channels, EventBus, ID, Store}
 
   @max_buffer_bytes 16 * 1024 * 1024
   @max_replay_events 5_000
@@ -21,12 +21,20 @@ defmodule OxRuntime.Transport.Connection do
 
   @impl true
   def init(socket) do
-    {:ok, %{socket: socket, buffer: "", subscriptions: MapSet.new(), addresses: MapSet.new()}}
+    {:ok,
+     %{
+       socket: socket,
+       buffer: "",
+       subscriptions: MapSet.new(),
+       channel_subscriptions: MapSet.new(),
+       addresses: MapSet.new()
+     }}
   end
 
   @impl true
   def terminate(_reason, state) do
     Enum.each(state.subscriptions, &EventBus.unsubscribe/1)
+    Enum.each(state.channel_subscriptions, &EventBus.unsubscribe_channel/1)
     Enum.each(state.addresses, &EventBus.unsubscribe_address/1)
     :gen_tcp.close(state.socket)
     :ok
@@ -104,6 +112,11 @@ defmodule OxRuntime.Transport.Connection do
 
   def handle_info({:ox_message, message}, %{socket: socket} = state) do
     send_frame(socket, message)
+    {:noreply, state}
+  end
+
+  def handle_info({:ox_channel_event, event}, %{socket: socket} = state) do
+    send_frame(socket, event)
     {:noreply, state}
   end
 
@@ -456,12 +469,215 @@ defmodule OxRuntime.Transport.Connection do
     state
   end
 
+  # -- Channel frames (parity with Gateway.Socket) --
+
+  defp handle_frame(%{"type" => "channel.create"} = frame, state) do
+    from = resolve_uds_principal(frame)
+
+    case Channels.create(frame, from) do
+      {:ok, ch} -> reply_ok(state.socket, frame, %{"channel" => Channels.serialize(ch)})
+      {:error, reason} -> reply_err(state.socket, frame, format_err(reason))
+    end
+
+    state
+  end
+
+  defp handle_frame(%{"type" => "channel.list"} = frame, state) do
+    from = resolve_uds_principal(frame)
+    channels = Channels.list_for_principal(from) |> Enum.map(&Channels.serialize/1)
+    reply_ok(state.socket, frame, %{"channels" => channels})
+    state
+  end
+
+  defp handle_frame(%{"type" => "channel.get", "channel_id" => ref} = frame, state)
+       when is_binary(ref) do
+    from = resolve_uds_principal(frame)
+
+    case Channels.get_for_principal(ref, from) do
+      {:ok, ch} -> reply_ok(state.socket, frame, %{"channel" => Channels.serialize(ch)})
+      {:error, reason} -> reply_err(state.socket, frame, format_err(reason))
+    end
+
+    state
+  end
+
+  defp handle_frame(%{"type" => type, "channel_id" => ref} = frame, state)
+       when type in ["channel.add_member", "channel.join"] and is_binary(ref) do
+    from = resolve_uds_principal(frame)
+
+    member_ref =
+      Map.get(frame, "member") || Map.get(frame, "member_id") || Map.get(frame, "agent") || from
+
+    if is_binary(member_ref) do
+      case Channels.add_member(ref, member_ref, frame, from) do
+        {:ok, m} -> reply_ok(state.socket, frame, %{"member" => m})
+        {:error, reason} -> reply_err(state.socket, frame, format_err(reason))
+      end
+    else
+      reply_err(state.socket, frame, "missing_member")
+    end
+
+    state
+  end
+
+  defp handle_frame(%{"type" => "channel.remove_member", "channel_id" => ref} = frame, state)
+       when is_binary(ref) do
+    from = resolve_uds_principal(frame)
+
+    member_ref =
+      Map.get(frame, "member") || Map.get(frame, "member_id") || Map.get(frame, "agent")
+
+    if is_binary(member_ref) and String.trim(member_ref) != "" do
+      case Channels.remove_member(ref, member_ref, from) do
+        :ok -> reply_ok(state.socket, frame, %{"removed" => true})
+        {:error, reason} -> reply_err(state.socket, frame, format_err(reason))
+      end
+    else
+      reply_err(state.socket, frame, "missing_member")
+    end
+
+    state
+  end
+
+  defp handle_frame(%{"type" => "channel.messages", "channel_id" => ref} = frame, state)
+       when is_binary(ref) do
+    from = resolve_uds_principal(frame)
+
+    since_seq =
+      case Map.get(frame, "since_seq", 0) do
+        n when is_integer(n) and n >= 0 -> n
+        _ -> 0
+      end
+
+    limit =
+      case Map.get(frame, "limit", 200) do
+        n when is_integer(n) and n > 0 -> min(n, @max_replay_events)
+        _ -> 200
+      end
+
+    case Channels.list_messages(ref, from, since_seq, limit) do
+      {:ok, ch, msgs} ->
+        reply_ok(state.socket, frame, %{
+          "channel_id" => ch.channel_id,
+          "channel_name" => ch.name,
+          "messages" => msgs
+        })
+
+      {:error, reason} ->
+        reply_err(state.socket, frame, format_err(reason))
+    end
+
+    state
+  end
+
+  defp handle_frame(%{"type" => "channel.post", "channel_id" => ref} = frame, state)
+       when is_binary(ref) do
+    from = resolve_uds_principal(frame)
+
+    text =
+      case frame do
+        %{"text" => t} when is_binary(t) -> t
+        %{"body" => %{"text" => t}} when is_binary(t) -> t
+        _ -> nil
+      end
+
+    delivery = Map.get(frame, "delivery", "queue")
+
+    cond do
+      not is_binary(text) or String.trim(text) == "" ->
+        reply_err(state.socket, frame, "missing_message_text")
+
+      delivery not in ["queue", "interrupt"] ->
+        reply_err(state.socket, frame, "invalid_delivery")
+
+      true ->
+        case Channels.post_human_message(ref, from, text, delivery: delivery) do
+          {:ok, ev} -> reply_ok(state.socket, frame, %{"message" => ev})
+          {:error, reason} -> reply_err(state.socket, frame, format_err(reason))
+        end
+    end
+
+    state
+  end
+
+  defp handle_frame(%{"type" => "subscribe_channel", "channel_id" => ref} = frame, state)
+       when is_binary(ref) do
+    from = resolve_uds_principal(frame)
+
+    since_seq =
+      case Map.get(frame, "since_seq", nil) do
+        n when is_integer(n) and n >= 0 -> n
+        _ -> nil
+      end
+
+    with {:ok, ch} <- Channels.resolve(ref),
+         :ok <- Channels.authorize_read(ch, from) do
+      {:ok, replay} =
+        if MapSet.member?(state.channel_subscriptions, ch.channel_id) do
+          msgs =
+            if is_integer(since_seq),
+              do: Store.list_channel_messages(ch.channel_id, since_seq, @max_replay_events),
+              else: []
+
+          {:ok, msgs}
+        else
+          EventBus.subscribe_channel(ch.channel_id,
+            since_seq: since_seq,
+            limit: @max_replay_events
+          )
+        end
+
+      reply_ok(state.socket, frame, %{
+        "channel_id" => ch.channel_id,
+        "channel_name" => ch.name,
+        "replayed" => length(replay)
+      })
+
+      Enum.each(replay, fn ev -> send_frame(state.socket, ev) end)
+      %{state | channel_subscriptions: MapSet.put(state.channel_subscriptions, ch.channel_id)}
+    else
+      {:error, reason} ->
+        reply_err(state.socket, frame, format_err(reason))
+        state
+    end
+  end
+
+  defp handle_frame(%{"type" => "unsubscribe_channel", "channel_id" => ref} = frame, state)
+       when is_binary(ref) do
+    channel_id =
+      case Channels.resolve(ref) do
+        {:ok, %{channel_id: cid}} -> cid
+        _ -> ref
+      end
+
+    EventBus.unsubscribe_channel(channel_id)
+    reply_ok(state.socket, frame, %{"channel_id" => channel_id})
+    %{state | channel_subscriptions: MapSet.delete(state.channel_subscriptions, channel_id)}
+  end
+
   defp handle_frame(frame, state) do
     reply_err(state.socket, frame, "unsupported_frame_type")
     state
   end
 
   # -- Helpers --
+
+  defp format_err(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp format_err({tag, _}) when is_atom(tag), do: Atom.to_string(tag)
+  defp format_err(reason), do: inspect(reason)
+
+  defp resolve_uds_principal(frame) do
+    case Map.get(frame, "from") do
+      s when is_binary(s) ->
+        case String.trim(s) do
+          "" -> "operator:local"
+          trimmed -> trimmed
+        end
+
+      _ ->
+        "operator:local"
+    end
+  end
 
   defp serialize_agent(a) do
     %{

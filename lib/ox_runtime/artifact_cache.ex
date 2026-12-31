@@ -69,6 +69,12 @@ defmodule OxRuntime.ArtifactCache do
     GenServer.call(server, :list)
   end
 
+  @spec stats(keyword()) :: %{count: non_neg_integer(), total_bytes: non_neg_integer()}
+  def stats(opts \\ []) do
+    server = Keyword.get(opts, :server, __MODULE__)
+    GenServer.call(server, :stats)
+  end
+
   @spec get_compiled(String.t(), keyword()) ::
           {:ok, %{sha256: String.t(), bytes: binary()}} | :miss
   def get_compiled(cache_key, opts \\ []) when is_binary(cache_key) do
@@ -221,6 +227,26 @@ defmodule OxRuntime.ArtifactCache do
       end
 
     {:reply, hashes, state}
+  end
+
+  def handle_call(:stats, _from, %{dir: dir} = state) do
+    {count, total_bytes} =
+      case File.ls(dir) do
+        {:ok, files} ->
+          files
+          |> Enum.filter(&String.ends_with?(&1, ".wasm"))
+          |> Enum.reduce({0, 0}, fn fname, {cnt, bytes} ->
+            case File.stat(Path.join(dir, fname)) do
+              {:ok, %{size: sz}} -> {cnt + 1, bytes + sz}
+              _ -> {cnt + 1, bytes}
+            end
+          end)
+
+        {:error, _} ->
+          {0, 0}
+      end
+
+    {:reply, %{count: count, total_bytes: total_bytes}, state}
   end
 
   def handle_call({:get_compiled, cache_key}, _from, state) do

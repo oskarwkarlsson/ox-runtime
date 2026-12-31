@@ -158,6 +158,8 @@ Closing the terminal detaches the subscriber—**the agent keeps living, process
 
 In addition to messaging/subscribing, transport clients can issue lightweight RPC requests (operator principals `operator:*` are required on mutating/control endpoints over the remote HTTP/WS gateway):
 
+- `channel.create` / `channel.list` / `channel.get` / `channel.add_member` / `channel.remove_member` / `channel.messages` / `channel.post` — manage persisted multi-user, multi-agent rooms (`#name` / `chn_<ulid>`) with `public`/`private` visibility, per-agent `trigger_mode` (`auto` | `always` | `mention` | `muted`), and anti-loop `max_hops` guards.
+- `subscribe_channel` / `unsubscribe_channel` — stream persisted `channel.message` events and live ephemeral `channel.stream.delta`, `channel.tool.*`, and `channel.approval.*` activity to all human participants in a room.
 - `agent.create` — create a named agent from a built-in preset (`architect`, `analyst`, `data-analyst`, `chat`, `researcher`, `aws-operator`) and prompt without manually uploading `.wasm` (`operator:*` only on remote gateway; owner bound to authenticated principal).
 - `agent.spawn` — register a low-level manifest spec, instantiate artifact, emit `lifecycle.started` (`operator:*` only).
 - `agent.get` / `agent.list` / `agent.status` / `agent.events` — inspect lifecycle state, current artifact version, persisted events, usage, and pending approvals (read-only; does not wake hibernated agents).

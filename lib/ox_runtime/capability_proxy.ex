@@ -252,7 +252,14 @@ defmodule OxRuntime.CapabilityProxy do
         |> Map.put("approved", true)
 
       "history.search" ->
-        execute_history_search(agent_id, caps, effect_id, input, emit_event_fn)
+        execute_history_search(
+          agent_id,
+          caps,
+          effect_id,
+          input,
+          emit_event_fn,
+          Map.get(effect, "channel_id")
+        )
         |> Map.put("approved", true)
 
       _ ->
@@ -341,7 +348,10 @@ defmodule OxRuntime.CapabilityProxy do
     kind = Map.get(effect, "kind", "")
     effect_id = safe_effect_id(Map.get(effect, "effect_id"))
     input = Map.get(effect, "input", %{})
-    normalized = %{"effect_id" => effect_id, "kind" => kind, "input" => input}
+
+    normalized =
+      %{"effect_id" => effect_id, "kind" => kind, "input" => input}
+      |> maybe_put_channel_id(Map.get(effect, "channel_id"))
 
     cond do
       not granted?(caps, kind) ->
@@ -472,7 +482,14 @@ defmodule OxRuntime.CapabilityProxy do
 
       kind == "history.search" ->
         result_body =
-          execute_history_search(agent_meta.agent_id, caps, effect_id, input, emit_event_fn)
+          execute_history_search(
+            agent_meta.agent_id,
+            caps,
+            effect_id,
+            input,
+            emit_event_fn,
+            Map.get(normalized, "channel_id")
+          )
 
         [{:immediate_result, effect_id, "history.search", result_body}]
 
@@ -725,36 +742,71 @@ defmodule OxRuntime.CapabilityProxy do
         })
 
       is_binary(to) and to != "" and target_allowed?(to, allow) ->
-        msg = %{
-          "v" => 0,
-          "type" => "message",
-          "id" => ID.generate("msg"),
-          "from" => agent_id,
-          "to" => to,
-          "kind" => msg_kind,
-          "reply_to" => Map.get(input, "reply_to"),
-          "body" => Map.get(input, "body", %{}),
-          "ts_ms" => System.system_time(:millisecond)
-        }
+        cond do
+          String.starts_with?(to, "channel:") ->
+            channel_ref = String.replace_prefix(to, "channel:", "")
+            body = Map.get(input, "body", %{})
+            text = if is_map(body), do: Map.get(body, "text"), else: nil
 
-        emit_event_fn.(msg["kind"], %{
-          "effect_id" => effect_id,
-          "from" => agent_id,
-          "to" => to,
-          "body" => msg["body"]
-        })
+            if not is_binary(text) do
+              emit_event_fn.("capability.denied", %{
+                "effect_id" => effect_id,
+                "kind" => "send_message",
+                "reason" => "channel post requires string body.text"
+              })
+            else
+              case OxRuntime.Channels.post_agent_message(channel_ref, agent_id, text) do
+                {:ok, ev} ->
+                  emit_event_fn.(msg_kind, %{
+                    "effect_id" => effect_id,
+                    "from" => agent_id,
+                    "to" => to,
+                    "channel_id" => ev["channel_id"],
+                    "channel_seq" => ev["seq"],
+                    "body" => body
+                  })
 
-        if String.starts_with?(to, "agt_") do
-          if Process.whereis(OxRuntime.TaskSupervisor) do
-            _ =
-              Task.Supervisor.start_child(OxRuntime.TaskSupervisor, fn ->
-                _ = OxRuntime.send_message(to, msg)
-              end)
-          else
-            _ = Task.start(fn -> _ = OxRuntime.send_message(to, msg) end)
-          end
-        else
-          EventBus.deliver_to_address(to, msg)
+                {:error, reason} ->
+                  emit_event_fn.("capability.denied", %{
+                    "effect_id" => effect_id,
+                    "kind" => "send_message",
+                    "reason" => "channel post denied (#{inspect(reason)})"
+                  })
+              end
+            end
+
+          true ->
+            msg = %{
+              "v" => 0,
+              "type" => "message",
+              "id" => ID.generate("msg"),
+              "from" => agent_id,
+              "to" => to,
+              "kind" => msg_kind,
+              "reply_to" => Map.get(input, "reply_to"),
+              "body" => Map.get(input, "body", %{}),
+              "ts_ms" => System.system_time(:millisecond)
+            }
+
+            emit_event_fn.(msg["kind"], %{
+              "effect_id" => effect_id,
+              "from" => agent_id,
+              "to" => to,
+              "body" => msg["body"]
+            })
+
+            if String.starts_with?(to, "agt_") do
+              if Process.whereis(OxRuntime.TaskSupervisor) do
+                _ =
+                  Task.Supervisor.start_child(OxRuntime.TaskSupervisor, fn ->
+                    _ = OxRuntime.send_message(to, msg)
+                  end)
+              else
+                _ = Task.start(fn -> _ = OxRuntime.send_message(to, msg) end)
+              end
+            else
+              EventBus.deliver_to_address(to, msg)
+            end
         end
 
       true ->
@@ -940,6 +992,7 @@ defmodule OxRuntime.CapabilityProxy do
     message.
     stream.
     step.
+    channel.
   )
 
   @doc false
@@ -1220,7 +1273,14 @@ defmodule OxRuntime.CapabilityProxy do
     end
   end
 
-  defp execute_history_search(agent_id, caps, effect_id, input, emit_event_fn) do
+  defp execute_history_search(
+         agent_id,
+         caps,
+         effect_id,
+         input,
+         emit_event_fn,
+         scope_channel_id
+       ) do
     grant = Map.get(caps, "history.read", %{})
     max_results = min(Map.get(grant, "max_results", 50), 50)
     allow_kinds = Map.get(grant, "allow_kinds", ["*"])
@@ -1250,12 +1310,15 @@ defmodule OxRuntime.CapabilityProxy do
       if "*" not in allow_kinds and effective_kinds == [] do
         []
       else
-        # Host ALWAYS binds agent_id strictly to the calling actor (no cross-agent log inspection).
+        # Host ALWAYS binds agent_id strictly to the calling actor (no cross-agent log inspection),
+        # and when invoked from inside a channel, excludes other channels' & operator DM transcripts.
         Store.search_events(agent_id, query,
           kinds: effective_kinds,
           since_seq: since_seq,
-          limit: req_limit
+          limit: if(is_binary(scope_channel_id), do: min(req_limit * 3, 150), else: req_limit)
         )
+        |> filter_events_for_channel_scope(scope_channel_id)
+        |> Enum.take(req_limit)
       end
 
     emit_event_fn.("effect.completed", %{
@@ -1272,6 +1335,35 @@ defmodule OxRuntime.CapabilityProxy do
       "count" => length(events)
     }
   end
+
+  defp filter_events_for_channel_scope(events, nil), do: events
+
+  defp filter_events_for_channel_scope(events, scope_ch_id) when is_binary(scope_ch_id) do
+    Enum.filter(events, fn ev ->
+      kind = ev["kind"]
+      payload = ev["payload"] || %{}
+
+      cond do
+        kind in ["message.received", "chat.message", "actor.message"] ->
+          ev_ch =
+            payload["channel_id"] ||
+              get_in(payload, ["body", "channel_id"]) ||
+              extract_channel_from_to(payload["to"])
+
+          ev_ch == scope_ch_id
+
+        kind in ["approval.requested", "approval.resolved"] ->
+          payload["channel_id"] == scope_ch_id
+
+        true ->
+          ev_ch = payload["channel_id"]
+          is_nil(ev_ch) or ev_ch == scope_ch_id
+      end
+    end)
+  end
+
+  defp extract_channel_from_to("channel:" <> cid), do: cid
+  defp extract_channel_from_to(_), do: nil
 
   defp memory_error(effect_id, kind, reason, emit_event_fn) do
     emit_event_fn.("effect.completed", %{
@@ -1466,6 +1558,9 @@ defmodule OxRuntime.CapabilityProxy do
     do: eid
 
   defp safe_effect_id(_), do: ID.generate("eff")
+
+  defp maybe_put_channel_id(map, "chn_" <> _ = cid), do: Map.put(map, "channel_id", cid)
+  defp maybe_put_channel_id(map, _), do: map
 
   defp effective_grant(cap_key, grant, parent_agent_id \\ nil)
 

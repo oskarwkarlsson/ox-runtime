@@ -487,7 +487,7 @@ defmodule OxRuntime.AgentServer do
         # Already cancelled via interrupt; ignore stale completion.
         {:noreply, state}
 
-      {%{ref: ref}, remaining_tasks} ->
+      {%{ref: ref} = task_entry, remaining_tasks} ->
         Process.demonitor(ref, [:flush])
         state = %{state | in_flight_tasks: remaining_tasks}
 
@@ -502,6 +502,16 @@ defmodule OxRuntime.AgentServer do
           "payload" => %{},
           "ts_ms" => System.system_time(:millisecond)
         })
+
+        if ch_id = Map.get(task_entry, :channel_id) do
+          OxRuntime.Channels.publish_agent_activity(
+            ch_id,
+            state.agent_id,
+            state.spec["name"],
+            "channel.stream.end",
+            %{"stream_id" => effect_id}
+          )
+        end
 
         {body, state} =
           case result do
@@ -569,7 +579,7 @@ defmodule OxRuntime.AgentServer do
       {nil, _} ->
         {:noreply, state}
 
-      {%{ref: ref}, remaining_tasks} ->
+      {%{ref: ref} = task_entry, remaining_tasks} ->
         Process.demonitor(ref, [:flush])
         state = %{state | in_flight_tasks: remaining_tasks}
 
@@ -637,6 +647,16 @@ defmodule OxRuntime.AgentServer do
 
               {_ev, state} = emit_and_track(state, "effect.completed", completed_payload)
 
+              if ch_id = Map.get(task_entry, :channel_id) do
+                OxRuntime.Channels.publish_agent_activity(
+                  ch_id,
+                  state.agent_id,
+                  state.spec["name"],
+                  "channel.tool.completed",
+                  Map.put_new(completed_payload, "status", "ok")
+                )
+              end
+
               result_body =
                 res
                 |> Map.merge(extra_fields)
@@ -654,13 +674,24 @@ defmodule OxRuntime.AgentServer do
               event_kind =
                 if err["status"] == "denied", do: "capability.denied", else: "effect.completed"
 
-              {_ev, state} =
-                emit_and_track(state, event_kind, %{
-                  "effect_id" => effect_id,
-                  "kind" => kind,
-                  "status" => err["status"],
-                  "reason" => err["reason"]
-                })
+              err_payload = %{
+                "effect_id" => effect_id,
+                "kind" => kind,
+                "status" => err["status"],
+                "reason" => err["reason"]
+              }
+
+              {_ev, state} = emit_and_track(state, event_kind, err_payload)
+
+              if ch_id = Map.get(task_entry, :channel_id) do
+                OxRuntime.Channels.publish_agent_activity(
+                  ch_id,
+                  state.agent_id,
+                  state.spec["name"],
+                  "channel.tool.completed",
+                  err_payload
+                )
+              end
 
               result_body =
                 err
@@ -689,7 +720,7 @@ defmodule OxRuntime.AgentServer do
       {nil, _} ->
         {:noreply, state}
 
-      {%{ref: ref}, remaining_tasks} ->
+      {%{ref: ref} = task_entry, remaining_tasks} ->
         Process.demonitor(ref, [:flush])
         state = %{state | in_flight_tasks: remaining_tasks}
 
@@ -706,12 +737,23 @@ defmodule OxRuntime.AgentServer do
                   "spawn_depth" => depth
                 })
 
-              {_ev, state} =
-                emit_and_track(state, "effect.completed", %{
-                  "effect_id" => effect_id,
-                  "kind" => "actor.spawn",
-                  "child_agent_id" => child_id
-                })
+              completed_payload = %{
+                "effect_id" => effect_id,
+                "kind" => "actor.spawn",
+                "child_agent_id" => child_id
+              }
+
+              {_ev, state} = emit_and_track(state, "effect.completed", completed_payload)
+
+              if ch_id = Map.get(task_entry, :channel_id) do
+                OxRuntime.Channels.publish_agent_activity(
+                  ch_id,
+                  state.agent_id,
+                  state.spec["name"],
+                  "channel.tool.completed",
+                  Map.put(completed_payload, "status", "ok")
+                )
+              end
 
               result_body =
                 extra_fields
@@ -732,13 +774,24 @@ defmodule OxRuntime.AgentServer do
               state = %{state | spawned_children: max(0, state.spawned_children - 1)}
               reason_str = if is_binary(reason), do: reason, else: inspect(reason)
 
-              {_ev, state} =
-                emit_and_track(state, "effect.completed", %{
-                  "effect_id" => effect_id,
-                  "kind" => "actor.spawn",
-                  "status" => "error",
-                  "reason" => reason_str
-                })
+              err_payload = %{
+                "effect_id" => effect_id,
+                "kind" => "actor.spawn",
+                "status" => "error",
+                "reason" => reason_str
+              }
+
+              {_ev, state} = emit_and_track(state, "effect.completed", err_payload)
+
+              if ch_id = Map.get(task_entry, :channel_id) do
+                OxRuntime.Channels.publish_agent_activity(
+                  ch_id,
+                  state.agent_id,
+                  state.spec["name"],
+                  "channel.tool.completed",
+                  err_payload
+                )
+              end
 
               result_body =
                 extra_fields
@@ -795,7 +848,7 @@ defmodule OxRuntime.AgentServer do
       nil ->
         {:noreply, state}
 
-      {effect_id, %{kind: kind}} ->
+      {effect_id, %{kind: kind} = task_entry} ->
         state = %{state | in_flight_tasks: Map.delete(state.in_flight_tasks, effect_id)}
 
         state =
@@ -807,13 +860,50 @@ defmodule OxRuntime.AgentServer do
 
         reason_str = inspect(reason)
 
-        {_ev, state} =
-          emit_and_track(state, "effect.completed", %{
-            "effect_id" => effect_id,
-            "kind" => kind,
-            "status" => "error",
-            "reason" => reason_str
+        if kind == "llm.invoke" do
+          EventBus.publish(state.agent_id, %{
+            "v" => 0,
+            "type" => "event",
+            "agent_id" => state.agent_id,
+            "seq" => state.seq,
+            "stream_id" => effect_id,
+            "persisted" => false,
+            "kind" => "stream.end",
+            "payload" => %{"reason" => reason_str},
+            "ts_ms" => System.system_time(:millisecond)
           })
+
+          if ch_id = Map.get(task_entry, :channel_id) do
+            OxRuntime.Channels.publish_agent_activity(
+              ch_id,
+              state.agent_id,
+              state.spec["name"],
+              "channel.stream.end",
+              %{"stream_id" => effect_id, "reason" => reason_str}
+            )
+          end
+        end
+
+        err_payload = %{
+          "effect_id" => effect_id,
+          "kind" => kind,
+          "status" => "error",
+          "reason" => reason_str
+        }
+
+        {_ev, state} = emit_and_track(state, "effect.completed", err_payload)
+
+        if kind != "llm.invoke" do
+          if ch_id = Map.get(task_entry, :channel_id) do
+            OxRuntime.Channels.publish_agent_activity(
+              ch_id,
+              state.agent_id,
+              state.spec["name"],
+              "channel.tool.completed",
+              err_payload
+            )
+          end
+        end
 
         effect_msg =
           effect_result_message(state.agent_id, effect_id, %{
@@ -871,6 +961,21 @@ defmodule OxRuntime.AgentServer do
             "decision" => decision,
             "from" => from
           })
+
+        if ch_id = Map.get(effect, "channel_id") do
+          OxRuntime.Channels.publish_agent_activity(
+            ch_id,
+            state.agent_id,
+            state.spec["name"],
+            "channel.approval.resolved",
+            %{
+              "effect_id" => effect_id,
+              "kind" => effect["kind"],
+              "decision" => decision,
+              "from" => from
+            }
+          )
+        end
 
         state = %{state | pending_approvals: remaining}
 
@@ -961,6 +1066,21 @@ defmodule OxRuntime.AgentServer do
                 end)
 
               state = %{state | seq: Process.delete(seq_key) || state.seq}
+
+              if ch_id = Map.get(effect, "channel_id") do
+                OxRuntime.Channels.publish_agent_activity(
+                  ch_id,
+                  state.agent_id,
+                  state.spec["name"],
+                  "channel.tool.completed",
+                  %{
+                    "effect_id" => effect_id,
+                    "kind" => effect["kind"],
+                    "status" => Map.get(result_body, "status", "ok")
+                  }
+                )
+              end
+
               effect_msg = effect_result_message(state.agent_id, effect_id, result_body)
 
               case run_step(state, effect_msg) do
@@ -1060,9 +1180,48 @@ defmodule OxRuntime.AgentServer do
 
   defp cancel_in_flight(state, reason) do
     state =
-      Enum.reduce(state.in_flight_tasks, state, fn {eff_id, %{pid: pid, ref: ref}}, acc ->
+      Enum.reduce(state.in_flight_tasks, state, fn {eff_id, %{pid: pid, ref: ref} = entry}, acc ->
         Process.demonitor(ref, [:flush])
         terminate_task(pid)
+
+        if Map.get(entry, :kind) == "llm.invoke" do
+          EventBus.publish(acc.agent_id, %{
+            "v" => 0,
+            "type" => "event",
+            "agent_id" => acc.agent_id,
+            "seq" => acc.seq,
+            "stream_id" => eff_id,
+            "persisted" => false,
+            "kind" => "stream.end",
+            "payload" => %{"reason" => reason},
+            "ts_ms" => System.system_time(:millisecond)
+          })
+
+          if ch_id = Map.get(entry, :channel_id) do
+            OxRuntime.Channels.publish_agent_activity(
+              ch_id,
+              acc.agent_id,
+              acc.spec["name"],
+              "channel.stream.end",
+              %{"stream_id" => eff_id, "reason" => reason}
+            )
+          end
+        else
+          if ch_id = Map.get(entry, :channel_id) do
+            OxRuntime.Channels.publish_agent_activity(
+              ch_id,
+              acc.agent_id,
+              acc.spec["name"],
+              "channel.tool.completed",
+              %{
+                "effect_id" => eff_id,
+                "kind" => Map.get(entry, :kind, "tool"),
+                "status" => "cancelled",
+                "reason" => reason
+              }
+            )
+          end
+        end
 
         {_ev, acc} =
           emit_and_track(acc, "effect.cancelled", %{
@@ -1166,6 +1325,20 @@ defmodule OxRuntime.AgentServer do
       {:approval_required, eff}, acc ->
         case Store.put_approval(acc.agent_id, eff) do
           :ok ->
+            if ch_id = Map.get(eff, "channel_id") do
+              OxRuntime.Channels.publish_agent_activity(
+                ch_id,
+                acc.agent_id,
+                acc.spec["name"],
+                "channel.approval.requested",
+                %{
+                  "effect_id" => eff["effect_id"],
+                  "kind" => eff["kind"],
+                  "input" => eff["input"]
+                }
+              )
+            end
+
             %{acc | pending_approvals: Map.put(acc.pending_approvals, eff["effect_id"], eff)}
 
           {:error, :approval_already_exists} ->
@@ -1310,6 +1483,16 @@ defmodule OxRuntime.AgentServer do
             "kind" => "actor.spawn"
           })
 
+        if ch_id = Map.get(effect, "channel_id") do
+          OxRuntime.Channels.publish_agent_activity(
+            ch_id,
+            state.agent_id,
+            state.spec["name"],
+            "channel.tool.started",
+            %{"effect_id" => effect_id, "kind" => "actor.spawn"}
+          )
+        end
+
         {:ok, pid} =
           Task.Supervisor.start_child(OxRuntime.TaskSupervisor, fn ->
             result =
@@ -1331,7 +1514,14 @@ defmodule OxRuntime.AgentServer do
           end)
 
         ref = Process.monitor(pid)
-        entry = %{pid: pid, ref: ref, kind: "actor.spawn"}
+
+        entry = %{
+          pid: pid,
+          ref: ref,
+          kind: "actor.spawn",
+          channel_id: Map.get(effect, "channel_id")
+        }
+
         %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, entry)}
     end
   end
@@ -1340,10 +1530,21 @@ defmodule OxRuntime.AgentServer do
     parent = self()
     effect_id = effect["effect_id"]
     input = effect["input"]
+    channel_id = Map.get(effect, "channel_id")
     grant = get_in(state.spec, ["capabilities", kind]) || %{}
 
     {_ev, state} =
       emit_and_track(state, "effect.started", %{"effect_id" => effect_id, "kind" => kind})
+
+    if is_binary(channel_id) do
+      OxRuntime.Channels.publish_agent_activity(
+        channel_id,
+        state.agent_id,
+        state.spec["name"],
+        "channel.tool.started",
+        %{"effect_id" => effect_id, "kind" => kind}
+      )
+    end
 
     {:ok, pid} =
       Task.Supervisor.start_child(OxRuntime.TaskSupervisor, fn ->
@@ -1352,7 +1553,7 @@ defmodule OxRuntime.AgentServer do
       end)
 
     ref = Process.monitor(pid)
-    entry = %{pid: pid, ref: ref, kind: kind}
+    entry = %{pid: pid, ref: ref, kind: kind, channel_id: channel_id}
     %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, entry)}
   end
 
@@ -1360,10 +1561,21 @@ defmodule OxRuntime.AgentServer do
     parent = self()
     effect_id = effect["effect_id"]
     input = effect["input"]
+    channel_id = Map.get(effect, "channel_id")
     grant = get_in(state.spec, ["capabilities", "s3"]) || %{}
 
     {_ev, state} =
       emit_and_track(state, "effect.started", %{"effect_id" => effect_id, "kind" => op})
+
+    if is_binary(channel_id) do
+      OxRuntime.Channels.publish_agent_activity(
+        channel_id,
+        state.agent_id,
+        state.spec["name"],
+        "channel.tool.started",
+        %{"effect_id" => effect_id, "kind" => op}
+      )
+    end
 
     {:ok, pid} =
       Task.Supervisor.start_child(OxRuntime.TaskSupervisor, fn ->
@@ -1372,7 +1584,7 @@ defmodule OxRuntime.AgentServer do
       end)
 
     ref = Process.monitor(pid)
-    entry = %{pid: pid, ref: ref, kind: op}
+    entry = %{pid: pid, ref: ref, kind: op, channel_id: channel_id}
     %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, entry)}
   end
 
@@ -1425,6 +1637,19 @@ defmodule OxRuntime.AgentServer do
           })
 
         current_seq = state.seq
+        channel_id = Map.get(effect, "channel_id")
+        agent_name = state.spec["name"]
+
+        # Verify channel membership & resolve channel name ONCE per stream instead of per token.
+        verified_channel =
+          if is_binary(channel_id) do
+            case OxRuntime.Channels.active_channel_name_for_agent(channel_id, agent_id) do
+              {:ok, ch_name} -> {channel_id, ch_name}
+              :error -> nil
+            end
+          else
+            nil
+          end
 
         {:ok, pid} =
           Task.Supervisor.start_child(OxRuntime.TaskSupervisor, fn ->
@@ -1440,6 +1665,21 @@ defmodule OxRuntime.AgentServer do
                 "payload" => %{"delta" => delta},
                 "ts_ms" => System.system_time(:millisecond)
               })
+
+              case verified_channel do
+                {cid, cname} ->
+                  OxRuntime.Channels.publish_channel_activity_direct(
+                    cid,
+                    cname,
+                    agent_id,
+                    agent_name,
+                    "channel.stream.delta",
+                    %{"stream_id" => effect_id, "delta" => delta}
+                  )
+
+                nil ->
+                  :ok
+              end
             end
 
             result =
@@ -1453,7 +1693,7 @@ defmodule OxRuntime.AgentServer do
           end)
 
         ref = Process.monitor(pid)
-        entry = %{pid: pid, ref: ref, kind: "llm.invoke"}
+        entry = %{pid: pid, ref: ref, kind: "llm.invoke", channel_id: channel_id}
         %{state | in_flight_tasks: Map.put(state.in_flight_tasks, effect_id, entry)}
     end
   end

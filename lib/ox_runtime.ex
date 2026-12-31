@@ -4,7 +4,31 @@ defmodule OxRuntime do
   long-lived, sandboxed, machine-agnostic LLM agents.
   """
 
-  alias OxRuntime.{AgentServer, ArtifactCache, EventBus, ID, Presets, Store, TimerWheel}
+  alias OxRuntime.{AgentServer, ArtifactCache, Channels, EventBus, ID, Presets, Store, TimerWheel}
+
+  # -- Channel Facade --
+
+  @spec create_channel(map(), String.t()) :: {:ok, map()} | {:error, term()}
+  def create_channel(params, principal \\ "operator:local") do
+    Channels.create(params, principal)
+  end
+
+  @spec list_channels(String.t()) :: [map()]
+  def list_channels(principal \\ "operator:local") do
+    Channels.list_for_principal(principal)
+  end
+
+  @spec post_channel_message(String.t(), String.t(), String.t(), keyword()) ::
+          {:ok, map()} | {:error, term()}
+  def post_channel_message(channel_ref, principal, text, opts \\ []) do
+    Channels.post_human_message(channel_ref, principal, text, opts)
+  end
+
+  @spec add_channel_member(String.t(), String.t(), map(), String.t()) ::
+          {:ok, map()} | {:error, term()}
+  def add_channel_member(channel_ref, member_ref, opts \\ %{}, principal \\ "operator:local") do
+    Channels.add_member(channel_ref, member_ref, opts, principal)
+  end
 
   @spec put_artifact(binary()) :: {:ok, String.t()} | {:error, term()}
   def put_artifact(wasm_bytes) when is_binary(wasm_bytes) do

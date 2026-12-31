@@ -6,7 +6,7 @@
 
 A minimal, machine-agnostic runtime for **long-lived, sandboxed LLM agents**, built on **Elixir/OTP (BEAM)** for lifecycle, messaging, and fault tolerance, with **WebAssembly (Wasmtime via Wasmex)** as the security and execution boundary.
 
-> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + 3-layer agent memory (automatic compaction + SQLite FTS5 `memory.*` + self-only `history.search` + durable `timer.schedule` wakeups) + hardened read-only DuckDB analytical SQL over Hive-partitioned S3 Parquet (`duckdb.query`) + prebuilt prefix-scoped S3 toolset (`s3.list` / `s3.head` / `s3.get` / approval-gated `s3.put`) + authenticated HTTP/REST & WebSocket gateway (`/v0/...`) + built-in **Root Architect** agent & safe capability presets (`mix ox.new` / `mix ox.chat` over local UDS or remote `ws://`/`wss://`) + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + multi-provider SSE streaming `llm.invoke` (`LiteLLM` proxy, `OpenAI`, `Anthropic`, `Gemini`, `xAI`/`Grok`, plus dynamic `OX_RUNTIME_EXTRA_LLM_PROVIDERS`) with unified structured tool calling + ephemeral WASM code sandbox (`code.eval`: zero-import ES2023 JS + double-sandboxed `ftlc.wasm` C23/C++23-to-WASM Code Mode) + agent-compiled WASM actors (`wasm.compile` + attenuated `actor.spawn`) + `Dockerfile` & `k8s/` starter manifests. **87/87 ExUnit tests passing.**
+> **Status:** v0.1 Kubernetes pod-ready core: Elixir/OTP runtime + Wasmtime memory/fuel sandbox + SQLite WAL store + persisted multi-user/multi-agent **Channels** (`#name` rooms with smart `@mention` routing, `max_hops` anti-loop guard, per-channel isolated agent conversations, and a zero-build **Web Chat UI** at `GET /`) + 3-layer agent memory (automatic compaction + SQLite FTS5 `memory.*` + self-only `history.search` + durable `timer.schedule` wakeups) + hardened read-only DuckDB analytical SQL over Hive-partitioned S3 Parquet (`duckdb.query`) + prebuilt prefix-scoped S3 toolset (`s3.list` / `s3.head` / `s3.get` / approval-gated `s3.put`) + authenticated HTTP/REST & WebSocket gateway (`/v0/...`) + built-in **Root Architect** agent & safe capability presets (`mix ox.new` / `mix ox.chat` / `mix ox.channel` over local UDS or remote `ws://`/`wss://`) + SSRF-safe allowlisted `http.request` + Pod IAM SigV4 `aws.request` + multi-provider SSE streaming `llm.invoke` (`LiteLLM` proxy, `OpenAI`, `Anthropic`, `Gemini`, `xAI`/`Grok`, plus dynamic `OX_RUNTIME_EXTRA_LLM_PROVIDERS`) with unified structured tool calling + ephemeral WASM code sandbox (`code.eval`: zero-import ES2023 JS + double-sandboxed `ftlc.wasm` C23/C++23-to-WASM Code Mode) + agent-compiled WASM actors (`wasm.compile` + attenuated `actor.spawn`) + `Dockerfile` & `k8s/` starter manifests. **96/96 ExUnit tests passing.**
 
 ---
 
@@ -43,6 +43,29 @@ Inside live chat:
 - List all agents with `/agents`, interrupt mid-stream with `/steer <text>`, or detach without stopping the agent via `/quit`.
 
 Built-in deny-by-default presets: `architect`, `analyst`, `data-analyst` (DuckDB S3 Hive Parquet SQL + prebuilt `s3_list`/`s3_head`/`s3_get`/opt-in `s3_put`), `chat`, `researcher`, `aws-operator`. All conversational presets include 3-layer durable memory (working-memory compaction, scoped SQLite FTS5 `memory_put`/`memory_search`, and self-only `history_search`), and analyst/architect presets also include durable `schedule_timer` wakeups.
+
+---
+
+## Channels & Built-In Web Chat UI
+
+**Channels** (`#name` / `chn_<ulid>`) are persisted multi-user, multi-agent rooms stored in SQLite WAL where multiple humans (`OX_RUNTIME_API_TOKENS="tok_alice=operator:alice,tok_bob=user:bob"`) and multiple bots collaborate in real time:
+
+- **Smart multi-agent routing (`trigger_mode: "auto"`):** A sole active bot in a channel replies to every human message automatically; when 2+ bots share a channel, `@bot-name` targets a specific bot (or bots can `@mention` each other transparently in front of humans). Per-agent overrides: `auto | always | mention | muted`, guarded by a per-channel `max_hops` anti-loop ceiling (default `6`).
+- **Per-channel isolated memory + shared long-term memory:** Each `chat_agent.wasm` keeps an isolated conversation window and compaction digest per `channel_id`, while sharing its long-term SQLite FTS5 `memory_*` and `kv_*` notes across channels.
+- **Built-in Web Dashboard, Chat UI & Admin Console (`GET /`):** Open the gateway URL in any browser and sign in with a Bearer token (`sessionStorage` only; all `/v0/*` API/WebSocket calls stay strictly authenticated):
+  - **Overview (Landing Dashboard):** Browse all active bots, their capabilities, which channels each bot participates in, and the visible channels directory with member chips and latest message previews (`GET /v0/dashboard`).
+  - **Channels & Direct Chat:** Live WebSocket streaming, tool execution chips, clickable `@agent` quick-mentions, and inline Approve/Deny cards.
+  - **Admin & Metrics Pane (operator-only):** Real-time LLM token/spend rollups, recent-call usage bar chart, per-provider/model & per-agent metrics, tool telemetry, global pending approvals queue, BEAM VM & SQLite/artifact storage footprint, lifecycle controls (pause/resume/hibernate/stop), and security denial logs (`GET /v0/admin/metrics`, strictly `403` for `user:*` tokens).
+- **Terminal CLI parity:**
+
+```bash
+# Create a persisted multi-agent channel and attach live terminal chat:
+mix ox.channel create finops --agents architect,analyst --topic "Lakehouse & architecture"
+
+# Invite another human or agent (or switch inside chat with /channels, /join, /members, /invite):
+mix ox.channel invite finops user:bob
+mix ox.chat #finops
+```
 
 ---
 

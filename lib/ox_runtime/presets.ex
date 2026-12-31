@@ -247,9 +247,9 @@ defmodule OxRuntime.Presets do
   defp build_capabilities(preset, provider, owner, params) do
     send_allow =
       if String.starts_with?(owner, "operator:") do
-        ["operator:*"]
+        ["operator:*", "channel:*"]
       else
-        ["operator:*", owner]
+        ["operator:*", owner, "channel:*"]
       end
 
     base = %{

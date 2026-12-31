@@ -8,9 +8,9 @@ defmodule OxRuntime.Gateway.Router do
 
   use Plug.Router
 
-  alias OxRuntime.{ArtifactCache, CapabilityProxy, ID, Store}
+  alias OxRuntime.{ArtifactCache, CapabilityProxy, Channels, ID, Metrics, Store}
   alias OxRuntime.Egress.FtlcCompiler
-  alias OxRuntime.Gateway.Auth
+  alias OxRuntime.Gateway.{Auth, WebUI}
 
   @max_wasm_bytes 16 * 1024 * 1024
   @max_json_bytes 1 * 1024 * 1024
@@ -21,9 +21,17 @@ defmodule OxRuntime.Gateway.Router do
   )
 
   plug(:security_headers)
-  plug(OxRuntime.Gateway.Auth)
+  plug(:authenticate_api)
   plug(:match)
   plug(:dispatch)
+
+  get "/" do
+    WebUI.serve(conn)
+  end
+
+  get "/ui" do
+    WebUI.serve(conn)
+  end
 
   get "/v0/ping" do
     send_json(conn, 200, %{
@@ -32,6 +40,17 @@ defmodule OxRuntime.Gateway.Router do
       "principal" => conn.assigns.principal,
       "ts_ms" => System.system_time(:millisecond)
     })
+  end
+
+  get "/v0/dashboard" do
+    dashboard = Metrics.dashboard_for_principal(conn.assigns.principal)
+    send_json(conn, 200, Map.put(dashboard, "ok", true))
+  end
+
+  get "/v0/admin/metrics" do
+    require_operator(conn, fn conn ->
+      send_json(conn, 200, Map.put(Metrics.admin_metrics(), "ok", true))
+    end)
   end
 
   # -- Artifacts --
@@ -157,128 +176,136 @@ defmodule OxRuntime.Gateway.Router do
   end
 
   get "/v0/agents/:id_or_name" do
-    case OxRuntime.read_agent_status(id_or_name) do
-      {:error, :not_found} ->
-        send_error(conn, 404, "not_found")
+    require_operator(conn, fn conn ->
+      case OxRuntime.read_agent_status(id_or_name) do
+        {:error, :not_found} ->
+          send_error(conn, 404, "not_found")
 
-      {:ok, status} ->
-        send_json(conn, 200, %{
-          "ok" => true,
-          "agent_id" => status.agent_id,
-          "name" => status.name,
-          "status" => status.status,
-          "artifact_sha256" => status.artifact_sha256,
-          "artifact_version" => status.artifact_version,
-          "seq" => status.seq,
-          "state" => status.state,
-          "pending_approvals" => status.pending_approvals,
-          "in_flight_effects" => status.in_flight_effects,
-          "queued_messages" => status.queued_messages,
-          "spent_usd" => status.spent_usd,
-          "spawned_children" => status.spawned_children,
-          "parent_agent_id" => status.parent_agent_id,
-          "spawn_depth" => status.spawn_depth
-        })
-    end
+        {:ok, status} ->
+          send_json(conn, 200, %{
+            "ok" => true,
+            "agent_id" => status.agent_id,
+            "name" => status.name,
+            "status" => status.status,
+            "artifact_sha256" => status.artifact_sha256,
+            "artifact_version" => status.artifact_version,
+            "seq" => status.seq,
+            "state" => status.state,
+            "pending_approvals" => status.pending_approvals,
+            "in_flight_effects" => status.in_flight_effects,
+            "queued_messages" => status.queued_messages,
+            "spent_usd" => status.spent_usd,
+            "spawned_children" => status.spawned_children,
+            "parent_agent_id" => status.parent_agent_id,
+            "spawn_depth" => status.spawn_depth
+          })
+      end
+    end)
   end
 
   get "/v0/agents/:id_or_name/events" do
-    conn = fetch_query_params(conn)
-    since_seq = parse_non_neg_int(conn.query_params["since_seq"], 0)
-    limit = min(parse_positive_int(conn.query_params["limit"], 1_000), 10_000)
+    require_operator(conn, fn conn ->
+      conn = fetch_query_params(conn)
+      since_seq = parse_non_neg_int(conn.query_params["since_seq"], 0)
+      limit = min(parse_positive_int(conn.query_params["limit"], 1_000), 10_000)
 
-    case OxRuntime.resolve_agent(id_or_name) do
-      {:ok, %{agent_id: agent_id}} ->
-        events = Store.list_events_limited(agent_id, since_seq, limit)
-        send_json(conn, 200, %{"ok" => true, "agent_id" => agent_id, "events" => events})
+      case OxRuntime.resolve_agent(id_or_name) do
+        {:ok, %{agent_id: agent_id}} ->
+          events = Store.list_events_limited(agent_id, since_seq, limit)
+          send_json(conn, 200, %{"ok" => true, "agent_id" => agent_id, "events" => events})
 
-      {:error, :not_found} ->
-        send_error(conn, 404, "not_found")
-    end
+        {:error, :not_found} ->
+          send_error(conn, 404, "not_found")
+      end
+    end)
   end
 
   post "/v0/agents/:id_or_name/messages" do
-    with {:ok, %{agent_id: agent_id}} <- OxRuntime.resolve_agent(id_or_name),
-         {:ok, payload, conn} <- read_json_body(conn, @max_json_bytes),
-         delivery <- Map.get(payload, "delivery", "queue"),
-         true <- delivery in ["queue", "interrupt"] || {:error, :invalid_delivery},
-         kind <- Map.get(payload, "kind", "chat.message"),
-         true <-
-           (is_binary(kind) and not CapabilityProxy.reserved_runtime_kind?(kind)) ||
-             {:error, :reserved_message_kind},
-         {:ok, body} <- extract_message_body(payload) do
-      msg = %{
-        "v" => 0,
-        "type" => "message",
-        "id" =>
-          if(is_binary(Map.get(payload, "id")), do: payload["id"], else: ID.generate("msg")),
-        "from" => conn.assigns.principal,
-        "to" => agent_id,
-        "kind" => kind,
-        "delivery" => delivery,
-        "body" => body,
-        "ts_ms" => System.system_time(:millisecond)
-      }
+    require_operator(conn, fn conn ->
+      with {:ok, %{agent_id: agent_id}} <- OxRuntime.resolve_agent(id_or_name),
+           {:ok, payload, conn} <- read_json_body(conn, @max_json_bytes),
+           delivery <- Map.get(payload, "delivery", "queue"),
+           true <- delivery in ["queue", "interrupt"] || {:error, :invalid_delivery},
+           kind <- Map.get(payload, "kind", "chat.message"),
+           true <-
+             (is_binary(kind) and not CapabilityProxy.reserved_runtime_kind?(kind)) ||
+               {:error, :reserved_message_kind},
+           {:ok, body} <- extract_message_body(payload) do
+        msg = %{
+          "v" => 0,
+          "type" => "message",
+          "id" =>
+            if(is_binary(Map.get(payload, "id")), do: payload["id"], else: ID.generate("msg")),
+          "from" => conn.assigns.principal,
+          "to" => agent_id,
+          "kind" => kind,
+          "delivery" => delivery,
+          "body" => body,
+          "ts_ms" => System.system_time(:millisecond)
+        }
 
-      case OxRuntime.send_message(agent_id, msg) do
-        :ok ->
-          send_json(conn, 202, %{"ok" => true, "delivered" => true, "id" => msg["id"]})
+        case OxRuntime.send_message(agent_id, msg) do
+          :ok ->
+            send_json(conn, 202, %{"ok" => true, "delivered" => true, "id" => msg["id"]})
 
-        {:error, :not_found} ->
-          send_error(conn, 404, "not_found")
+          {:error, :not_found} ->
+            send_error(conn, 404, "not_found")
 
-        {:error, :agent_terminated} ->
-          send_error(conn, 409, "agent_terminated")
+          {:error, :agent_terminated} ->
+            send_error(conn, 409, "agent_terminated")
 
-        {:error, :agent_paused} ->
-          send_error(conn, 409, "agent_paused")
+          {:error, :agent_paused} ->
+            send_error(conn, 409, "agent_paused")
 
-        {:error, reason} ->
-          send_error(conn, 400, format_client_error(reason))
+          {:error, reason} ->
+            send_error(conn, 400, format_client_error(reason))
+        end
+      else
+        {:error, :not_found} -> send_error(conn, 404, "not_found")
+        {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
+        {:error, :invalid_json} -> send_error(conn, 400, "invalid_json")
+        {:error, :invalid_delivery} -> send_error(conn, 400, "invalid_delivery")
+        {:error, :reserved_message_kind} -> send_error(conn, 400, "reserved_message_kind")
+        {:error, :missing_body} -> send_error(conn, 400, "missing_message_body")
       end
-    else
-      {:error, :not_found} -> send_error(conn, 404, "not_found")
-      {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
-      {:error, :invalid_json} -> send_error(conn, 400, "invalid_json")
-      {:error, :invalid_delivery} -> send_error(conn, 400, "invalid_delivery")
-      {:error, :reserved_message_kind} -> send_error(conn, 400, "reserved_message_kind")
-      {:error, :missing_body} -> send_error(conn, 400, "missing_message_body")
-    end
+    end)
   end
 
   post "/v0/agents/:id_or_name/approvals/:effect_id" do
-    with {:ok, %{agent_id: agent_id}} <- OxRuntime.resolve_agent(id_or_name),
-         {:ok, payload, conn} <- read_json_body(conn, @max_json_bytes),
-         decision <- Map.get(payload, "decision"),
-         true <-
-           decision in ["allow_once", "allow_session", "deny"] || {:error, :invalid_decision} do
-      case OxRuntime.resolve_approval(agent_id, effect_id, decision, conn.assigns.principal) do
-        :ok ->
-          send_json(conn, 200, %{
-            "ok" => true,
-            "agent_id" => agent_id,
-            "effect_id" => effect_id,
-            "decision" => decision
-          })
+    require_operator(conn, fn conn ->
+      with {:ok, %{agent_id: agent_id}} <- OxRuntime.resolve_agent(id_or_name),
+           {:ok, payload, conn} <- read_json_body(conn, @max_json_bytes),
+           decision <- Map.get(payload, "decision"),
+           true <-
+             decision in ["allow_once", "allow_session", "deny"] || {:error, :invalid_decision} do
+        case OxRuntime.resolve_approval(agent_id, effect_id, decision, conn.assigns.principal) do
+          :ok ->
+            send_json(conn, 200, %{
+              "ok" => true,
+              "agent_id" => agent_id,
+              "effect_id" => effect_id,
+              "decision" => decision
+            })
 
-        {:error, :forbidden} ->
-          send_error(conn, 403, "operator_principal_required")
+          {:error, :forbidden} ->
+            send_error(conn, 403, "operator_principal_required")
 
-        {:error, :approval_not_found} ->
-          send_error(conn, 404, "approval_not_found")
+          {:error, :approval_not_found} ->
+            send_error(conn, 404, "approval_not_found")
 
-        {:error, :not_found} ->
-          send_error(conn, 404, "not_found")
+          {:error, :not_found} ->
+            send_error(conn, 404, "not_found")
 
-        {:error, reason} ->
-          send_error(conn, 400, format_client_error(reason))
+          {:error, reason} ->
+            send_error(conn, 400, format_client_error(reason))
+        end
+      else
+        {:error, :not_found} -> send_error(conn, 404, "not_found")
+        {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
+        {:error, :invalid_json} -> send_error(conn, 400, "invalid_json")
+        {:error, :invalid_decision} -> send_error(conn, 400, "invalid_decision")
       end
-    else
-      {:error, :not_found} -> send_error(conn, 404, "not_found")
-      {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
-      {:error, :invalid_json} -> send_error(conn, 400, "invalid_json")
-      {:error, :invalid_decision} -> send_error(conn, 400, "invalid_decision")
-    end
+    end)
   end
 
   post "/v0/agents/:id_or_name/pause" do
@@ -346,6 +373,171 @@ defmodule OxRuntime.Gateway.Router do
     end)
   end
 
+  # -- Channels (persisted multi-user, multi-agent rooms) --
+
+  get "/v0/channels" do
+    channels =
+      Channels.list_for_principal(conn.assigns.principal)
+      |> Enum.map(&Channels.serialize/1)
+
+    send_json(conn, 200, %{"ok" => true, "channels" => channels})
+  end
+
+  post "/v0/channels" do
+    require_operator(conn, fn conn ->
+      with {:ok, payload, conn} <- read_json_body(conn, @max_json_bytes) do
+        case Channels.create(payload, conn.assigns.principal) do
+          {:ok, ch} ->
+            send_json(conn, 201, %{"ok" => true, "channel" => Channels.serialize(ch)})
+
+          {:error, :channel_already_exists} ->
+            send_error(conn, 409, "channel_already_exists")
+
+          {:error, reason} ->
+            send_error(conn, 400, format_client_error(reason))
+        end
+      else
+        {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
+        {:error, :invalid_json} -> send_error(conn, 400, "invalid_json")
+      end
+    end)
+  end
+
+  get "/v0/channels/:id_or_name" do
+    case Channels.get_for_principal(id_or_name, conn.assigns.principal) do
+      {:ok, ch} -> send_json(conn, 200, %{"ok" => true, "channel" => Channels.serialize(ch)})
+      {:error, :not_found} -> send_error(conn, 404, "not_found")
+      {:error, :forbidden} -> send_error(conn, 403, "forbidden")
+    end
+  end
+
+  post "/v0/channels/:id_or_name/members" do
+    with {:ok, payload, conn} <- read_json_body(conn, @max_json_bytes) do
+      member_ref =
+        Map.get(payload, "member") || Map.get(payload, "member_id") || Map.get(payload, "agent")
+
+      if not is_binary(member_ref) or String.trim(member_ref) == "" do
+        send_error(conn, 400, "missing_member")
+      else
+        case Channels.add_member(id_or_name, member_ref, payload, conn.assigns.principal) do
+          {:ok, member} ->
+            send_json(conn, 200, %{"ok" => true, "member" => member})
+
+          {:error, :not_found} ->
+            send_error(conn, 404, "not_found")
+
+          {:error, :agent_not_found} ->
+            send_error(conn, 404, "agent_not_found")
+
+          {:error, :forbidden} ->
+            send_error(conn, 403, "forbidden")
+
+          {:error, :channel_archived} ->
+            send_error(conn, 409, "channel_archived")
+
+          {:error, reason} ->
+            send_error(conn, 400, format_client_error(reason))
+        end
+      end
+    else
+      {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
+      {:error, :invalid_json} -> send_error(conn, 400, "invalid_json")
+    end
+  end
+
+  delete "/v0/channels/:id_or_name/members/:member_id" do
+    case Channels.remove_member(id_or_name, member_id, conn.assigns.principal) do
+      :ok -> send_json(conn, 200, %{"ok" => true})
+      {:error, :not_found} -> send_error(conn, 404, "not_found")
+      {:error, :not_a_member} -> send_error(conn, 404, "not_a_member")
+      {:error, :forbidden} -> send_error(conn, 403, "forbidden")
+      {:error, reason} -> send_error(conn, 400, format_client_error(reason))
+    end
+  end
+
+  get "/v0/channels/:id_or_name/messages" do
+    conn = fetch_query_params(conn)
+    since_seq = parse_non_neg_int(conn.query_params["since_seq"], 0)
+    limit = min(parse_positive_int(conn.query_params["limit"], 200), 5_000)
+
+    case Channels.list_messages(id_or_name, conn.assigns.principal, since_seq, limit) do
+      {:ok, ch, messages} ->
+        send_json(conn, 200, %{
+          "ok" => true,
+          "channel_id" => ch.channel_id,
+          "channel_name" => ch.name,
+          "messages" => messages
+        })
+
+      {:error, :not_found} ->
+        send_error(conn, 404, "not_found")
+
+      {:error, :forbidden} ->
+        send_error(conn, 403, "forbidden")
+    end
+  end
+
+  post "/v0/channels/:id_or_name/messages" do
+    with {:ok, payload, conn} <- read_json_body(conn, @max_json_bytes) do
+      text =
+        case payload do
+          %{"text" => t} when is_binary(t) -> t
+          %{"body" => %{"text" => t}} when is_binary(t) -> t
+          _ -> nil
+        end
+
+      delivery = Map.get(payload, "delivery", "queue")
+
+      cond do
+        not is_binary(text) or String.trim(text) == "" ->
+          send_error(conn, 400, "missing_message_text")
+
+        delivery not in ["queue", "interrupt"] ->
+          send_error(conn, 400, "invalid_delivery")
+
+        true ->
+          case Channels.post_human_message(id_or_name, conn.assigns.principal, text,
+                 delivery: delivery
+               ) do
+            {:ok, ev} ->
+              send_json(conn, 201, %{"ok" => true, "message" => ev})
+
+            {:error, :not_found} ->
+              send_error(conn, 404, "not_found")
+
+            {:error, :forbidden} ->
+              send_error(conn, 403, "forbidden")
+
+            {:error, :channel_archived} ->
+              send_error(conn, 409, "channel_archived")
+
+            {:error, reason} ->
+              send_error(conn, 400, format_client_error(reason))
+          end
+      end
+    else
+      {:error, :payload_too_large} -> send_error(conn, 413, "payload_too_large")
+      {:error, :invalid_json} -> send_error(conn, 400, "invalid_json")
+    end
+  end
+
+  get "/v0/channels/:id_or_name/ws" do
+    conn = fetch_query_params(conn)
+    since_seq = parse_non_neg_int(conn.query_params["since_seq"], 0)
+
+    with {:ok, ch} <- Channels.resolve(id_or_name),
+         :ok <- Channels.authorize_read(ch, conn.assigns.principal) do
+      safe_ws_upgrade(conn, %{
+        principal: conn.assigns.principal,
+        auto_subscribe_channel: ch.channel_id,
+        since_seq: since_seq
+      })
+    else
+      {:error, :not_found} -> send_error(conn, 404, "not_found")
+      {:error, :forbidden} -> send_error(conn, 403, "forbidden")
+    end
+  end
+
   # -- WebSocket upgrade --
 
   get "/v0/ws" do
@@ -353,20 +545,22 @@ defmodule OxRuntime.Gateway.Router do
   end
 
   get "/v0/agents/:id_or_name/ws" do
-    conn = fetch_query_params(conn)
-    since_seq = parse_non_neg_int(conn.query_params["since_seq"], 0)
+    require_operator(conn, fn conn ->
+      conn = fetch_query_params(conn)
+      since_seq = parse_non_neg_int(conn.query_params["since_seq"], 0)
 
-    case OxRuntime.resolve_agent(id_or_name) do
-      {:ok, %{agent_id: agent_id}} ->
-        safe_ws_upgrade(conn, %{
-          principal: conn.assigns.principal,
-          auto_subscribe: agent_id,
-          since_seq: since_seq
-        })
+      case OxRuntime.resolve_agent(id_or_name) do
+        {:ok, %{agent_id: agent_id}} ->
+          safe_ws_upgrade(conn, %{
+            principal: conn.assigns.principal,
+            auto_subscribe: agent_id,
+            since_seq: since_seq
+          })
 
-      {:error, :not_found} ->
-        send_error(conn, 404, "not_found")
-    end
+        {:error, :not_found} ->
+          send_error(conn, 404, "not_found")
+      end
+    end)
   end
 
   match _ do
@@ -421,6 +615,15 @@ defmodule OxRuntime.Gateway.Router do
   defp format_client_error({tag, _detail}) when is_atom(tag), do: Atom.to_string(tag)
   defp format_client_error({tag, field, _}) when is_atom(tag), do: "#{tag}: #{field}"
   defp format_client_error(_other), do: "request_failed"
+
+  defp authenticate_api(%{method: "GET", request_path: path} = conn, _opts)
+       when path in ["/", "/ui"] do
+    conn
+  end
+
+  defp authenticate_api(conn, _opts) do
+    Auth.call(conn, [])
+  end
 
   defp security_headers(conn, _opts) do
     conn

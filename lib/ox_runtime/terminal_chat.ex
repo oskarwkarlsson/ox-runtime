@@ -432,34 +432,53 @@ defmodule OxRuntime.TerminalChat do
   defp run_chat_on_conn(conn, target, opts) do
     since_seq = Keyword.get(opts, :since, 0)
     from_addr = Keyword.get(opts, :from, "operator:local")
+    is_channel? = channel_target?(target)
 
-    case request(
-           conn,
-           %{"type" => "subscribe", "agent_id" => target, "since_seq" => since_seq},
-           10_000
-         ) do
+    sub_frame =
+      if is_channel? do
+        %{
+          "type" => "subscribe_channel",
+          "channel_id" => target,
+          "since_seq" => since_seq,
+          "from" => from_addr
+        }
+      else
+        %{"type" => "subscribe", "agent_id" => target, "since_seq" => since_seq}
+      end
+
+    case request(conn, sub_frame, 10_000) do
       {:ok, %{"ok" => true} = sub} ->
-        agent_id = sub["agent_id"] || target
-        agent_name = sub["name"] || agent_id
+        {mode, target_id, display_name} =
+          if is_channel? do
+            cid = sub["channel_id"] || target
+            cname = "#" <> (sub["channel_name"] || String.trim_leading(target, "#"))
+            {:channel, cid, cname}
+          else
+            aid = sub["agent_id"] || target
+            aname = sub["name"] || aid
+            {:agent, aid, aname}
+          end
 
         {:ok, session} =
           Agent.start_link(fn ->
             %{
-              agent_id: agent_id,
-              name: agent_name,
+              mode: mode,
+              target_id: target_id,
+              agent_id: if(mode == :agent, do: target_id, else: nil),
+              name: display_name,
               pending_approvals: [],
               waiters: %{}
             }
           end)
 
         IO.puts(
-          "Attached to #{agent_name} (#{agent_id}) [replayed #{sub["replayed"] || 0}]. Type /help for commands, /quit to detach."
+          "Attached to #{display_name} (#{target_id}) [replayed #{sub["replayed"] || 0}]. Type /help for commands, /quit to detach."
         )
 
         reader_pid = spawn_link(fn -> input_loop(conn, session, from_addr) end)
 
         try do
-          render_loop(conn, session, reader_pid, %{streamed: false})
+          render_loop(conn, session, reader_pid, %{streamed: false, channel_streams: MapSet.new()})
         after
           stop_reader(reader_pid)
           if Process.alive?(session), do: Agent.stop(session, :normal, 200)
@@ -495,6 +514,12 @@ defmodule OxRuntime.TerminalChat do
     end
   end
 
+  defp channel_target?(target) when is_binary(target) do
+    String.starts_with?(target, "#") or String.starts_with?(target, "chn_")
+  end
+
+  defp channel_target?(_), do: false
+
   defp stop_reader(pid) when is_pid(pid) do
     Process.unlink(pid)
     if Process.alive?(pid), do: Process.exit(pid, :kill)
@@ -503,26 +528,65 @@ defmodule OxRuntime.TerminalChat do
 
   defp render_loop(conn, session, reader_pid, ui) do
     case recv_frame(conn, :infinity) do
+      {:ok, %{"type" => "channel.event"} = ev} ->
+        active = Agent.get(session, &{&1.mode, &1.target_id})
+
+        next_ui =
+          if active == {:channel, ev["channel_id"]} do
+            render_channel_event(ev, session, ui)
+          else
+            ui
+          end
+
+        render_loop(conn, session, reader_pid, next_ui)
+
       {:ok, %{"type" => "event"} = ev} ->
-        next_ui = render_event(ev, session, ui)
+        active = Agent.get(session, &{&1.mode, &1.target_id})
+
+        next_ui =
+          if active == {:agent, ev["agent_id"]} do
+            render_event(ev, session, ui)
+          else
+            ui
+          end
+
         render_loop(conn, session, reader_pid, next_ui)
 
       {:ok, %{"type" => "reply"} = reply} ->
         next_ui =
-          if reply["ok"] == true and Map.has_key?(reply, "replayed") and
-               is_binary(reply["agent_id"]) do
-            Agent.update(session, fn st ->
-              %{
-                st
-                | agent_id: reply["agent_id"],
-                  name: reply["name"] || reply["agent_id"],
-                  pending_approvals: []
-              }
-            end)
+          cond do
+            reply["ok"] == true and Map.has_key?(reply, "replayed") and
+                is_binary(reply["channel_id"]) ->
+              Agent.update(session, fn st ->
+                %{
+                  st
+                  | mode: :channel,
+                    target_id: reply["channel_id"],
+                    agent_id: nil,
+                    name: "#" <> (reply["channel_name"] || reply["channel_id"]),
+                    pending_approvals: []
+                }
+              end)
 
-            %{ui | streamed: false}
-          else
-            ui
+              %{ui | streamed: false, channel_streams: MapSet.new()}
+
+            reply["ok"] == true and Map.has_key?(reply, "replayed") and
+                is_binary(reply["agent_id"]) ->
+              Agent.update(session, fn st ->
+                %{
+                  st
+                  | mode: :agent,
+                    target_id: reply["agent_id"],
+                    agent_id: reply["agent_id"],
+                    name: reply["name"] || reply["agent_id"],
+                    pending_approvals: []
+                }
+              end)
+
+              %{ui | streamed: false, channel_streams: MapSet.new()}
+
+            true ->
+              ui
           end
 
         case pop_waiter(session, reply["req_id"]) do
@@ -571,11 +635,11 @@ defmodule OxRuntime.TerminalChat do
 
   defp render_event(%{"kind" => "stream.end"}, _session, ui) do
     if ui.streamed, do: IO.puts("")
-    ui
+    %{ui | streamed: false}
   end
 
   defp render_event(
-         %{"kind" => "approval.requested", "seq" => seq, "payload" => p},
+         %{"kind" => "approval.requested", "seq" => seq, "payload" => p} = ev,
          session,
          ui
        )
@@ -586,11 +650,14 @@ defmodule OxRuntime.TerminalChat do
 
     if is_binary(eff_id) and eff_id != "" do
       Agent.update(session, fn st ->
+        aid = ev["agent_id"] || st.agent_id
+        entry = {aid, eff_id}
+
         pending =
-          if eff_id in st.pending_approvals do
+          if Enum.any?(st.pending_approvals, &(&1 == entry)) do
             st.pending_approvals
           else
-            st.pending_approvals ++ [eff_id]
+            st.pending_approvals ++ [entry]
           end
 
         %{st | pending_approvals: pending}
@@ -779,7 +846,11 @@ defmodule OxRuntime.TerminalChat do
        when is_map(p) do
     if is_binary(p["effect_id"]) do
       Agent.update(session, fn st ->
-        %{st | pending_approvals: List.delete(st.pending_approvals, p["effect_id"])}
+        %{
+          st
+          | pending_approvals:
+              Enum.reject(st.pending_approvals, fn {_aid, eid} -> eid == p["effect_id"] end)
+        }
       end)
     end
 
@@ -797,10 +868,151 @@ defmodule OxRuntime.TerminalChat do
     ui
   end
 
+  # -- Channel event rendering --
+
+  defp render_channel_event(
+         %{"kind" => "channel.stream.delta", "agent_id" => aid, "payload" => %{"delta" => delta}} =
+           ev,
+         _session,
+         ui
+       )
+       when is_binary(delta) do
+    agent_name = ev["agent_name"] || aid
+
+    if Map.get(ui, :active_speaker) != aid do
+      IO.write("\n[#{agent_name}] ")
+    end
+
+    IO.write(delta)
+
+    ui
+    |> Map.put(:active_speaker, aid)
+    |> Map.put(:channel_streams, MapSet.put(ui.channel_streams, aid))
+  end
+
+  defp render_channel_event(%{"kind" => "channel.stream.end", "agent_id" => aid}, _session, ui) do
+    if Map.get(ui, :active_speaker) == aid do
+      IO.puts("")
+    end
+
+    next_speaker =
+      if Map.get(ui, :active_speaker) == aid, do: nil, else: Map.get(ui, :active_speaker)
+
+    Map.put(ui, :active_speaker, next_speaker)
+  end
+
+  defp render_channel_event(%{"kind" => "channel.message"} = ev, _session, ui) do
+    sender_id = ev["sender_id"] || ""
+    sender_name = ev["sender_name"] || sender_id
+    text = get_in(ev, ["body", "text"]) || ""
+
+    if ev["sender_type"] == "agent" and MapSet.member?(ui.channel_streams, sender_id) do
+      ui
+      |> Map.put(:channel_streams, MapSet.delete(ui.channel_streams, sender_id))
+      |> Map.put(
+        :active_speaker,
+        if(Map.get(ui, :active_speaker) == sender_id, do: nil, else: Map.get(ui, :active_speaker))
+      )
+    else
+      IO.puts("\n[#{sender_name}] #{text}")
+      Map.put(ui, :active_speaker, nil)
+    end
+  end
+
+  defp render_channel_event(
+         %{"kind" => "channel.tool.started", "payload" => p} = ev,
+         _session,
+         ui
+       )
+       when is_map(p) do
+    agent_name = ev["agent_name"] || ev["agent_id"] || "agent"
+    IO.puts("\n[#{agent_name}] [tool] #{p["kind"]}...")
+    ui
+  end
+
+  defp render_channel_event(
+         %{"kind" => "channel.tool.completed", "payload" => p} = ev,
+         _session,
+         ui
+       )
+       when is_map(p) do
+    agent_name = ev["agent_name"] || ev["agent_id"] || "agent"
+    status = p["status"] || "ok"
+    reason = if p["reason"], do: " (#{p["reason"]})", else: ""
+    IO.puts("[#{agent_name}] [tool] #{p["kind"]} -> #{status}#{reason}")
+    ui
+  end
+
+  defp render_channel_event(
+         %{"kind" => "channel.approval.requested", "agent_id" => aid, "payload" => p} = ev,
+         session,
+         ui
+       )
+       when is_map(p) do
+    eff_id = p["effect_id"]
+    kind = p["kind"]
+    agent_name = ev["agent_name"] || aid
+
+    if is_binary(eff_id) and eff_id != "" do
+      Agent.update(session, fn st ->
+        entry = {aid, eff_id}
+
+        pending =
+          if Enum.any?(st.pending_approvals, &(&1 == entry)) do
+            st.pending_approvals
+          else
+            st.pending_approvals ++ [entry]
+          end
+
+        %{st | pending_approvals: pending}
+      end)
+    end
+
+    IO.puts("\n[approval required] agent=#{agent_name} effect=#{eff_id} kind=#{kind}")
+    IO.puts("  #{Jason.encode!(p["input"] || %{})}")
+    IO.puts("  -> type /approve #{eff_id} (or /approve) or /deny #{eff_id}")
+    ui
+  end
+
+  defp render_channel_event(
+         %{"kind" => "channel.approval.resolved", "agent_id" => aid, "payload" => p},
+         session,
+         ui
+       )
+       when is_map(p) do
+    if is_binary(p["effect_id"]) do
+      Agent.update(session, fn st ->
+        %{
+          st
+          | pending_approvals:
+              Enum.reject(st.pending_approvals, fn {a, eid} ->
+                eid == p["effect_id"] and (is_nil(aid) or a == aid)
+              end)
+        }
+      end)
+    end
+
+    IO.puts("\n[approval] #{p["effect_id"]} -> #{p["decision"]}")
+    ui
+  end
+
+  defp render_channel_event(%{"kind" => "channel.member.joined"} = ev, _session, ui) do
+    IO.puts("\n[channel] #{ev["display_name"] || ev["member_id"]} joined")
+    ui
+  end
+
+  defp render_channel_event(%{"kind" => "channel.member.left"} = ev, _session, ui) do
+    IO.puts("\n[channel] #{ev["member_id"]} left")
+    ui
+  end
+
+  defp render_channel_event(_ev, _session, ui), do: ui
+
   # -- Input loop --
 
   defp input_loop(conn, session, from_addr) do
-    %{agent_id: agent_id, name: name} = Agent.get(session, & &1)
+    %{mode: mode, target_id: target_id, agent_id: agent_id, name: name} =
+      Agent.get(session, & &1)
 
     case IO.gets("#{name}> ") do
       :eof ->
@@ -820,44 +1032,93 @@ defmodule OxRuntime.TerminalChat do
             IO.puts(chat_help())
             input_loop(conn, session, from_addr)
 
+          trimmed == "/channels" ->
+            handle_list_channels(conn, session, target_id, from_addr)
+            input_loop(conn, session, from_addr)
+
+          trimmed == "/join" or String.starts_with?(trimmed, "/join ") ->
+            target = trimmed |> String.replace_prefix("/join", "") |> String.trim()
+            handle_join_channel(conn, session, mode, target_id, target, from_addr)
+            input_loop(conn, session, from_addr)
+
+          trimmed == "/members" ->
+            if mode == :channel do
+              handle_channel_members(conn, session, target_id, from_addr)
+            else
+              IO.puts("/members is only available inside a channel (use /join #channel).")
+            end
+
+            input_loop(conn, session, from_addr)
+
+          trimmed == "/invite" or String.starts_with?(trimmed, "/invite ") ->
+            rest = trimmed |> String.replace_prefix("/invite", "") |> String.trim()
+
+            if mode == :channel do
+              handle_channel_invite(conn, session, target_id, rest, from_addr)
+            else
+              IO.puts("/invite is only available inside a channel (use /join #channel).")
+            end
+
+            input_loop(conn, session, from_addr)
+
           trimmed == "/agents" ->
             handle_list_agents(conn, session, agent_id)
             input_loop(conn, session, from_addr)
 
           trimmed == "/switch" or String.starts_with?(trimmed, "/switch ") ->
             target = trimmed |> String.replace_prefix("/switch", "") |> String.trim()
-            handle_switch(conn, session, agent_id, target)
+
+            if channel_target?(target) do
+              handle_join_channel(conn, session, mode, target_id, target, from_addr)
+            else
+              handle_switch(conn, session, mode, target_id, target)
+            end
+
             input_loop(conn, session, from_addr)
 
           trimmed == "/prompt" or String.starts_with?(trimmed, "/prompt ") ->
-            text = trimmed |> String.replace_prefix("/prompt", "") |> String.trim()
-            handle_prompt_update(conn, session, agent_id, from_addr, text)
+            if mode == :agent do
+              text = trimmed |> String.replace_prefix("/prompt", "") |> String.trim()
+              handle_prompt_update(conn, session, agent_id, from_addr, text)
+            else
+              IO.puts("/prompt is for direct agent chat (use /switch <agent> first).")
+            end
+
             input_loop(conn, session, from_addr)
 
           trimmed == "/status" ->
-            handle_status(conn, session, agent_id)
+            if mode == :agent do
+              handle_status(conn, session, agent_id)
+            else
+              handle_channel_members(conn, session, target_id, from_addr)
+            end
+
             input_loop(conn, session, from_addr)
 
           trimmed in ["/pause", "/resume", "/hibernate", "/stop"] ->
-            type = "agent." <> String.replace_prefix(trimmed, "/", "")
+            if mode == :agent do
+              type = "agent." <> String.replace_prefix(trimmed, "/", "")
 
-            case sync_request(conn, session, %{"type" => type, "agent_id" => agent_id}) do
-              {:ok, %{"ok" => true, "status" => status}} -> IO.puts("[status] #{status}")
-              {:ok, %{"ok" => true}} -> :ok
-              {:ok, %{"error" => err}} -> IO.puts("[error] #{err}")
-              {:error, reason} -> IO.puts("[error] #{inspect(reason)}")
+              case sync_request(conn, session, %{"type" => type, "agent_id" => agent_id}) do
+                {:ok, %{"ok" => true, "status" => status}} -> IO.puts("[status] #{status}")
+                {:ok, %{"ok" => true}} -> :ok
+                {:ok, %{"error" => err}} -> IO.puts("[error] #{err}")
+                {:error, reason} -> IO.puts("[error] #{inspect(reason)}")
+              end
+            else
+              IO.puts("#{trimmed} is for direct agent chat (use /switch <agent> first).")
             end
 
             input_loop(conn, session, from_addr)
 
           trimmed == "/approve" or String.starts_with?(trimmed, "/approve ") ->
-            eff_res = extract_effect_id(trimmed, "/approve", session)
-            handle_approval(conn, session, agent_id, eff_res, "allow_once", from_addr)
+            eff_res = extract_effect_id(trimmed, "/approve", session, agent_id)
+            handle_approval(conn, session, eff_res, "allow_once", from_addr)
             input_loop(conn, session, from_addr)
 
           trimmed == "/deny" or String.starts_with?(trimmed, "/deny ") ->
-            eff_res = extract_effect_id(trimmed, "/deny", session)
-            handle_approval(conn, session, agent_id, eff_res, "deny", from_addr)
+            eff_res = extract_effect_id(trimmed, "/deny", session, agent_id)
+            handle_approval(conn, session, eff_res, "deny", from_addr)
             input_loop(conn, session, from_addr)
 
           trimmed == "/steer" or String.starts_with?(trimmed, "/steer ") ->
@@ -866,7 +1127,11 @@ defmodule OxRuntime.TerminalChat do
             if text == "" do
               IO.puts("Usage: /steer <text>")
             else
-              send_chat_frame(conn, agent_id, from_addr, text, "interrupt")
+              if mode == :channel do
+                send_channel_post(conn, target_id, from_addr, text, "interrupt")
+              else
+                send_chat_frame(conn, agent_id, from_addr, text, "interrupt")
+              end
             end
 
             input_loop(conn, session, from_addr)
@@ -879,9 +1144,130 @@ defmodule OxRuntime.TerminalChat do
             input_loop(conn, session, from_addr)
 
           true ->
-            send_chat_frame(conn, agent_id, from_addr, trimmed, "queue")
+            if mode == :channel do
+              send_channel_post(conn, target_id, from_addr, trimmed, "queue")
+            else
+              send_chat_frame(conn, agent_id, from_addr, trimmed, "queue")
+            end
+
             input_loop(conn, session, from_addr)
         end
+    end
+  end
+
+  defp handle_list_channels(conn, session, current_id, from_addr) do
+    case sync_request(conn, session, %{"type" => "channel.list", "from" => from_addr}) do
+      {:ok, %{"ok" => true, "channels" => []}} ->
+        IO.puts("(no channels — create one with `mix ox.channel create <name>`)")
+
+      {:ok, %{"ok" => true, "channels" => channels}} ->
+        Enum.each(channels, fn ch ->
+          marker = if ch["channel_id"] == current_id, do: "* ", else: "  "
+          mcount = length(ch["members"] || [])
+
+          IO.puts(
+            "#{marker}##{ch["name"]}\t(#{ch["channel_id"]})\t#{ch["visibility"]}\tmembers=#{mcount}\tmsgs=#{ch["last_seq"]}"
+          )
+        end)
+
+      {:ok, %{"error" => err}} ->
+        IO.puts("[error] #{err}")
+
+      {:error, reason} ->
+        IO.puts("[error] #{inspect(reason)}")
+    end
+  end
+
+  defp handle_join_channel(conn, session, current_mode, current_id, target, from_addr) do
+    if target == "" do
+      IO.puts("Usage: /join <#channel-name-or-id>")
+    else
+      case sync_request(conn, session, %{
+             "type" => "subscribe_channel",
+             "channel_id" => target,
+             "since_seq" => 0,
+             "from" => from_addr
+           }) do
+        {:ok, %{"ok" => true} = sub} ->
+          new_id = sub["channel_id"] || target
+          new_name = sub["channel_name"] || String.trim_leading(target, "#")
+          unsubscribe_previous(conn, session, current_mode, current_id, :channel, new_id)
+          IO.puts("Joined ##{new_name} (#{new_id}) [replayed #{sub["replayed"] || 0}].")
+
+        {:ok, %{"error" => err}} ->
+          IO.puts("[error] could not join #{target}: #{err}")
+
+        {:error, reason} ->
+          IO.puts("[error] join failed: #{inspect(reason)}")
+      end
+    end
+  end
+
+  defp handle_channel_members(conn, session, channel_id, from_addr) do
+    case sync_request(conn, session, %{
+           "type" => "channel.get",
+           "channel_id" => channel_id,
+           "from" => from_addr
+         }) do
+      {:ok, %{"ok" => true, "channel" => ch}} ->
+        IO.puts("Channel: ##{ch["name"]} (#{ch["channel_id"]}) [#{ch["visibility"]}]")
+        if ch["topic"] != "", do: IO.puts("Topic:   #{ch["topic"]}")
+        IO.puts("Members:")
+
+        Enum.each(ch["members"] || [], fn m ->
+          extra = if m["member_type"] == "agent", do: " trigger=#{m["trigger_mode"]}", else: ""
+          IO.puts("  - #{m["display_name"]} (#{m["member_type"]}, #{m["role"]}#{extra})")
+        end)
+
+      {:ok, %{"error" => err}} ->
+        IO.puts("[error] #{err}")
+
+      {:error, reason} ->
+        IO.puts("[error] #{inspect(reason)}")
+    end
+  end
+
+  defp handle_channel_invite(conn, session, channel_id, rest, from_addr) do
+    parts = String.split(rest, ~r/\s+/, trim: true)
+
+    case parts do
+      [] ->
+        IO.puts("Usage: /invite <agent-or-user> [auto|always|mention|muted]")
+
+      [member | maybe_mode] ->
+        trigger = List.first(maybe_mode) || "auto"
+
+        case sync_request(conn, session, %{
+               "type" => "channel.add_member",
+               "channel_id" => channel_id,
+               "member" => member,
+               "trigger_mode" => trigger,
+               "from" => from_addr
+             }) do
+          {:ok, %{"ok" => true, "member" => m}} ->
+            IO.puts(
+              "Invited #{m["display_name"]} (#{m["member_type"]}, trigger=#{m["trigger_mode"]})."
+            )
+
+          {:ok, %{"error" => err}} ->
+            IO.puts("[error] #{err}")
+
+          {:error, reason} ->
+            IO.puts("[error] #{inspect(reason)}")
+        end
+    end
+  end
+
+  defp unsubscribe_previous(conn, session, prev_mode, prev_id, next_mode, next_id) do
+    unless prev_mode == next_mode and prev_id == next_id do
+      frame =
+        if prev_mode == :channel do
+          %{"type" => "unsubscribe_channel", "channel_id" => prev_id}
+        else
+          %{"type" => "unsubscribe", "agent_id" => prev_id}
+        end
+
+      _ = sync_request(conn, session, frame)
     end
   end
 
@@ -905,7 +1291,7 @@ defmodule OxRuntime.TerminalChat do
     end
   end
 
-  defp handle_switch(conn, session, current_id, target) do
+  defp handle_switch(conn, session, current_mode, current_id, target) do
     if target == "" do
       IO.puts("Usage: /switch <agent-name-or-id>")
     else
@@ -918,11 +1304,7 @@ defmodule OxRuntime.TerminalChat do
         {:ok, %{"ok" => true} = sub} ->
           new_id = sub["agent_id"] || target
           new_name = sub["name"] || new_id
-
-          if new_id != current_id do
-            _ = sync_request(conn, session, %{"type" => "unsubscribe", "agent_id" => current_id})
-          end
-
+          unsubscribe_previous(conn, session, current_mode, current_id, :agent, new_id)
           IO.puts("Switched to #{new_name} (#{new_id}) [replayed #{sub["replayed"] || 0}].")
 
         {:ok, %{"error" => err}} ->
@@ -991,26 +1373,35 @@ defmodule OxRuntime.TerminalChat do
     end
   end
 
-  defp handle_approval(_conn, _session, _agent_id, :none, _decision, _from_addr) do
+  defp handle_approval(_conn, _session, :none, _decision, _from_addr) do
     IO.puts("No pending approval remembered. Specify an effect ID: /approve <effect_id>")
   end
 
-  defp handle_approval(_conn, _session, _agent_id, {:ambiguous, ids}, decision, _from_addr) do
+  defp handle_approval(_conn, _session, {:ambiguous, entries}, decision, _from_addr) do
     cmd = if decision == "deny", do: "/deny", else: "/approve"
+    ids = Enum.map(entries, fn {_aid, eid} -> eid end)
     IO.puts("Multiple pending approvals (#{Enum.join(ids, ", ")}). Specify: #{cmd} <effect_id>")
   end
 
-  defp handle_approval(conn, session, agent_id, {:ok, eff_id}, decision, from_addr) do
+  defp handle_approval(_conn, _session, {:missing_agent, eff_id}, _decision, _from_addr) do
+    IO.puts("Unknown owning agent for #{eff_id}. Switch to the agent or wait for approval card.")
+  end
+
+  defp handle_approval(conn, session, {:ok, target_agent_id, eff_id}, decision, from_addr) do
     case sync_request(conn, session, %{
            "type" => "approval.decision",
-           "agent_id" => agent_id,
+           "agent_id" => target_agent_id,
            "effect_id" => eff_id,
            "decision" => decision,
            "from" => from_addr
          }) do
       {:ok, %{"ok" => true}} ->
         Agent.update(session, fn st ->
-          %{st | pending_approvals: List.delete(st.pending_approvals, eff_id)}
+          %{
+            st
+            | pending_approvals:
+                Enum.reject(st.pending_approvals, fn {_a, eid} -> eid == eff_id end)
+          }
         end)
 
         :ok
@@ -1023,17 +1414,44 @@ defmodule OxRuntime.TerminalChat do
     end
   end
 
-  defp extract_effect_id(trimmed, prefix, session) do
+  defp extract_effect_id(trimmed, prefix, session, default_agent_id) do
     rest = trimmed |> String.replace_prefix(prefix, "") |> String.trim()
+    pending = Agent.get(session, & &1.pending_approvals)
 
     if rest != "" do
-      {:ok, rest}
+      matches = Enum.filter(pending, fn {_aid, eid} -> eid == rest end)
+
+      case matches do
+        [{aid, ^rest}] when is_binary(aid) ->
+          {:ok, aid, rest}
+
+        [_ | _] = many ->
+          {:ambiguous, many}
+
+        [] ->
+          if is_binary(default_agent_id),
+            do: {:ok, default_agent_id, rest},
+            else: {:missing_agent, rest}
+      end
     else
-      case Agent.get(session, & &1.pending_approvals) do
+      case pending do
         [] -> :none
-        [only] -> {:ok, only}
+        [{aid, only}] when is_binary(aid) -> {:ok, aid, only}
         many -> {:ambiguous, many}
       end
+    end
+  end
+
+  defp send_channel_post(conn, channel_id, from_addr, text, delivery) do
+    case send_frame(conn, %{
+           "type" => "channel.post",
+           "channel_id" => channel_id,
+           "from" => from_addr,
+           "text" => text,
+           "delivery" => delivery
+         }) do
+      :ok -> :ok
+      {:error, reason} -> IO.puts("[error] failed to post to channel: #{inspect(reason)}")
     end
   end
 
@@ -1109,13 +1527,17 @@ defmodule OxRuntime.TerminalChat do
   defp chat_help do
     """
     In-chat commands:
+      /channels           list visible persisted channels (* = active)
+      /join <#name|id>    join & switch live chat into a channel
+      /members            list members & agent trigger modes in current channel
+      /invite <m> [mode]  invite agent or user into channel (mode: auto|always|mention|muted)
       /agents             list all agents on this runtime (* = active)
-      /switch <name|id>   switch live chat to another agent by name or ID
+      /switch <name|id>   switch live chat to another agent (or #channel)
       /prompt <text>      update this agent's durable system prompt / purpose
       /steer <text>       interrupt active LLM stream with new guidance
       /approve [eff_id]   approve gated capability request (default: latest pending)
       /deny [eff_id]      deny gated capability request (default: latest pending)
-      /status             show agent lifecycle status, purpose, pending approvals, spend
+      /status             show agent lifecycle status (or channel members)
       /pause /resume      pause or resume message processing
       /hibernate          hibernate agent (preserves durable checkpoint)
       /stop               permanently terminate agent

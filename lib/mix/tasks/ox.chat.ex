@@ -8,10 +8,15 @@ defmodule Mix.Tasks.Ox.Chat do
 
   Usage:
 
-      mix ox.chat <name-or-id> [--socket /path/to/runtime.sock] [--since 0]
+      mix ox.chat <name-or-id-or-#channel> [--socket /path/to/runtime.sock] [--since 0]
       mix ox.chat architect --url https://ox.example.com --token "$OX_RUNTIME_API_TOKEN"
+      mix ox.chat #finops --url https://ox.example.com --token "$OX_RUNTIME_API_TOKEN"
 
   In-chat commands:
+    /channels           list visible persisted channels
+    /join <#name|id>    join & switch into a multi-user/multi-agent channel
+    /members            list members & trigger modes in the active channel
+    /invite <m> [mode]  invite agent or user into channel (auto|always|mention|muted)
     /agents             list all agents on this runtime
     /switch <name|id>   switch live chat to another agent by name or ID
     /prompt <text>      update this agent's durable system prompt / purpose

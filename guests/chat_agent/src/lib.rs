@@ -4,8 +4,35 @@ use std::alloc::{alloc, dealloc, Layout};
 use std::collections::BTreeMap;
 use std::slice;
 
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 const MAX_HISTORY: usize = 60;
+const MAX_CHANNEL_HISTORY: usize = 36;
+const MAX_CHANNEL_HISTORY_BYTES: usize = 96 * 1024;
+const MAX_TOTAL_CHANNEL_BYTES: usize = 1024 * 1024;
+const MAX_CONVERSATIONS: usize = 16;
+const MAX_EFFECT_CHANNEL_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Conversation {
+    #[serde(default)]
+    channel_name: String,
+    #[serde(default)]
+    channel_topic: String,
+    #[serde(default)]
+    channel_members: Vec<String>,
+    #[serde(default)]
+    messages: Vec<Value>,
+    #[serde(default)]
+    memory_summary: String,
+    #[serde(default)]
+    pending_tools: BTreeMap<String, String>,
+    #[serde(default)]
+    tool_round: u32,
+    #[serde(default)]
+    hop_count: u64,
+    #[serde(default)]
+    last_turn: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct State {
@@ -30,6 +57,17 @@ struct State {
     memory_summary: String,
     messages: Vec<Value>,
     pending_reply_to: Option<String>,
+    #[serde(default)]
+    next_effect_seq: u64,
+    #[serde(default)]
+    conversations: BTreeMap<String, Conversation>,
+    #[serde(default)]
+    effect_channels: BTreeMap<String, String>,
+}
+
+fn next_eff_seq(state: &mut State) -> u64 {
+    state.next_effect_seq = state.next_effect_seq.saturating_add(1);
+    state.next_effect_seq
 }
 
 #[derive(Debug, Deserialize)]
@@ -529,6 +567,97 @@ fn build_llm_effect(state: &State, suffix: &str) -> Value {
     })
 }
 
+fn build_channel_llm_effect(
+    state: &mut State,
+    channel_id: &str,
+    conv: &Conversation,
+    suffix: &str,
+) -> (String, Value) {
+    let mut effective_system = state.system_prompt.clone();
+    if !conv.channel_name.is_empty() {
+        effective_system.push_str(&format!("\n\n## Active Channel: #{}", conv.channel_name));
+        if !conv.channel_topic.is_empty() {
+            effective_system.push_str(&format!("\nTopic: {}", conv.channel_topic));
+        }
+        if !conv.channel_members.is_empty() {
+            effective_system.push_str(&format!("\nMembers: {}", conv.channel_members.join(", ")));
+        }
+        effective_system.push_str(
+            "\nMessages are prefixed with [speaker]. Reply directly to the channel; mention another agent with @name only when delegating or asking them a question."
+        );
+    }
+    if !conv.memory_summary.trim().is_empty() {
+        effective_system.push_str("\n\n## Working Memory Digest (earlier channel turns)\n");
+        effective_system.push_str(&conv.memory_summary);
+    }
+
+    let mut llm_messages = vec![json!({
+        "role": "system",
+        "content": effective_system
+    })];
+    llm_messages.extend(conv.messages.iter().cloned());
+
+    let mut llm_input = json!({
+        "model": state.model,
+        "messages": llm_messages,
+        "stream": true
+    });
+
+    if let Some(ref prov) = state.provider {
+        llm_input["provider"] = json!(prov);
+    }
+
+    if state.enable_tools {
+        let defs = match &state.enabled_tools {
+            Some(allowed) => {
+                let filtered: Vec<Value> = tool_definitions()
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|d| {
+                        d.get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|n| n.as_str())
+                            .map(|name| name != "update_purpose" && allowed.iter().any(|a| a == name))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                Value::Array(filtered)
+            }
+            None => {
+                let filtered: Vec<Value> = tool_definitions()
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|d| {
+                        d.get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|n| n.as_str())
+                            != Some("update_purpose")
+                    })
+                    .collect();
+                Value::Array(filtered)
+            }
+        };
+        if defs.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+            llm_input["tools"] = defs;
+            llm_input["tool_choice"] = json!("auto");
+        }
+    }
+
+    let eff_seq = next_eff_seq(state);
+    let eff_id = format!("eff_ch_llm_{}_{}_{}", state.turn, eff_seq, suffix);
+    let effect = json!({
+        "effect_id": eff_id,
+        "kind": "llm.invoke",
+        "channel_id": channel_id,
+        "input": llm_input
+    });
+    (eff_id, effect)
+}
+
 #[no_mangle]
 pub extern "C" fn ox_init(ptr: i32, len: i32) -> i64 {
     let raw = read_bytes(ptr, len);
@@ -587,6 +716,9 @@ pub extern "C" fn ox_init(ptr: i32, len: i32) -> i64 {
         memory_summary: String::new(),
         messages,
         pending_reply_to: None,
+        next_effect_seq: 0,
+        conversations: BTreeMap::new(),
+        effect_channels: BTreeMap::new(),
     };
 
     ok_json(json!({ "state": state, "effects": effects }))
@@ -597,17 +729,63 @@ const MAX_HISTORY_BYTES: usize = 512 * 1024;
 const MAX_TOOL_RESULT_CHARS: usize = 65_536;
 
 fn close_orphaned_pending_tools(state: &mut State) {
-    if state.pending_tools.is_empty() {
+    close_orphaned_tools_in(&mut state.pending_tools, &mut state.messages);
+}
+
+fn close_orphaned_tools_in(
+    pending_tools: &mut BTreeMap<String, String>,
+    messages: &mut Vec<Value>,
+) {
+    if pending_tools.is_empty() {
         return;
     }
-    let pending: Vec<String> = state.pending_tools.values().cloned().collect();
-    state.pending_tools.clear();
+    let pending: Vec<String> = pending_tools.values().cloned().collect();
+    pending_tools.clear();
     for tc_id in pending {
-        state.messages.push(json!({
+        messages.push(json!({
             "role": "tool",
             "tool_call_id": tc_id,
             "content": "{\"status\":\"cancelled\",\"reason\":\"interrupted_by_new_message\"}"
         }));
+    }
+}
+
+fn evict_stale_conversations(state: &mut State, protect_ch_id: Option<&str>) {
+    let total_bytes = |convs: &BTreeMap<String, Conversation>| -> usize {
+        convs
+            .values()
+            .map(|c| serde_json::to_string(c).map(|s| s.len()).unwrap_or(0))
+            .sum()
+    };
+
+    while state.conversations.len() > MAX_CONVERSATIONS
+        || (state.conversations.len() > 1
+            && total_bytes(&state.conversations) > MAX_TOTAL_CHANNEL_BYTES)
+    {
+        let oldest = state
+            .conversations
+            .iter()
+            .filter(|(k, _)| protect_ch_id.map(|p| p != k.as_str()).unwrap_or(true))
+            .min_by_key(|(_, c)| c.last_turn)
+            .map(|(k, _)| k.clone());
+        if let Some(key) = oldest {
+            state.conversations.remove(&key);
+            state.effect_channels.retain(|_, v| v != &key);
+        } else {
+            break;
+        }
+    }
+
+    // Prune effect_channels entries pointing to removed channels or exceeding hard cap.
+    state
+        .effect_channels
+        .retain(|_, cid| state.conversations.contains_key(cid));
+    while state.effect_channels.len() > MAX_EFFECT_CHANNEL_ENTRIES {
+        if let Some(first_key) = state.effect_channels.keys().next().cloned() {
+            state.effect_channels.remove(&first_key);
+        } else {
+            break;
+        }
     }
 }
 
@@ -654,8 +832,17 @@ fn append_memory_digest(summary: &mut String, dropped: &[Value]) {
 }
 
 fn trim_history(messages: &mut Vec<Value>, memory_summary: &mut String) {
-    if messages.len() > MAX_HISTORY {
-        let drop_count = messages.len() - MAX_HISTORY;
+    trim_history_capped(messages, memory_summary, MAX_HISTORY, MAX_HISTORY_BYTES);
+}
+
+fn trim_history_capped(
+    messages: &mut Vec<Value>,
+    memory_summary: &mut String,
+    max_messages: usize,
+    max_bytes: usize,
+) {
+    if messages.len() > max_messages {
+        let drop_count = messages.len() - max_messages;
         let dropped: Vec<Value> = messages.drain(0..drop_count).collect();
         append_memory_digest(memory_summary, &dropped);
     }
@@ -667,7 +854,7 @@ fn trim_history(messages: &mut Vec<Value>, memory_summary: &mut String) {
         .map(|m| serde_json::to_string(m).map(|s| s.len()).unwrap_or(0))
         .sum();
     let mut dropped_for_size = Vec::new();
-    while est_bytes > MAX_HISTORY_BYTES && messages.len() > 2 {
+    while est_bytes > max_bytes && messages.len() > 2 {
         let removed = messages.remove(0);
         est_bytes = est_bytes.saturating_sub(
             serde_json::to_string(&removed).map(|s| s.len()).unwrap_or(0),
@@ -1004,6 +1191,66 @@ fn translate_tool_call(
     Ok(effect)
 }
 
+fn translate_channel_tool_call(
+    state: &mut State,
+    channel_id: &str,
+    tool_round: u32,
+    hop_count: u64,
+    idx: usize,
+    tc: &Value,
+) -> Result<(String, String, bool, Value), String> {
+    let tc_id = tc
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("call_0")
+        .to_string();
+    let func = tc.get("function").unwrap_or(&Value::Null);
+    let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    // Prevent public/shared channel users from mutating the agent's global system_prompt.
+    if name == "update_purpose" {
+        return Err("update_purpose is only allowed in direct operator chat".to_string());
+    }
+    // Reuse translate_tool_call on temporary saved direct state fields so tool translation stays DRY.
+    let saved_round = state.tool_round;
+    let saved_pending = std::mem::take(&mut state.pending_tools);
+    let saved_msgs_len = state.messages.len();
+    state.tool_round = tool_round;
+
+    let res = translate_tool_call(state, idx, tc);
+
+    // Extract any newly registered pending tool or sync tool message
+    let added_pending = std::mem::replace(&mut state.pending_tools, saved_pending);
+    state.tool_round = saved_round;
+    let sync_pushed = state.messages.len() > saved_msgs_len;
+    if sync_pushed {
+        state.messages.truncate(saved_msgs_len);
+    }
+
+    let mut effect = res?;
+    let eff_seq = next_eff_seq(state);
+    let eff_id = format!("eff_ch_tc_{}_{}_{}", state.turn, eff_seq, idx);
+    if let Some(obj) = effect.as_object_mut() {
+        obj.insert("effect_id".to_string(), json!(eff_id));
+        obj.insert("channel_id".to_string(), json!(channel_id));
+        // Propagate hop_count if an agent uses send_agent_message targeting a channel
+        // so the tool cannot bypass the channel anti-loop hop guard.
+        if obj.get("kind").and_then(|v| v.as_str()) == Some("send_message") {
+            if let Some(inp) = obj.get_mut("input").and_then(|v| v.as_object_mut()) {
+                let to_ch = inp
+                    .get("to")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.starts_with("channel:"))
+                    .unwrap_or(false);
+                if to_ch {
+                    inp.insert("hop_count".to_string(), json!(hop_count));
+                }
+            }
+        }
+    }
+    let is_async = !added_pending.is_empty();
+    Ok((eff_id, tc_id, is_async, effect))
+}
+
 #[no_mangle]
 pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_len: i32) -> i64 {
     let mut state: State = match serde_json::from_slice(read_bytes(state_ptr, state_len)) {
@@ -1100,6 +1347,101 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
             trim_history(&mut state.messages, &mut state.memory_summary);
 
             let llm_effect = build_llm_effect(&state, "0");
+            ok_json(json!({
+                "state": state,
+                "effects": [llm_effect]
+            }))
+        }
+        "channel.message" if event.from == "runtime" => {
+            let text = event
+                .body
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            let ch_id = match event
+                .body
+                .get("channel_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| s.starts_with("chn_"))
+            {
+                Some(id) => id.to_string(),
+                None => return err_json("channel.message missing valid channel_id"),
+            };
+
+            state.turn += 1;
+            let ch_name = event
+                .body
+                .get("channel_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let ch_topic = event
+                .body
+                .get("channel_topic")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let ch_members: Vec<String> = event
+                .body
+                .get("channel_members")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let sender_name = event
+                .body
+                .get("sender_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("member")
+                .to_string();
+            let hop_count = event
+                .body
+                .get("hop_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+
+            let mut conv = state.conversations.remove(&ch_id).unwrap_or_default();
+            if !ch_name.is_empty() {
+                conv.channel_name = ch_name;
+            }
+            if let Some(topic) = ch_topic {
+                conv.channel_topic = topic;
+            }
+            if !ch_members.is_empty() {
+                conv.channel_members = ch_members;
+            }
+            conv.hop_count = hop_count;
+            conv.last_turn = state.turn;
+            conv.tool_round = 0;
+            // Prune stale LLM & tool effect mappings for this channel before starting the new turn.
+            state
+                .effect_channels
+                .retain(|eid, cid| cid != &ch_id || (!eid.starts_with("eff_ch_llm_") && !conv.pending_tools.contains_key(eid)));
+            for stale_eff_id in conv.pending_tools.keys() {
+                state.effect_channels.remove(stale_eff_id);
+            }
+            close_orphaned_tools_in(&mut conv.pending_tools, &mut conv.messages);
+
+            conv.messages.push(json!({
+                "role": "user",
+                "content": format!("[{}]: {}", sender_name, text)
+            }));
+            trim_history_capped(
+                &mut conv.messages,
+                &mut conv.memory_summary,
+                MAX_CHANNEL_HISTORY,
+                MAX_CHANNEL_HISTORY_BYTES,
+            );
+
+            let (llm_eff_id, llm_effect) = build_channel_llm_effect(&mut state, &ch_id, &conv, "0");
+            state.conversations.insert(ch_id.clone(), conv);
+            state.effect_channels.insert(llm_eff_id, ch_id.clone());
+            evict_stale_conversations(&mut state, Some(&ch_id));
+
             ok_json(json!({
                 "state": state,
                 "effects": [llm_effect]
@@ -1238,6 +1580,231 @@ pub extern "C" fn ox_step(state_ptr: i32, state_len: i32, event_ptr: i32, event_
                 .to_string();
             let kind = event.body.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             let status = event.body.get("status").and_then(|v| v.as_str()).unwrap_or("");
+
+            // Channel-scoped effect result handling (isolated per channel_id).
+            // Guard `eff_ch_*` so stale/evicted channel callbacks never fall through to direct chat.
+            if effect_id.starts_with("eff_ch_") || state.effect_channels.contains_key(&effect_id) {
+                let ch_id = match state.effect_channels.remove(&effect_id) {
+                    Some(c) => c,
+                    None => return ok_json(json!({ "state": state, "effects": [] })),
+                };
+                let mut conv = match state.conversations.remove(&ch_id) {
+                    Some(c) => c,
+                    None => return ok_json(json!({ "state": state, "effects": [] })),
+                };
+                conv.last_turn = state.turn;
+                let ch_to = format!("channel:{}", ch_id);
+
+                if let Some(tool_call_id) = conv.pending_tools.remove(&effect_id) {
+                    let raw_payload =
+                        serde_json::to_string(&event.body).unwrap_or_else(|_| "{}".to_string());
+                    let tool_payload = if raw_payload.chars().count() > MAX_TOOL_RESULT_CHARS {
+                        let preview: String =
+                            raw_payload.chars().take(MAX_TOOL_RESULT_CHARS).collect();
+                        json!({
+                            "status": status,
+                            "truncated": true,
+                            "preview": preview
+                        })
+                        .to_string()
+                    } else {
+                        raw_payload
+                    };
+                    conv.messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tool_call_id,
+                        "content": tool_payload
+                    }));
+                    trim_history_capped(
+                        &mut conv.messages,
+                        &mut conv.memory_summary,
+                        MAX_CHANNEL_HISTORY,
+                        MAX_CHANNEL_HISTORY_BYTES,
+                    );
+
+                    if conv.pending_tools.is_empty() {
+                        let round_tag = conv.tool_round.to_string();
+                        let (llm_eff_id, next_llm) =
+                            build_channel_llm_effect(&mut state, &ch_id, &conv, &round_tag);
+                        state.conversations.insert(ch_id.clone(), conv);
+                        state.effect_channels.insert(llm_eff_id, ch_id.clone());
+                        evict_stale_conversations(&mut state, Some(&ch_id));
+                        return ok_json(json!({
+                            "state": state,
+                            "effects": [next_llm]
+                        }));
+                    } else {
+                        state.conversations.insert(ch_id, conv);
+                        return ok_json(json!({ "state": state, "effects": [] }));
+                    }
+                }
+
+                match kind {
+                    "llm.invoke" if status == "ok" => {
+                        let reply = event
+                            .body
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let tool_calls = event
+                            .body
+                            .get("tool_calls")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+
+                        if !tool_calls.is_empty() && conv.tool_round < state.max_tool_rounds {
+                            conv.tool_round += 1;
+                            conv.messages.push(json!({
+                                "role": "assistant",
+                                "content": reply,
+                                "tool_calls": tool_calls
+                            }));
+
+                            let mut effects = Vec::new();
+                            for (idx, tc) in tool_calls.iter().enumerate() {
+                                match translate_channel_tool_call(
+                                    &mut state,
+                                    &ch_id,
+                                    conv.tool_round,
+                                    conv.hop_count,
+                                    idx,
+                                    tc,
+                                ) {
+                                    Ok((eff_id, tc_id, is_async, eff)) => {
+                                        if is_async {
+                                            conv.pending_tools.insert(eff_id.clone(), tc_id);
+                                            state.effect_channels.insert(eff_id, ch_id.clone());
+                                        } else {
+                                            conv.messages.push(json!({
+                                                "role": "tool",
+                                                "tool_call_id": tc_id,
+                                                "content": "{\"status\":\"ok\"}"
+                                            }));
+                                        }
+                                        effects.push(eff);
+                                    }
+                                    Err(err_msg) => {
+                                        let tc_id = tc
+                                            .get("id")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("call_0");
+                                        conv.messages.push(json!({
+                                            "role": "tool",
+                                            "tool_call_id": tc_id,
+                                            "content": json!({ "status": "error", "error": err_msg }).to_string()
+                                        }));
+                                    }
+                                }
+                            }
+                            trim_history_capped(
+                                &mut conv.messages,
+                                &mut conv.memory_summary,
+                                MAX_CHANNEL_HISTORY,
+                                MAX_CHANNEL_HISTORY_BYTES,
+                            );
+
+                            if conv.pending_tools.is_empty() {
+                                let round_tag = conv.tool_round.to_string();
+                                let (llm_eff_id, next_llm) =
+                                    build_channel_llm_effect(&mut state, &ch_id, &conv, &round_tag);
+                                state.effect_channels.insert(llm_eff_id, ch_id.clone());
+                                effects.push(next_llm);
+                            }
+
+                            state.conversations.insert(ch_id.clone(), conv);
+                            evict_stale_conversations(&mut state, Some(&ch_id));
+                            return ok_json(json!({
+                                "state": state,
+                                "effects": effects
+                            }));
+                        }
+
+                        let final_reply = if reply.is_empty() && !tool_calls.is_empty() {
+                            format!(
+                                "Reached max tool rounds ({}) without a final response.",
+                                state.max_tool_rounds
+                            )
+                        } else {
+                            reply
+                        };
+
+                        conv.tool_round = 0;
+                        let hop_count = conv.hop_count;
+                        if final_reply.trim().is_empty() {
+                            state.conversations.insert(ch_id.clone(), conv);
+                            evict_stale_conversations(&mut state, Some(&ch_id));
+                            return ok_json(json!({
+                                "state": state,
+                                "effects": []
+                            }));
+                        }
+
+                        conv.messages.push(json!({
+                            "role": "assistant",
+                            "content": final_reply.clone()
+                        }));
+                        trim_history_capped(
+                            &mut conv.messages,
+                            &mut conv.memory_summary,
+                            MAX_CHANNEL_HISTORY,
+                            MAX_CHANNEL_HISTORY_BYTES,
+                        );
+                        state.conversations.insert(ch_id.clone(), conv);
+                        evict_stale_conversations(&mut state, Some(&ch_id));
+                        let reply_seq = next_eff_seq(&mut state);
+
+                        return ok_json(json!({
+                            "state": state,
+                            "effects": [{
+                                "effect_id": format!("eff_ch_reply_{}_{}", state.turn, reply_seq),
+                                "kind": "send_message",
+                                "channel_id": ch_id,
+                                "input": {
+                                    "to": ch_to,
+                                    "kind": "chat.message",
+                                    "hop_count": hop_count,
+                                    "body": { "text": final_reply, "hop_count": hop_count }
+                                }
+                            }]
+                        }));
+                    }
+                    "llm.invoke" => {
+                        conv.tool_round = 0;
+                        conv.pending_tools.clear();
+                        let hop_count = conv.hop_count;
+                        state.conversations.insert(ch_id.clone(), conv);
+                        let err_detail = event
+                            .body
+                            .get("error")
+                            .or_else(|| event.body.get("reason"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown llm error");
+                        let err_seq = next_eff_seq(&mut state);
+
+                        return ok_json(json!({
+                            "state": state,
+                            "effects": [{
+                                "effect_id": format!("eff_ch_err_{}_{}", state.turn, err_seq),
+                                "kind": "send_message",
+                                "channel_id": ch_id,
+                                "input": {
+                                    "to": ch_to,
+                                    "kind": "chat.message",
+                                    "hop_count": hop_count,
+                                    "body": { "text": format!("llm error: {err_detail}"), "hop_count": hop_count }
+                                }
+                            }]
+                        }));
+                    }
+                    _ => {
+                        state.conversations.insert(ch_id, conv);
+                        return ok_json(json!({ "state": state, "effects": [] }));
+                    }
+                }
+            }
+
             let to = state
                 .pending_reply_to
                 .clone()

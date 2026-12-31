@@ -44,6 +44,8 @@ defmodule OxRuntime.Store do
     FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
   );
 
+  CREATE INDEX IF NOT EXISTS idx_events_kind_ts ON events(kind, ts_ms DESC);
+
   CREATE TABLE IF NOT EXISTS timers (
     agent_id TEXT NOT NULL,
     timer_id TEXT NOT NULL,
@@ -67,6 +69,7 @@ defmodule OxRuntime.Store do
     effect_id TEXT NOT NULL,
     kind TEXT NOT NULL,
     input_json TEXT NOT NULL,
+    channel_id TEXT,
     created_at_ms INTEGER NOT NULL,
     PRIMARY KEY (agent_id, effect_id),
     FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
@@ -110,6 +113,47 @@ defmodule OxRuntime.Store do
     INSERT INTO memories_fts(rowid, key, content, tags_text)
     VALUES (new.id, new.key, new.content, new.tags_text);
   END;
+
+  CREATE TABLE IF NOT EXISTS channels (
+    channel_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    topic TEXT NOT NULL DEFAULT '',
+    visibility TEXT NOT NULL DEFAULT 'public',
+    created_by TEXT NOT NULL,
+    max_hops INTEGER NOT NULL DEFAULT 6,
+    last_seq INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS channel_members (
+    channel_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    member_type TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'member',
+    trigger_mode TEXT NOT NULL DEFAULT 'auto',
+    joined_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (channel_id, member_id),
+    FOREIGN KEY (channel_id) REFERENCES channels(channel_id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_channel_members_member ON channel_members(member_id);
+
+  CREATE TABLE IF NOT EXISTS channel_messages (
+    channel_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_name TEXT NOT NULL,
+    sender_type TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'chat.message',
+    body_json TEXT NOT NULL,
+    hop_count INTEGER NOT NULL DEFAULT 0,
+    ts_ms INTEGER NOT NULL,
+    PRIMARY KEY (channel_id, seq),
+    FOREIGN KEY (channel_id) REFERENCES channels(channel_id) ON DELETE CASCADE
+  );
   """
 
   # -- Client API --
@@ -169,6 +213,59 @@ defmodule OxRuntime.Store do
   def get_checkpoint(agent_id, server \\ __MODULE__) do
     GenServer.call(server, {:get_checkpoint, agent_id})
   end
+
+  # -- Channels API --
+
+  def create_channel(channel, server \\ __MODULE__),
+    do: GenServer.call(server, {:create_channel, channel})
+
+  def get_channel(channel_id, server \\ __MODULE__),
+    do: GenServer.call(server, {:get_channel, channel_id})
+
+  def get_channel_by_name(name, server \\ __MODULE__),
+    do: GenServer.call(server, {:get_channel_by_name, name})
+
+  def list_channels(server \\ __MODULE__),
+    do: GenServer.call(server, :list_channels)
+
+  def update_channel(channel_id, updates, server \\ __MODULE__),
+    do: GenServer.call(server, {:update_channel, channel_id, updates})
+
+  def upsert_channel_member(member, server \\ __MODULE__),
+    do: GenServer.call(server, {:upsert_channel_member, member})
+
+  def remove_channel_member(channel_id, member_id, server \\ __MODULE__),
+    do: GenServer.call(server, {:remove_channel_member, channel_id, member_id})
+
+  def list_channel_members(channel_id, server \\ __MODULE__),
+    do: GenServer.call(server, {:list_channel_members, channel_id})
+
+  def channel_member?(channel_id, member_id, server \\ __MODULE__),
+    do: GenServer.call(server, {:channel_member?, channel_id, member_id})
+
+  def get_channel_member(channel_id, member_id, server \\ __MODULE__),
+    do: GenServer.call(server, {:get_channel_member, channel_id, member_id})
+
+  def channel_turn_agent_stats(channel_id, server \\ __MODULE__),
+    do: GenServer.call(server, {:channel_turn_agent_stats, channel_id})
+
+  def list_channels_for_member(member_id, server \\ __MODULE__),
+    do: GenServer.call(server, {:list_channels_for_member, member_id})
+
+  def append_channel_message(channel_id, msg, server \\ __MODULE__),
+    do: GenServer.call(server, {:append_channel_message, channel_id, msg})
+
+  def list_channel_messages(channel_id, since_seq \\ 0, limit \\ 200, server \\ __MODULE__),
+    do: GenServer.call(server, {:list_channel_messages, channel_id, since_seq, limit})
+
+  def latest_channel_messages(server \\ __MODULE__),
+    do: GenServer.call(server, :latest_channel_messages)
+
+  def pending_approval_counts(server \\ __MODULE__),
+    do: GenServer.call(server, :pending_approval_counts)
+
+  def admin_metrics(server \\ __MODULE__),
+    do: GenServer.call(server, :admin_metrics)
 
   @impl OxRuntime.StoreBehaviour
   def append_event(agent_id, kind, payload, server \\ __MODULE__) do
@@ -291,6 +388,8 @@ defmodule OxRuntime.Store do
     :ok = Sqlite3.execute(conn, "PRAGMA foreign_keys = ON;")
     :ok = Sqlite3.execute(conn, "PRAGMA busy_timeout = 5000;")
     :ok = Sqlite3.execute(conn, @schema)
+    # Safe idempotent migration for pre-channel SQLite databases
+    _ = Sqlite3.execute(conn, "ALTER TABLE pending_approvals ADD COLUMN channel_id TEXT;")
 
     {:ok, %{conn: conn, db_path: db_path}}
   end
@@ -971,9 +1070,15 @@ defmodule OxRuntime.Store do
       {:reply, {:error, :approval_already_exists}, state}
     else
       sql = """
-      INSERT INTO pending_approvals (agent_id, effect_id, kind, input_json, created_at_ms)
-      VALUES (?1, ?2, ?3, ?4, ?5)
+      INSERT INTO pending_approvals (agent_id, effect_id, kind, input_json, channel_id, created_at_ms)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
       """
+
+      channel_id =
+        case Map.get(effect, "channel_id") do
+          "chn_" <> _ = cid -> cid
+          _ -> nil
+        end
 
       res =
         exec_params(conn, sql, [
@@ -981,6 +1086,7 @@ defmodule OxRuntime.Store do
           effect_id,
           Map.get(effect, "kind", ""),
           Jason.encode!(Map.get(effect, "input", %{})),
+          channel_id,
           now
         ])
 
@@ -1006,7 +1112,7 @@ defmodule OxRuntime.Store do
 
   def handle_call({:list_approvals, agent_id}, _from, %{conn: conn} = state) do
     sql = """
-    SELECT effect_id, kind, input_json
+    SELECT effect_id, kind, input_json, channel_id
     FROM pending_approvals
     WHERE agent_id = ?1
     ORDER BY created_at_ms ASC
@@ -1015,15 +1121,910 @@ defmodule OxRuntime.Store do
     approvals =
       conn
       |> query_all(sql, [agent_id])
-      |> Enum.map(fn [effect_id, kind, input_json] ->
-        %{
+      |> Enum.map(fn [effect_id, kind, input_json, channel_id] ->
+        base = %{
           "effect_id" => effect_id,
           "kind" => kind,
           "input" => Jason.decode!(input_json)
         }
+
+        if is_binary(channel_id) and channel_id != "",
+          do: Map.put(base, "channel_id", channel_id),
+          else: base
       end)
 
     {:reply, approvals, state}
+  end
+
+  # -- Channels handle_call --
+
+  def handle_call({:create_channel, ch}, _from, %{conn: conn} = state) do
+    now = System.system_time(:millisecond)
+    created = Map.get(ch, :created_at_ms, now)
+    updated = Map.get(ch, :updated_at_ms, now)
+
+    :ok = Sqlite3.execute(conn, "BEGIN IMMEDIATE;")
+
+    reply =
+      try do
+        case query_all_checked(
+               conn,
+               "SELECT channel_id FROM channels WHERE LOWER(name) = LOWER(?1) LIMIT 1",
+               [ch.name]
+             ) do
+          {:ok, [_existing]} ->
+            _ = Sqlite3.execute(conn, "ROLLBACK;")
+            {:error, :channel_already_exists}
+
+          {:ok, []} ->
+            sql = """
+            INSERT INTO channels
+              (channel_id, name, topic, visibility, created_by, max_hops, last_seq, archived, created_at_ms, updated_at_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7, ?8)
+            """
+
+            case exec_params(conn, sql, [
+                   ch.channel_id,
+                   ch.name,
+                   Map.get(ch, :topic, ""),
+                   Map.get(ch, :visibility, "public"),
+                   Map.get(ch, :created_by, "operator:local"),
+                   Map.get(ch, :max_hops, 6),
+                   created,
+                   updated
+                 ]) do
+              :ok ->
+                :ok = Sqlite3.execute(conn, "COMMIT;")
+
+                {:ok,
+                 row_to_channel([
+                   ch.channel_id,
+                   ch.name,
+                   Map.get(ch, :topic, ""),
+                   Map.get(ch, :visibility, "public"),
+                   Map.get(ch, :created_by, "operator:local"),
+                   Map.get(ch, :max_hops, 6),
+                   0,
+                   0,
+                   created,
+                   updated
+                 ])}
+
+              err ->
+                _ = Sqlite3.execute(conn, "ROLLBACK;")
+                err
+            end
+
+          {:error, reason} ->
+            _ = Sqlite3.execute(conn, "ROLLBACK;")
+            {:error, reason}
+        end
+      rescue
+        e ->
+          _ = Sqlite3.execute(conn, "ROLLBACK;")
+          {:error, e}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:get_channel, channel_id}, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT channel_id, name, topic, visibility, created_by, max_hops, last_seq, archived, created_at_ms, updated_at_ms
+    FROM channels WHERE channel_id = ?1
+    """
+
+    reply =
+      case query_all(conn, sql, [channel_id]) do
+        [row] -> {:ok, row_to_channel(row)}
+        [] -> {:error, :not_found}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:get_channel_by_name, name}, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT channel_id, name, topic, visibility, created_by, max_hops, last_seq, archived, created_at_ms, updated_at_ms
+    FROM channels WHERE LOWER(name) = LOWER(?1) LIMIT 1
+    """
+
+    reply =
+      case query_all(conn, sql, [name]) do
+        [row] -> {:ok, row_to_channel(row)}
+        [] -> {:error, :not_found}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call(:list_channels, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT channel_id, name, topic, visibility, created_by, max_hops, last_seq, archived, created_at_ms, updated_at_ms
+    FROM channels
+    WHERE archived = 0
+    ORDER BY created_at_ms ASC
+    """
+
+    channels = conn |> query_all(sql, []) |> Enum.map(&row_to_channel/1)
+    {:reply, channels, state}
+  end
+
+  def handle_call({:update_channel, channel_id, updates}, _from, %{conn: conn} = state) do
+    now = System.system_time(:millisecond)
+
+    sql = """
+    SELECT channel_id, name, topic, visibility, created_by, max_hops, last_seq, archived, created_at_ms, updated_at_ms
+    FROM channels WHERE channel_id = ?1
+    """
+
+    reply =
+      case query_all(conn, sql, [channel_id]) do
+        [row] ->
+          ch = row_to_channel(row)
+          topic = Map.get(updates, :topic, ch.topic)
+          vis = Map.get(updates, :visibility, ch.visibility)
+          max_hops = Map.get(updates, :max_hops, ch.max_hops)
+          archived = if Map.get(updates, :archived, ch.archived), do: 1, else: 0
+
+          upd = """
+          UPDATE channels
+          SET topic = ?1, visibility = ?2, max_hops = ?3, archived = ?4, updated_at_ms = ?5
+          WHERE channel_id = ?6
+          """
+
+          case exec_params(conn, upd, [topic, vis, max_hops, archived, now, channel_id]) do
+            :ok ->
+              {:ok,
+               %{
+                 ch
+                 | topic: topic,
+                   visibility: vis,
+                   max_hops: max_hops,
+                   archived: archived == 1,
+                   updated_at_ms: now
+               }}
+
+            err ->
+              err
+          end
+
+        [] ->
+          {:error, :not_found}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:upsert_channel_member, m}, _from, %{conn: conn} = state) do
+    now = System.system_time(:millisecond)
+    joined = Map.get(m, :joined_at_ms, now)
+
+    sql = """
+    INSERT INTO channel_members (channel_id, member_id, member_type, role, trigger_mode, joined_at_ms)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+    ON CONFLICT(channel_id, member_id) DO UPDATE SET
+      member_type = excluded.member_type,
+      role = excluded.role,
+      trigger_mode = excluded.trigger_mode
+    """
+
+    res =
+      exec_params(conn, sql, [
+        m.channel_id,
+        m.member_id,
+        m.member_type,
+        Map.get(m, :role, "member"),
+        Map.get(m, :trigger_mode, "auto"),
+        joined
+      ])
+
+    {:reply, res, state}
+  end
+
+  def handle_call({:remove_channel_member, channel_id, member_id}, _from, %{conn: conn} = state) do
+    res =
+      exec_params(
+        conn,
+        "DELETE FROM channel_members WHERE channel_id = ?1 AND member_id = ?2",
+        [channel_id, member_id]
+      )
+
+    {:reply, res, state}
+  end
+
+  def handle_call({:list_channel_members, channel_id}, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT channel_id, member_id, member_type, role, trigger_mode, joined_at_ms
+    FROM channel_members
+    WHERE channel_id = ?1
+    ORDER BY joined_at_ms ASC
+    """
+
+    members = conn |> query_all(sql, [channel_id]) |> Enum.map(&row_to_channel_member/1)
+    {:reply, members, state}
+  end
+
+  def handle_call({:channel_member?, channel_id, member_id}, _from, %{conn: conn} = state) do
+    rows =
+      query_all(
+        conn,
+        "SELECT 1 FROM channel_members WHERE channel_id = ?1 AND member_id = ?2 LIMIT 1",
+        [channel_id, member_id]
+      )
+
+    {:reply, rows != [], state}
+  end
+
+  def handle_call({:get_channel_member, channel_id, member_id}, _from, %{conn: conn} = state) do
+    reply =
+      case query_all(
+             conn,
+             """
+             SELECT channel_id, member_id, member_type, role, trigger_mode, joined_at_ms
+             FROM channel_members
+             WHERE channel_id = ?1 AND member_id = ?2
+             LIMIT 1
+             """,
+             [channel_id, member_id]
+           ) do
+        [row] -> {:ok, row_to_channel_member(row)}
+        [] -> {:error, :not_found}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:channel_turn_agent_stats, channel_id}, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT
+      COALESCE(SUM(CASE WHEN sender_type = 'agent' THEN 1 ELSE 0 END), 0),
+      COALESCE(SUM(CASE WHEN kind = 'channel.hop_limit' THEN 1 ELSE 0 END), 0)
+    FROM channel_messages
+    WHERE channel_id = ?1
+      AND seq > COALESCE(
+        (SELECT MAX(seq) FROM channel_messages WHERE channel_id = ?1 AND sender_type = 'human'),
+        0
+      )
+    """
+
+    stats =
+      case query_all(conn, sql, [channel_id]) do
+        [[agent_msgs, hop_notices]] ->
+          %{
+            agent_msgs: if(is_integer(agent_msgs), do: agent_msgs, else: 0),
+            hop_notice_emitted: is_integer(hop_notices) and hop_notices > 0
+          }
+
+        _ ->
+          %{agent_msgs: 0, hop_notice_emitted: false}
+      end
+
+    {:reply, stats, state}
+  end
+
+  def handle_call({:list_channels_for_member, member_id}, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT c.channel_id, c.name, c.topic, c.visibility, c.created_by, c.max_hops, c.last_seq, c.archived, c.created_at_ms, c.updated_at_ms
+    FROM channels c
+    JOIN channel_members m ON m.channel_id = c.channel_id
+    WHERE m.member_id = ?1 AND c.archived = 0
+    ORDER BY c.created_at_ms ASC
+    """
+
+    channels = conn |> query_all(sql, [member_id]) |> Enum.map(&row_to_channel/1)
+    {:reply, channels, state}
+  end
+
+  def handle_call({:append_channel_message, channel_id, msg}, _from, %{conn: conn} = state) do
+    now = System.system_time(:millisecond)
+    body = Map.get(msg, :body) || Map.get(msg, "body") || %{}
+    body_json = Jason.encode!(body)
+
+    message_id =
+      Map.get(msg, :message_id) || Map.get(msg, "message_id") || OxRuntime.ID.generate("cmsg")
+
+    sender_id = Map.get(msg, :sender_id) || Map.get(msg, "sender_id") || "system"
+    sender_name = Map.get(msg, :sender_name) || Map.get(msg, "sender_name") || sender_id
+    sender_type = Map.get(msg, :sender_type) || Map.get(msg, "sender_type") || "human"
+    kind = Map.get(msg, :kind) || Map.get(msg, "kind") || "chat.message"
+    hop_count = Map.get(msg, :hop_count) || Map.get(msg, "hop_count") || 0
+
+    :ok = Sqlite3.execute(conn, "BEGIN IMMEDIATE;")
+
+    reply =
+      try do
+        case query_all_checked(
+               conn,
+               "SELECT name, last_seq, archived FROM channels WHERE channel_id = ?1",
+               [channel_id]
+             ) do
+          {:ok, [[ch_name, current_seq, 0]]} ->
+            next_seq = current_seq + 1
+
+            with :ok <-
+                   exec_params(
+                     conn,
+                     "UPDATE channels SET last_seq = ?1, updated_at_ms = ?2 WHERE channel_id = ?3",
+                     [next_seq, now, channel_id]
+                   ),
+                 :ok <-
+                   exec_params(
+                     conn,
+                     """
+                     INSERT INTO channel_messages
+                       (channel_id, seq, message_id, sender_id, sender_name, sender_type, kind, body_json, hop_count, ts_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     """,
+                     [
+                       channel_id,
+                       next_seq,
+                       message_id,
+                       sender_id,
+                       sender_name,
+                       sender_type,
+                       kind,
+                       body_json,
+                       hop_count,
+                       now
+                     ]
+                   ) do
+              :ok = Sqlite3.execute(conn, "COMMIT;")
+
+              {:ok,
+               %{
+                 "v" => 0,
+                 "type" => "channel.event",
+                 "channel_id" => channel_id,
+                 "channel_name" => ch_name,
+                 "seq" => next_seq,
+                 "persisted" => true,
+                 "kind" => "channel.message",
+                 "message_kind" => kind,
+                 "message_id" => message_id,
+                 "sender_id" => sender_id,
+                 "sender_name" => sender_name,
+                 "sender_type" => sender_type,
+                 "body" => body,
+                 "hop_count" => hop_count,
+                 "ts_ms" => now
+               }}
+            else
+              err ->
+                _ = Sqlite3.execute(conn, "ROLLBACK;")
+                err
+            end
+
+          {:ok, [[_ch_name, _seq, 1]]} ->
+            _ = Sqlite3.execute(conn, "ROLLBACK;")
+            {:error, :channel_archived}
+
+          {:ok, []} ->
+            _ = Sqlite3.execute(conn, "ROLLBACK;")
+            {:error, :not_found}
+
+          {:error, reason} ->
+            _ = Sqlite3.execute(conn, "ROLLBACK;")
+            {:error, reason}
+        end
+      rescue
+        e ->
+          _ = Sqlite3.execute(conn, "ROLLBACK;")
+          {:error, e}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call(
+        {:list_channel_messages, channel_id, since_seq, limit},
+        _from,
+        %{conn: conn} = state
+      ) do
+    safe_since = if is_integer(since_seq) and since_seq >= 0, do: since_seq, else: 0
+    safe_limit = clamp_limit(limit, 200, 5_000)
+
+    sql = """
+    SELECT m.channel_id, c.name, m.seq, m.message_id, m.sender_id, m.sender_name, m.sender_type, m.kind, m.body_json, m.hop_count, m.ts_ms
+    FROM channel_messages m
+    JOIN channels c ON c.channel_id = m.channel_id
+    WHERE m.channel_id = ?1 AND m.seq > ?2
+    ORDER BY m.seq ASC
+    LIMIT ?3
+    """
+
+    messages =
+      conn
+      |> query_all(sql, [channel_id, safe_since, safe_limit])
+      |> Enum.map(fn [
+                       cid,
+                       cname,
+                       seq,
+                       mid,
+                       sid,
+                       sname,
+                       stype,
+                       kind,
+                       body_json,
+                       hop_count,
+                       ts
+                     ] ->
+        %{
+          "v" => 0,
+          "type" => "channel.event",
+          "channel_id" => cid,
+          "channel_name" => cname,
+          "seq" => seq,
+          "persisted" => true,
+          "kind" => "channel.message",
+          "message_kind" => kind,
+          "message_id" => mid,
+          "sender_id" => sid,
+          "sender_name" => sname,
+          "sender_type" => stype,
+          "body" => Jason.decode!(body_json),
+          "hop_count" => hop_count,
+          "ts_ms" => ts
+        }
+      end)
+
+    {:reply, messages, state}
+  end
+
+  def handle_call(:latest_channel_messages, _from, %{conn: conn} = state) do
+    sql = """
+    SELECT m.channel_id, m.seq, m.sender_name, m.sender_type, m.kind, m.body_json, m.ts_ms
+    FROM channel_messages m
+    JOIN (
+      SELECT channel_id, MAX(seq) AS max_seq
+      FROM channel_messages
+      GROUP BY channel_id
+    ) latest ON latest.channel_id = m.channel_id AND latest.max_seq = m.seq
+    """
+
+    by_channel =
+      conn
+      |> query_all(sql, [])
+      |> Enum.reduce(%{}, fn [cid, seq, sname, stype, kind, body_json, ts], acc ->
+        text =
+          case Jason.decode(body_json) do
+            {:ok, %{"text" => t}} when is_binary(t) -> String.slice(String.trim(t), 0, 140)
+            _ -> ""
+          end
+
+        Map.put(acc, cid, %{
+          "seq" => seq,
+          "sender_name" => sname,
+          "sender_type" => stype,
+          "message_kind" => kind,
+          "text_preview" => text,
+          "ts_ms" => ts
+        })
+      end)
+
+    {:reply, by_channel, state}
+  end
+
+  def handle_call(:pending_approval_counts, _from, %{conn: conn} = state) do
+    counts =
+      conn
+      |> query_all("SELECT agent_id, COUNT(*) FROM pending_approvals GROUP BY agent_id", [])
+      |> Map.new(fn [aid, cnt] -> {aid, cnt} end)
+
+    {:reply, counts, state}
+  end
+
+  def handle_call(:admin_metrics, _from, %{conn: conn, db_path: db_path} = state) do
+    # 1. Agent status breakdown
+    status_rows = query_all(conn, "SELECT status, COUNT(*) FROM agents GROUP BY status", [])
+
+    agents_by_status =
+      Enum.reduce(
+        status_rows,
+        %{"active" => 0, "idle" => 0, "hibernated" => 0, "paused" => 0, "terminated" => 0},
+        fn [st, cnt], acc -> Map.put(acc, st, cnt) end
+      )
+
+    total_agents = Enum.reduce(status_rows, 0, fn [_, cnt], acc -> acc + cnt end)
+    agents_by_status = Map.put(agents_by_status, "total", total_agents)
+
+    # 2. Channels summary
+    [ch_total, ch_public, ch_private] =
+      case query_all(
+             conn,
+             """
+             SELECT
+               COUNT(*),
+               COALESCE(SUM(CASE WHEN visibility = 'public' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN visibility = 'private' THEN 1 ELSE 0 END), 0)
+             FROM channels
+             WHERE archived = 0
+             """,
+             []
+           ) do
+        [[t, pub, priv]] -> [t, pub, priv]
+        _ -> [0, 0, 0]
+      end
+
+    [ch_msgs, ch_human_msgs, ch_agent_msgs, ch_sys_msgs, ch_hop_hits] =
+      case query_all(
+             conn,
+             """
+             SELECT
+               COUNT(*),
+               COALESCE(SUM(CASE WHEN sender_type = 'human' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN sender_type = 'agent' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN sender_type = 'system' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN kind = 'channel.hop_limit' THEN 1 ELSE 0 END), 0)
+             FROM channel_messages
+             """,
+             []
+           ) do
+        [[m, h, a, s, hops]] -> [m, h, a, s, hops]
+        _ -> [0, 0, 0, 0, 0]
+      end
+
+    channels_summary = %{
+      "total" => ch_total,
+      "public" => ch_public,
+      "private" => ch_private,
+      "total_messages" => ch_msgs,
+      "human_messages" => ch_human_msgs,
+      "agent_messages" => ch_agent_msgs,
+      "system_messages" => ch_sys_msgs,
+      "hop_limit_hits" => ch_hop_hits
+    }
+
+    # 3. Storage & queue counts
+    events_count = single_count(conn, "SELECT COUNT(*) FROM events")
+    memories_count = single_count(conn, "SELECT COUNT(*) FROM memories")
+    kv_count = single_count(conn, "SELECT COUNT(*) FROM kv")
+    pending_timers = single_count(conn, "SELECT COUNT(*) FROM timers WHERE fired = 0")
+    pending_approvals_count = single_count(conn, "SELECT COUNT(*) FROM pending_approvals")
+
+    db_bytes =
+      if is_binary(db_path) and db_path != ":memory:" do
+        file_size_or_zero(db_path) +
+          file_size_or_zero(db_path <> "-wal") +
+          file_size_or_zero(db_path <> "-shm")
+      else
+        0
+      end
+
+    storage_summary = %{
+      "events_count" => events_count,
+      "memories_count" => memories_count,
+      "kv_count" => kv_count,
+      "pending_timers" => pending_timers,
+      "pending_approvals" => pending_approvals_count,
+      "db_bytes" => db_bytes
+    }
+
+    # 4. LLM Usage totals & by provider/model (strictly excluding WASM step fuel_used rows)
+    [llm_calls, in_toks, out_toks, est_usd] =
+      case query_all(
+             conn,
+             """
+             SELECT
+               COUNT(*),
+               COALESCE(SUM(CAST(json_extract(payload_json, '$.input_tokens') AS INTEGER)), 0),
+               COALESCE(SUM(CAST(json_extract(payload_json, '$.output_tokens') AS INTEGER)), 0),
+               COALESCE(SUM(CAST(json_extract(payload_json, '$.estimated_usd') AS REAL)), 0.0)
+             FROM events
+             WHERE kind = 'usage.recorded'
+               AND (json_extract(payload_json, '$.model') IS NOT NULL OR json_extract(payload_json, '$.input_tokens') IS NOT NULL)
+             """,
+             []
+           ) do
+        [[c, i, o, u]] -> [c, i, o, Float.round((u || 0.0) * 1.0, 6)]
+        _ -> [0, 0, 0, 0.0]
+      end
+
+    by_provider_model =
+      conn
+      |> query_all(
+        """
+        SELECT
+          COALESCE(NULLIF(json_extract(payload_json, '$.provider'), ''), 'default') AS provider,
+          COALESCE(NULLIF(json_extract(payload_json, '$.model'), ''), 'unknown') AS model,
+          COUNT(*) AS calls,
+          COALESCE(SUM(CAST(json_extract(payload_json, '$.input_tokens') AS INTEGER)), 0) AS in_toks,
+          COALESCE(SUM(CAST(json_extract(payload_json, '$.output_tokens') AS INTEGER)), 0) AS out_toks,
+          COALESCE(SUM(CAST(json_extract(payload_json, '$.estimated_usd') AS REAL)), 0.0) AS usd
+        FROM events
+        WHERE kind = 'usage.recorded'
+          AND (json_extract(payload_json, '$.model') IS NOT NULL OR json_extract(payload_json, '$.input_tokens') IS NOT NULL)
+        GROUP BY provider, model
+        ORDER BY (in_toks + out_toks) DESC, calls DESC
+        LIMIT 50
+        """,
+        []
+      )
+      |> Enum.map(fn [prov, mod, calls, it, ot, usd] ->
+        %{
+          "provider" => prov,
+          "model" => mod,
+          "calls" => calls,
+          "input_tokens" => it,
+          "output_tokens" => ot,
+          "total_tokens" => it + ot,
+          "estimated_usd" => Float.round((usd || 0.0) * 1.0, 6)
+        }
+      end)
+
+    # 5. Per-agent usage & activity rollup
+    usage_by_agent =
+      conn
+      |> query_all(
+        """
+        SELECT
+          agent_id,
+          COUNT(*),
+          COALESCE(SUM(CAST(json_extract(payload_json, '$.input_tokens') AS INTEGER)), 0),
+          COALESCE(SUM(CAST(json_extract(payload_json, '$.output_tokens') AS INTEGER)), 0),
+          COALESCE(SUM(CAST(json_extract(payload_json, '$.estimated_usd') AS REAL)), 0.0)
+        FROM events
+        WHERE kind = 'usage.recorded'
+          AND (json_extract(payload_json, '$.model') IS NOT NULL OR json_extract(payload_json, '$.input_tokens') IS NOT NULL)
+        GROUP BY agent_id
+        """,
+        []
+      )
+      |> Map.new(fn [aid, c, it, ot, usd] ->
+        {aid,
+         %{
+           calls: c,
+           input_tokens: it,
+           output_tokens: ot,
+           estimated_usd: Float.round((usd || 0.0) * 1.0, 6)
+         }}
+      end)
+
+    tools_by_agent =
+      conn
+      |> query_all(
+        """
+        SELECT
+          agent_id,
+          COALESCE(SUM(CASE WHEN kind = 'effect.completed' THEN 1 ELSE 0 END), 0),
+          COALESCE(SUM(CASE WHEN kind = 'capability.denied' THEN 1 ELSE 0 END), 0)
+        FROM events
+        WHERE kind IN ('effect.completed', 'capability.denied')
+        GROUP BY agent_id
+        """,
+        []
+      )
+      |> Map.new(fn [aid, t, d] -> {aid, %{tools: t, denied: d}} end)
+
+    memories_by_ns =
+      conn
+      |> query_all("SELECT namespace, COUNT(*) FROM memories GROUP BY namespace", [])
+      |> Map.new(fn [ns, cnt] -> {ns, cnt} end)
+
+    channels_by_agent =
+      conn
+      |> query_all(
+        """
+        SELECT cm.member_id, COUNT(*)
+        FROM channel_members cm
+        JOIN channels c ON c.channel_id = cm.channel_id
+        WHERE cm.member_type = 'agent' AND c.archived = 0
+        GROUP BY cm.member_id
+        """,
+        []
+      )
+      |> Map.new(fn [aid, cnt] -> {aid, cnt} end)
+
+    by_agent =
+      conn
+      |> query_all(
+        """
+        SELECT agent_id, name, status, last_seq, updated_at_ms, created_at_ms,
+               COALESCE(NULLIF(json_extract(spec_json, '$.capabilities.memory.namespace'), ''), agent_id)
+        FROM agents
+        ORDER BY updated_at_ms DESC
+        LIMIT 200
+        """,
+        []
+      )
+      |> Enum.map(fn [aid, name, st, last_seq, updated, created, mem_ns] ->
+        u =
+          Map.get(usage_by_agent, aid, %{
+            calls: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            estimated_usd: 0.0
+          })
+
+        t = Map.get(tools_by_agent, aid, %{tools: 0, denied: 0})
+
+        %{
+          "agent_id" => aid,
+          "name" => name || aid,
+          "status" => st,
+          "last_seq" => last_seq,
+          "llm_calls" => u.calls,
+          "input_tokens" => u.input_tokens,
+          "output_tokens" => u.output_tokens,
+          "total_tokens" => u.input_tokens + u.output_tokens,
+          "estimated_usd" => u.estimated_usd,
+          "tool_calls" => t.tools,
+          "denied_calls" => t.denied,
+          "memories_count" => Map.get(memories_by_ns, mem_ns, 0),
+          "channels_count" => Map.get(channels_by_agent, aid, 0),
+          "created_at_ms" => created,
+          "updated_at_ms" => updated
+        }
+      end)
+
+    # 6. Recent LLM calls for sparkbar chart (LLM calls only)
+    recent_calls =
+      conn
+      |> query_all(
+        """
+        SELECT e.agent_id, COALESCE(a.name, e.agent_id), e.payload_json, e.ts_ms
+        FROM events e
+        LEFT JOIN agents a ON a.agent_id = e.agent_id
+        WHERE e.kind = 'usage.recorded'
+          AND (json_extract(e.payload_json, '$.model') IS NOT NULL OR json_extract(e.payload_json, '$.input_tokens') IS NOT NULL)
+        ORDER BY e.ts_ms DESC
+        LIMIT 30
+        """,
+        []
+      )
+      |> Enum.reverse()
+      |> Enum.map(fn [aid, aname, pjson, ts] ->
+        p =
+          case Jason.decode(pjson) do
+            {:ok, m} when is_map(m) -> m
+            _ -> %{}
+          end
+
+        it = p["input_tokens"] || 0
+        ot = p["output_tokens"] || 0
+
+        %{
+          "agent_id" => aid,
+          "agent_name" => aname,
+          "provider" => p["provider"] || "default",
+          "model" => p["model"] || "unknown",
+          "input_tokens" => it,
+          "output_tokens" => ot,
+          "total_tokens" => it + ot,
+          "estimated_usd" => p["estimated_usd"] || 0.0,
+          "ts_ms" => ts
+        }
+      end)
+
+    # 7. Tool / effect breakdown (mutually exclusive ok + errors + denied == total)
+    effects_by_kind =
+      conn
+      |> query_all(
+        """
+        SELECT
+          COALESCE(NULLIF(json_extract(payload_json, '$.kind'), ''), 'unknown') AS eff_kind,
+          COUNT(*) AS total,
+          COALESCE(SUM(CASE
+            WHEN kind = 'effect.completed'
+             AND COALESCE(json_extract(payload_json, '$.status'), 'ok') IN ('ok', 'completed')
+            THEN 1 ELSE 0 END), 0) AS ok_cnt,
+          COALESCE(SUM(CASE
+            WHEN kind = 'effect.completed'
+             AND COALESCE(json_extract(payload_json, '$.status'), 'ok') NOT IN ('ok', 'completed', 'denied')
+            THEN 1 ELSE 0 END), 0) AS err_cnt,
+          COALESCE(SUM(CASE
+            WHEN kind = 'capability.denied'
+              OR (kind = 'effect.completed' AND json_extract(payload_json, '$.status') = 'denied')
+            THEN 1 ELSE 0 END), 0) AS denied_cnt,
+          AVG(CASE
+            WHEN json_extract(payload_json, '$.duration_ms') IS NOT NULL
+            THEN CAST(json_extract(payload_json, '$.duration_ms') AS REAL)
+            WHEN json_extract(payload_json, '$.compile_ms') IS NOT NULL
+            THEN CAST(json_extract(payload_json, '$.compile_ms') AS REAL)
+            ELSE NULL
+          END) AS avg_ms
+        FROM events
+        WHERE kind IN ('effect.completed', 'capability.denied')
+        GROUP BY eff_kind
+        ORDER BY total DESC
+        LIMIT 50
+        """,
+        []
+      )
+      |> Enum.map(fn [ekind, total, ok_cnt, err_cnt, denied_cnt, avg_ms] ->
+        %{
+          "kind" => ekind,
+          "total" => total,
+          "ok" => ok_cnt,
+          "errors" => err_cnt,
+          "denied" => denied_cnt,
+          "avg_duration_ms" => if(is_number(avg_ms), do: Float.round(avg_ms * 1.0, 1), else: nil)
+        }
+      end)
+
+    # 8. Live pending approvals across all agents
+    pending_approvals =
+      conn
+      |> query_all(
+        """
+        SELECT p.agent_id, COALESCE(a.name, p.agent_id), p.effect_id, p.kind, p.input_json, p.created_at_ms
+        FROM pending_approvals p
+        LEFT JOIN agents a ON a.agent_id = p.agent_id
+        ORDER BY p.created_at_ms ASC
+        LIMIT 100
+        """,
+        []
+      )
+      |> Enum.map(fn [aid, aname, eid, kind, ijson, created] ->
+        input =
+          case Jason.decode(ijson) do
+            {:ok, decoded} -> decoded
+            _ -> %{}
+          end
+
+        %{
+          "agent_id" => aid,
+          "agent_name" => aname,
+          "effect_id" => eid,
+          "kind" => kind,
+          "input" => input,
+          "created_at_ms" => created
+        }
+      end)
+
+    # 9. Recent capability denials (security audit tail)
+    recent_denials =
+      conn
+      |> query_all(
+        """
+        SELECT e.agent_id, COALESCE(a.name, e.agent_id), e.seq, e.payload_json, e.ts_ms
+        FROM events e
+        LEFT JOIN agents a ON a.agent_id = e.agent_id
+        WHERE e.kind = 'capability.denied'
+        ORDER BY e.ts_ms DESC
+        LIMIT 25
+        """,
+        []
+      )
+      |> Enum.map(fn [aid, aname, seq, pjson, ts] ->
+        p =
+          case Jason.decode(pjson) do
+            {:ok, m} when is_map(m) -> m
+            _ -> %{}
+          end
+
+        %{
+          "agent_id" => aid,
+          "agent_name" => aname,
+          "seq" => seq,
+          "kind" => p["kind"] || "unknown",
+          "reason" => p["reason"] || "denied",
+          "ts_ms" => ts
+        }
+      end)
+
+    reply = %{
+      "agents_by_status" => agents_by_status,
+      "channels" => channels_summary,
+      "storage" => storage_summary,
+      "llm_usage" => %{
+        "totals" => %{
+          "calls" => llm_calls,
+          "input_tokens" => in_toks,
+          "output_tokens" => out_toks,
+          "total_tokens" => in_toks + out_toks,
+          "estimated_usd" => est_usd
+        },
+        "by_provider_model" => by_provider_model,
+        "by_agent" => by_agent,
+        "recent_calls" => recent_calls
+      },
+      "effects_by_kind" => effects_by_kind,
+      "pending_approvals" => pending_approvals,
+      "recent_denials" => recent_denials
+    }
+
+    {:reply, reply, state}
   end
 
   # -- Helpers --
@@ -1225,5 +2226,56 @@ defmodule OxRuntime.Store do
       created_at_ms: created,
       updated_at_ms: updated
     }
+  end
+
+  defp row_to_channel([
+         id,
+         name,
+         topic,
+         visibility,
+         created_by,
+         max_hops,
+         last_seq,
+         archived,
+         created,
+         updated
+       ]) do
+    %{
+      channel_id: id,
+      name: name,
+      topic: topic,
+      visibility: visibility,
+      created_by: created_by,
+      max_hops: max_hops,
+      last_seq: last_seq,
+      archived: archived == 1,
+      created_at_ms: created,
+      updated_at_ms: updated
+    }
+  end
+
+  defp row_to_channel_member([cid, mid, mtype, role, tmode, joined]) do
+    %{
+      channel_id: cid,
+      member_id: mid,
+      member_type: mtype,
+      role: role,
+      trigger_mode: tmode,
+      joined_at_ms: joined
+    }
+  end
+
+  defp single_count(conn, sql) do
+    case query_all(conn, sql, []) do
+      [[cnt]] when is_integer(cnt) -> cnt
+      _ -> 0
+    end
+  end
+
+  defp file_size_or_zero(path) do
+    case File.stat(path) do
+      {:ok, %{size: size}} when is_integer(size) -> size
+      _ -> 0
+    end
   end
 end

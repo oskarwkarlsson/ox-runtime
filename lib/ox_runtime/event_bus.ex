@@ -74,4 +74,45 @@ defmodule OxRuntime.EventBus do
 
     :ok
   end
+
+  @doc """
+  Subscribes the calling process to real-time channel events (`{:ox_channel_event, event}`)
+  and optionally replays persisted messages with `seq > since_seq`.
+  """
+  @spec subscribe_channel(String.t(), keyword()) :: {:ok, [map()]}
+  def subscribe_channel(channel_id, opts \\ []) when is_binary(channel_id) do
+    since_seq = Keyword.get(opts, :since_seq, nil)
+    limit = Keyword.get(opts, :limit, 500)
+    {:ok, _} = Registry.register(@registry, {:channel, channel_id}, [])
+
+    replay =
+      case since_seq do
+        nil ->
+          []
+
+        seq when is_integer(seq) and seq >= 0 ->
+          Store.list_channel_messages(channel_id, seq, limit)
+
+        _ ->
+          []
+      end
+
+    {:ok, replay}
+  end
+
+  @spec unsubscribe_channel(String.t()) :: :ok
+  def unsubscribe_channel(channel_id) when is_binary(channel_id) do
+    Registry.unregister(@registry, {:channel, channel_id})
+  end
+
+  @spec publish_channel(String.t(), map()) :: :ok
+  def publish_channel(channel_id, event) when is_binary(channel_id) and is_map(event) do
+    Registry.dispatch(@registry, {:channel, channel_id}, fn entries ->
+      for {pid, _} <- entries do
+        send(pid, {:ox_channel_event, event})
+      end
+    end)
+
+    :ok
+  end
 end
